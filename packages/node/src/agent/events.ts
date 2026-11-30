@@ -61,6 +61,8 @@ export interface PreparedRun {
 	selectedModel?: { providerID: string; modelID: string };
 	getSelectedModel?(): { providerID: string; modelID: string } | undefined;
 	onNativeBound?(ref: NativeRef): void;
+	/** Core verifies an already-submitted native turn's original START-ready reply lease, including detached generations. */
+	assertReplySettlement?(ref: NativeRef): void;
 	/** Legacy transcript file key only; not an authorization source. */
 	transcriptKey?: string;
 	systemPrompt: string;
@@ -133,6 +135,8 @@ export type CapabilityEffect =
 	| { kind: 'compact'; controlId: string; summaryId?: string; summary: boolean }
 	| { kind: 'model'; providerId: string; modelId: string; effective: 'next_request' };
 export interface AgentCapabilityResult {
+	/** Set by core for driver-specific receipt evidence; retained for authenticated replay. */
+	framework?: string;
 	status: 'accepted' | 'completed' | 'failed' | 'noop' | 'unsupported' | 'unknown';
 	text?: string;
 	nativeResult?: unknown;
@@ -150,7 +154,7 @@ export interface NativeTurnEvent {
 }
 export interface CapabilityExecution {
 	requestId: string; conversation: BoundConversation; systemPrompt: string; contextKey: string;
-	promptOwner: string; authorizationEpoch: string;
+	promptOwner: string; authorizationEpoch?: string;
 	selectedModel?: { providerID: string; modelID: string };
 	getSelectedModel?(): { providerID: string; modelID: string } | undefined;
 	saveRecovery(value: { version: number; value: unknown }): Promise<void>;
@@ -161,10 +165,11 @@ export interface CapabilityExecution {
 	/** Clear only: settle this reserved request and rotate its idle conversation atomically. */
 	completeCcClear?(inputId: string, newSessionId: string): AgentCapabilityResult;
 	selectModel(model: { providerID: string; modelID: string }): Promise<void>;
-	replaceSession(id: string, state: { version: number; value: unknown }): Promise<number>;
+	/** Optional model snapshot is checked atomically with generation; null means explicitly unselected. */
+	replaceSession(id: string, state: { version: number; value: unknown }, expectedModel?: { providerID: string; modelID: string } | null): Promise<number>;
 	emit(event: { type: 'receipt'; receipt: AgentCapabilityResult } | { type: 'turn'; turn: NativeTurnEvent }): Promise<void>;
-	/** Returned only after the exact native unit's START receipt confirms its thinking target. */
-	bindTurn(turn: NativeTurnEvent): Promise<{ token: string; runId: string; thinkingId: string }>;
+	/** A pending ready reserves correlation only; the returned lease still requires durable proof and exact START. */
+	bindTurn(turn: NativeTurnEvent, ready?: Promise<void>): Promise<{ token: string; runId: string; thinkingId: string; relation?: 'new' | 'attached' }>;
 }
 
 /** Disconnect could not confirm that driver-owned processes or shared writes have stopped. */
@@ -182,6 +187,16 @@ export interface AgentDriver {
 	/** Absence means unsupported; never infer support from the framework name. */
 	discoverCapabilities?(input: AgentCapabilityContext): Promise<AgentCapabilityCatalog>;
 	executeCapability?(input: AgentCapabilityInvocation): Promise<AgentCapabilityResult>;
+	/** Additional durable native evidence for proof-first turn binding; core still owns admission and leases. */
+	readonly turnBindingProof?: {
+		assertInput(state: Record<string, unknown> | undefined, recovery: unknown, ref: NativeRef, requestId: string, proofReady: boolean): 'new' | 'attached';
+		assertOrigin(recovery: unknown, ref: NativeRef): void;
+		attachmentTarget(recovery: unknown, ref?: NativeRef): NativeRef | undefined;
+		bindSubmittedRun(recovery: { version: number; value: unknown } | undefined, ref: NativeRef, runId: string): { version: number; value: unknown };
+		matchesRun(recovery: unknown, ref: NativeRef, requireOrigin: boolean): boolean;
+	};
+	/** Optional proof-first ordinary input; absence preserves the prepared START-before-native path. */
+	createNativeInput?(input: { message: string; workspace: string; signal: AbortSignal; execution: CapabilityExecution }): AgentRun;
 	createRun(input: PreparedRun): AgentRun;
 	disconnect(): Promise<void>;
 	/** Preserve provider-specific thinking presentation without an identity-routing branch. */

@@ -6,7 +6,7 @@ import { parseSessionKey } from './session-key.js';
 import type { AgentCapabilityResult, NativeRef } from '../agent/events.js';
 
 export interface ControlEntry {
- requestId: string; fingerprint: string; authorizationEpoch: string; generation: number;
+ requestId: string; fingerprint: string; authorizationEpoch: string | null; generation: number;
  state: 'prepared' | 'submitted' | 'settled'; nativeRef?: NativeRef; receipt?: AgentCapabilityResult; recovery?: RecoveryData;
 	ccCompactInputId?: string;
 	/** Process containment is independent of the public command receipt. */
@@ -49,6 +49,8 @@ export interface ConversationRecord {
 	ccResumeFailure?: { sessionId: string; generation: number };
 	controls?: ControlEntry[];
 	selectedModel?: { providerID: string; modelID: string };
+	/** Once a Codex persistent shell is admitted, no generation may downgrade replies to V1/V2. */
+	replyBindingRequired?: true;
 	/** Only explicit native fresh-session reset detaches old execution, never legacy reset. */
 	detachedGenerations?: number[];
 }
@@ -90,6 +92,8 @@ export interface BoundConversationRun {
 	readonly nativeState: ConversationRecord['nativeState'];
 	/** Synchronous, side-effect-free gate checked immediately before native submission. */
 	assertCurrent(): void;
+	/** Exact already-submitted Codex turn only; never authorizes new input or state writes. */
+	assertReplySettlement(ref: NativeRef): void;
 	saveNativeState(provider: Provider, state: Record<string, unknown>): void;
 	registerNativeAlias(provider: Provider, id: string, runtimeScope?: string): void;
 	registerNative(provider: Provider, id: string, state?: Record<string, unknown>, runtimeScope?: string): void;
@@ -185,6 +189,9 @@ export class ConversationStore {
 			const missing = newlyActive.records.filter((r) => !this.byIdentity.has(identityKey(r.serverNamespace, r.identityId, r.roomId)));
 			if (missing.length) this.commit([...this.snapshot.records, ...missing]);
 		}
+		// Upgrade the staged native flag before exposing any current or old-generation alias.
+		if (this.snapshot.records.some((r) => r.nativeState.codex?.nativeControls === true && !r.replyBindingRequired))
+			this.commit(this.snapshot.records.map((r) => r.nativeState.codex?.nativeControls === true ? { ...r, replyBindingRequired: true } : r));
 		// Persist the legacy CC cwd gate even for snapshots created before this safety check.
 		// A process restart is not evidence that a native run stopped.
 		if (this.snapshot.records.some((r) => (executionRuns(r).length && r.state !== 'stop_unconfirmed') ||
@@ -319,9 +326,11 @@ export class ConversationStore {
 	}
 
 	/** Native controls share this store's atomic writer; there is deliberately no mutation retry queue. */
-	prepareControl(uid: string, room: string, requestId: string, fingerprint: string, authorizationEpoch: string): { fresh: boolean; entry: ControlEntry } {
-		if (![requestId, fingerprint, authorizationEpoch].every(validId)) throw new Error('invalid control');
+	prepareControl(uid: string, room: string, requestId: string, fingerprint: string, authorizationEpoch: string | null): { fresh: boolean; entry: ControlEntry } {
+		if (![requestId, fingerprint].every(validId) || (authorizationEpoch !== null && !validId(authorizationEpoch))) throw new Error('invalid control');
 		const r = this.getOrCreate(uid, room);
+		// Only ordinary Codex DMs have no requested group epoch. Commands still require one at ingress.
+		if (authorizationEpoch === null && r.adapterInstanceId !== 'codex') throw new Error('invalid control');
 		const prior = r.controls?.find((c) => c.requestId === requestId);
 		if (prior) {
 			if (prior.fingerprint !== fingerprint || prior.authorizationEpoch !== authorizationEpoch) throw new Error('request_id_conflict');
@@ -444,10 +453,13 @@ export class ConversationStore {
 		if (!validId(model.providerID) || !validId(model.modelID)) throw new Error('invalid model');
 		const r = this.assertGeneration(uid, room, generation); r.selectedModel = copy(model); this.replace(r);
 	}
-	replaceNativeSession(uid: string, room: string, generation: number, provider: Provider, id: string, state: Record<string, unknown>): ConversationRecord {
+	replaceNativeSession(uid: string, room: string, generation: number, provider: Provider, id: string, state: Record<string, unknown>, expectedModel?: ConversationRecord['selectedModel'] | null): ConversationRecord {
 		this.assertProvider(provider, uid);
 		const old = this.assertGeneration(uid, room, generation);
 		if (hasUnconfirmedCcCompact(old)) throw new Error('CC_COMPACT_FENCED');
+		if (expectedModel !== undefined && ((expectedModel !== null && (!validId(expectedModel.providerID) || !validId(expectedModel.modelID))) ||
+			(old.selectedModel?.providerID ?? null) !== (expectedModel?.providerID ?? null) ||
+			(old.selectedModel?.modelID ?? null) !== (expectedModel?.modelID ?? null))) throw new Error('MODEL_SELECTION_CONFLICT');
 		if (!validId(id) || !Number.isSafeInteger(generation + 1)) throw new Error('invalid native reset');
 		if (provider === 'opencode') this.assertOpencodeDirectoryOwner(old.conversationId, state.directory as string);
 		const r: ConversationRecord = { ...old, generation: generation + 1, contextKey: randomBytes(32).toString('hex'),
@@ -456,6 +468,7 @@ export class ConversationStore {
 			replyBindings: (old.replyBindings ?? []).filter((b) => b.thinkingId && b.authorizationEpoch &&
 				(old.pendingRuns ?? []).some((run) => run.runId === b.runId)).map((b) => ({ ...b,
 					nativeAliases: b.generation === generation ? copy(old.nativeAliases) : b.nativeAliases })) };
+		this.assertCodexNativeWrite(r, provider, state);
 		this.commit(this.snapshot.records.map((item) => item.conversationId === r.conversationId ? r : item), {
 			revokedKeys: [...(this.snapshot.revokedKeys ?? []), old.contextKey],
 			revokedAliases: [...(this.snapshot.revokedAliases ?? []), ...old.nativeAliases],
@@ -522,6 +535,20 @@ export class ConversationStore {
 			conversationId, generation, contextKey: record.contextKey, nativeState: copy(record.nativeState),
 			replyToken: binding.token,
 			assertCurrent: () => { current(); },
+			assertReplySettlement: (ref) => {
+				const target = this.resolveReplyBinding(binding.token);
+				const context = this.resolveReplyContext(binding.token, [{ provider: 'codex', nativeId: ref.sessionId }]);
+				const pending = context?.pendingRuns?.find((run) => run.runId === runId && run.generation === generation);
+				const value = pending?.recovery?.value as { provider?: string; runId?: string; nativeRef?: NativeRef;
+					submission?: { method?: string; requestId?: string; threadId?: string } } | undefined;
+				if (this.closed || !validId(ref.turnId) || !context || context.adapterInstanceId !== 'codex' || context.state === 'disabled' ||
+					context.conversationId !== conversationId || context.generation !== generation || !target || target.runId !== runId ||
+					target.authorizationEpoch !== options?.authorizationEpoch ||
+					value?.provider !== 'codex' || value.runId !== runId || value.nativeRef?.sessionId !== ref.sessionId || value.nativeRef.turnId !== ref.turnId ||
+					value.submission?.method !== 'turn/start' || value.submission.requestId !== `${runId}:turn` || value.submission.threadId !== ref.sessionId)
+					throw new Error('NATIVE_REPLY_SETTLEMENT_UNCONFIRMED');
+				if (this.byIdentity.get(identityKey(this.options.serverNamespace, identityId, roomId))?.generation === generation) current();
+			},
 			saveNativeState: (provider, state) => {
 				current(); this.assertProvider(provider, identityId);
 				if (!state || typeof state !== 'object' || Array.isArray(state)) throw new Error('invalid native state');
@@ -704,6 +731,7 @@ export class ConversationStore {
 				state.legacyConfirmationRequired !== false) throw new Error('Codex confirmed thread cannot change native provenance');
 		} else if ('originalPrompt' in state || 'legacyConfirmationRequired' in state)
 			throw new Error('Codex original prompt requires offline owner confirmation');
+		if (state.nativeControls === true) record.replyBindingRequired = true;
 	}
 
 	/** #343: agent-facing CC native writes cannot persist a resumable session without its original cwd,
@@ -911,6 +939,7 @@ export class ConversationStore {
 				!Number.isSafeInteger(r.generation) || r.generation < 1 || !['ready', 'suspended', 'stop_unconfirmed', 'disabled'].includes(r.state) ||
 				!Array.isArray(r.nativeAliases) || !r.nativeState || typeof r.nativeState !== 'object' || Array.isArray(r.nativeState) ||
 				(r.pendingRuns !== undefined && !Array.isArray(r.pendingRuns))) throw new Error('invalid conversation record');
+			if (r.replyBindingRequired !== undefined && r.replyBindingRequired !== true) throw new Error('invalid reply binding requirement');
 			if (r.codexThreadConfirmation !== undefined && (!r.codexThreadConfirmation ||
 				!validId(r.codexThreadConfirmation.threadId) || !validId(r.codexThreadConfirmation.workspace) ||
 				!isAbsolute(r.codexThreadConfirmation.workspace) ||
@@ -940,7 +969,7 @@ export class ConversationStore {
 			if (r.detachedGenerations && (!Array.isArray(r.detachedGenerations) || r.detachedGenerations.some((g) => !Number.isSafeInteger(g) || g < 1 || g >= r.generation))) throw new Error('invalid detached generation');
 			if (r.selectedModel && (!validId(r.selectedModel.providerID) || !validId(r.selectedModel.modelID))) throw new Error('invalid selected model');
 			if (r.controls && (!Array.isArray(r.controls) || r.controls.length > 10000 || new Set(r.controls.map((c) => c.requestId)).size !== r.controls.length ||
-				r.controls.some((c) => !validId(c.requestId) || !validId(c.fingerprint) || !validId(c.authorizationEpoch) || !Number.isSafeInteger(c.generation) || c.generation < 1 || c.generation > r.generation || !['prepared', 'submitted', 'settled'].includes(c.state) ||
+				r.controls.some((c) => !validId(c.requestId) || !validId(c.fingerprint) || !(validId(c.authorizationEpoch) || (r.adapterInstanceId === 'codex' && c.authorizationEpoch === null)) || !Number.isSafeInteger(c.generation) || c.generation < 1 || c.generation > r.generation || !['prepared', 'submitted', 'settled'].includes(c.state) ||
 					(c.ccCompactInputId !== undefined && (!validId(c.ccCompactInputId) || r.adapterInstanceId !== 'cc' || c.state === 'prepared' ||
 						!validId(c.nativeRef?.sessionId) || Object.keys(c.nativeRef).length !== 1)) ||
 					(c.ccCompactFence !== undefined && (c.ccCompactFence !== true || c.ccCompactInputId === undefined))))) throw new Error('invalid control journal');

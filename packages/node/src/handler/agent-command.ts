@@ -78,6 +78,8 @@ export class AgentCommandHandler {
    const context: AgentCapabilityContext = { workspace, signal: abort.signal, ...(this.driver.type === 'cc' ? {
     roomType, isOwner, authorizationEpoch, ...(workspace && !request.context.workspaceDir?.trim() ? { defaultWorkspace: true } : {}),
    } : {}) };
+   const receiptFramework = this.driver.type === 'codex' && (request.capabilityId?.startsWith('skill:') || request.capabilityId === 'session.compact')
+    ? { framework: this.driver.type } : {};
    if (mutation) {
     if (!this.preparation) return { ...correlation, status: 'unsupported', error: 'execution_not_supported' };
     const prepared = matchingInvocationPending
@@ -92,7 +94,7 @@ export class AgentCommandHandler {
       if (timer) clearTimeout(timer);
       if (timedOut) return; // unknown cannot be erased by a late ACK.
      }
-     await prepared.execution.emit(event);
+     await prepared.execution.emit(event.type === 'receipt' ? { ...event, receipt: { ...event.receipt, ...receiptFramework } } : event);
     } };
    }
    const execute = async (): Promise<AgentCommandResponse> => {
@@ -111,7 +113,7 @@ export class AgentCommandHandler {
      ...(ccScopedList ? { conversation: this.preparation?.conversation?.(request) } : {}) }); }
     catch { result = { status: mutation ? 'unknown' : 'failed', error: 'native_request_failed' }; }
     if (execution) {
-     result = { ...result, phase: 'outcome', ...(timedOut && ['completed', 'failed', 'noop'].includes(result.status) ? { reconciled: true } : {}) };
+     result = { ...result, ...receiptFramework, phase: 'outcome', ...(timedOut && ['completed', 'failed', 'noop'].includes(result.status) ? { reconciled: true } : {}) };
      await execution.emit({ type: 'receipt', receipt: result });
     }
     return { ...result, ...correlation };

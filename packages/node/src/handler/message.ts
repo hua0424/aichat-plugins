@@ -21,7 +21,7 @@ import type { AgentCommandRequest } from '../stream/protocol.js';
 import type { CapabilityExecution, AgentCapabilityResult, NativeTurnEvent, NativeRef } from '../agent/events.js';
 import type { CapabilityRegistry } from '../capability/registry.js';
 import type { AgentRun, PreparedRun } from '../agent/events.js';
-import { hasUnconfirmedCcCompact, suspensionReason, type ConversationStore, type SuspensionReason } from '../capability/conversations.js';
+import { hasUnconfirmedCcCompact, suspensionReason, type ConversationRecord, type ConversationStore, type SuspensionReason } from '../capability/conversations.js';
 
 /**
  * REQ-004 S4: THINKING_END content 帧安全上限（字节）。
@@ -102,6 +102,7 @@ interface ThinkingSession {
 	 * generation at START time — the server re-derives it from current facts and rejects a stale one.
 	 */
 	authorizationEpoch?: string;
+	dm?: NativeDmSender;
 }
 
 /**
@@ -151,6 +152,9 @@ function isAdmissionDenial(error: string | undefined): boolean {
 /**
  * 最近一次收到的用户消息上下文
  */
+interface NativeDmSender { uid: string; isOwner: boolean; connection: number }
+interface NativeInputScope { roomId: string; requestId: string; authorizationEpoch?: string; dm?: NativeDmSender; dmCommand?: boolean }
+interface NativeOrdinaryOwner { agent: () => AgentRun; abort: AbortController; triggerMsgId: string }
 interface LastMessageContext {
 	// REQ-029 (#29): roomId/fromUid are opaque strings (>2^53-safe).
 	roomId: string;
@@ -179,6 +183,7 @@ interface LastMessageContext {
 	 * generation it was enqueued under, so a later approval cannot retroactively authorize it.
 	 */
 	authorizationEpoch?: string;
+	dm?: NativeDmSender;
 }
 
 /**
@@ -445,7 +450,10 @@ export class MessageHandler {
 		const ccSessionControl = ccClear || (this.driver.type === 'cc' && request.capabilityId === 'session.compact');
 		const ccSkill = this.driver.type === 'cc' && request.capabilityId?.startsWith('skill:');
 		const ccScoped = ccSessionControl || ccSkill;
-		const connection = ccScoped ? this.ws.openConnectionAttempt : undefined;
+		const connection = this.ws.openConnectionAttempt;
+		const dmCommand = this.driver.type === 'codex' && request.context.roomType === 2;
+		const dm = dmCommand && connection !== undefined && request.context.counterpartUid && typeof request.context.isOwner === 'boolean'
+			? { uid: request.context.counterpartUid, isOwner: request.context.isOwner, connection } : undefined;
 		if (ccScoped && (store.get(this.selfUid, room)?.state !== 'ready' || Number(expectedGeneration) === 0 ||
 			!this.ccCommandAdmissionMatches(room, epoch, request.context, connection, ccSessionControl))) {
 			return { receipt: { status: request.reconcileOnly ? 'unknown' : 'failed', error: 'authorization_changed' } };
@@ -519,21 +527,13 @@ export class MessageHandler {
 				throw new Error('Claude command authorization changed');
 		};
 		const systemPrompt = this.templates ? buildSystemPrompt(this.templates, { displayName: await this.resolveSelfName(), uid: this.selfUid, persona: this.persona }) : '';
-		const execution: CapabilityExecution = {
-			requestId: request.requestId, systemPrompt, contextKey: record.contextKey, promptOwner: this.selfUid, authorizationEpoch: epoch,
-			selectedModel: record.selectedModel,
-			getSelectedModel: () => store.assertGeneration(this.selfUid, room, generation).selectedModel,
-			conversation: { id: record.conversationId, generation, assertCurrent,
-				nativeState: record.nativeState[this.driver.type] ? { version: 1, value: record.nativeState[this.driver.type] } : undefined,
-				saveNativeState: async (state) => { assertCurrent(); store.saveControlNativeState(this.selfUid, room, generation, this.driver.type, state.value as Record<string, unknown>); },
-				registerNativeAlias: async (alias) => { assertCurrent(); store.registerNative(this.driver.type, alias.id, this.selfUid, room, undefined, alias.scope); },
-				registerNative: async (id, state) => { assertCurrent(); store.registerNative(this.driver.type, id, this.selfUid, room, state.value as Record<string, unknown>); },
-			},
-			saveRecovery: async (value) => store.saveControlRecovery(this.selfUid, room, request.requestId, value),
-			submitted: async (ref) => {
-				if (ccScoped) throw new Error('Scoped Claude commands cannot use generic native submission');
-				assertCurrent(); store.submitControl(this.selfUid, room, request.requestId, ref);
-			},
+		const execution = this.controlExecution({ requestId: request.requestId, roomId: room, authorizationEpoch: epoch, dm, dmCommand },
+			ccScoped ? record : store.assertGeneration(this.selfUid, room, generation), systemPrompt,
+			(receipt) => { void this.apiClient?.reportAgentCommandResult({ ...receipt, requestId: request.requestId, roomId: room })
+				.catch(() => console.error('[command] control receipt publication failed; retained for explicit query')); }, undefined, ccScoped ? assertCurrent : undefined);
+		if (!ccScoped) return { execution };
+		return { execution: { ...execution,
+			submitted: async () => { throw new Error('Scoped Claude commands cannot use generic native submission'); },
 			...(ccSessionControl ? { reserveCcCompact: (sessionId: string, inputId: string) => {
 				assertCurrent();
 				store.submitCcCompact(this.selfUid, room, request.requestId, sessionId, inputId);
@@ -543,25 +543,85 @@ export class MessageHandler {
 				assertCurrent();
 				return store.completeCcClear(this.selfUid, room, request.requestId, inputId, newSessionId, workspace);
 			} } : {}),
+		} };
+	}
+	private nativeAdmissionMatches({ roomId: room, authorizationEpoch: epoch, dm, dmCommand }: Omit<NativeInputScope, 'requestId'>): boolean {
+		if (dm || dmCommand) return !!dm && this.ws.openConnectionAttempt === dm.connection && (dmCommand ? /^[a-f0-9]{32}$/.test(epoch ?? '') : epoch === undefined);
+		if (!epoch) return false;
+		const config = this.groupConfigCache.get(this.selfUid, room);
+		return config?.approved === true && config.authorizationEpoch === epoch && !this.groupConfigCache.isStale(this.selfUid, room);
+	}
+
+	private controlExecution(scope: NativeInputScope, record: ConversationRecord, systemPrompt: string,
+		report?: (receipt: AgentCapabilityResult) => void, owner?: NativeOrdinaryOwner, assertCcCurrent?: () => void): CapabilityExecution {
+		const store = this.getConversations(), room = scope.roomId, epoch = scope.authorizationEpoch, requestId = scope.requestId;
+		const generation = record.generation, provider = this.driver.type;
+		const assertCurrent = assertCcCurrent ?? (() => {
+			const current = store.assertGeneration(this.selfUid, room, generation);
+			if (owner && (current.state !== 'ready' || !this.nativeAdmissionMatches(scope)))
+				throw new Error('native ordinary authorization changed');
+		});
+		return {
+			requestId, systemPrompt, contextKey: record.contextKey, promptOwner: this.selfUid, authorizationEpoch: epoch,
+			selectedModel: record.selectedModel,
+			getSelectedModel: () => store.assertGeneration(this.selfUid, room, generation).selectedModel,
+			conversation: { id: record.conversationId, generation, assertCurrent,
+				get nativeState() {
+					const state = (provider === 'codex' ? store.assertGeneration(record.identityId, room, generation) : record).nativeState[provider];
+					return state ? { version: 1 as const, value: state } : undefined;
+				},
+				saveNativeState: async (state) => { assertCurrent(); store.saveControlNativeState(this.selfUid, room, generation, this.driver.type, state.value as Record<string, unknown>); },
+				registerNativeAlias: async (alias) => { assertCurrent(); store.registerNative(this.driver.type, alias.id, this.selfUid, room, undefined, alias.scope); },
+				registerNative: async (id, state) => { assertCurrent(); store.registerNative(this.driver.type, id, this.selfUid, room, state.value as Record<string, unknown>); },
+			},
+			saveRecovery: async (value) => store.saveControlRecovery(this.selfUid, room, requestId, value),
+			submitted: async (ref) => {
+				assertCurrent();
+				// Ordinary chat has no server-authorized command envelope. Do not steer a known old-epoch owner.
+				if (this.driver.turnBindingProof) {
+					const target = this.driver.turnBindingProof.attachmentTarget(store.getControl(this.selfUid, room, requestId)?.recovery?.value, ref);
+					if (target) {
+						const original = this.nativeThinking.get(this.nativeKey(record.conversationId, generation, target));
+						const dm = scope.dm;
+						if ((owner || scope.dmCommand) && original && original.authorizationEpoch !== epoch)
+							throw new Error('native steer authorization changed');
+						if (dm || scope.dmCommand || original?.dm) {
+							const prior = original?.dm;
+							if (!dm || !prior || !this.nativeAdmissionMatches(scope) || prior.uid !== dm.uid || prior.isOwner !== dm.isOwner || prior.connection !== dm.connection)
+								throw new Error('native steer participant changed');
+						}
+					}
+				}
+				store.submitControl(this.selfUid, room, requestId, ref);
+			},
 			selectModel: async (model) => store.selectModel(this.selfUid, room, generation, model),
-			replaceSession: async (id, state) => {
-				const next = store.replaceNativeSession(this.selfUid, room, generation, this.driver.type, id, state.value as Record<string, unknown>);
+			replaceSession: async (id, state, expectedModel) => {
+				const next = store.replaceNativeSession(this.selfUid, room, generation, this.driver.type, id, state.value as Record<string, unknown>, expectedModel);
+				for (const session of this.nativeThinking.values()) if (session.roomId === room && session.run?.generation === generation && session.timeoutId) {
+					clearTimeout(session.timeoutId); session.timeoutId = undefined;
+				}
 				const key = bindingKey(this.selfUid, room), old = this.thinkingSessions.get(key);
 				if (old?.run?.generation === generation) {
 					this.thinkingSessions.delete(key); old.sessionKey = `${key}:retired:${generation}`; this.thinkingSessions.set(old.sessionKey, old);
 				}
 				return next.generation;
 			},
-			bindTurn: (turn) => this.bindCommandTurn(request, turn),
+			bindTurn: (turn, ready) => this.bindCommandTurn(scope, turn, ready, owner),
 			emit: async (event) => {
 				if (event.type === 'turn') { this.settleCommandTurn(event.turn); return; }
-				const receipt = store.recordControl(this.selfUid, room, request.requestId, event.receipt);
-				// Reporting must not block native SSE, START-ready or shell hooks; server CAS orders receipts.
-				void this.apiClient?.reportAgentCommandResult({ ...receipt, requestId: request.requestId, roomId: room })
-					.catch(() => console.error('[command] control receipt publication failed; retained for explicit query'));
+				const receipt = store.recordControl(this.selfUid, room, requestId, event.receipt);
+				if (owner && receipt.status === 'unknown' && receipt.nativeRef && store.get(this.selfUid, room)?.generation === generation) {
+					const key = this.nativeKey(record.conversationId, generation, receipt.nativeRef), session = this.nativeThinking.get(key);
+					if (session?.run?.agent === owner.agent() && session.run.generation === generation && !this.nativeTerminal.has(key) &&
+						store.get(this.selfUid, room)?.pendingRuns?.some(run => run.runId === session.run!.id && run.generation === generation)) {
+						if (session.timeoutId) { clearTimeout(session.timeoutId); session.timeoutId = undefined; }
+						store.markStopUnconfirmed(session.run.id);
+					}
+				}
+				// Ordinary inputs have no command-result transport; both use the same durable control.
+				report?.(receipt);
 			},
 		};
-		return { execution };
 	}
 
 	private settleRecoveredControl(request: AgentCommandRequest, receipt: AgentCapabilityResult, generation: number): void {
@@ -588,37 +648,85 @@ export class MessageHandler {
 			requestIds: [request.requestId], relation: 'attached', phase: receipt.status === 'completed' ? 'completed' : 'failed' });
 	}
 
-	private bindCommandTurn(request: AgentCommandRequest, turn: NativeTurnEvent): Promise<{ token: string; runId: string; thinkingId: string }> {
+	private bindCommandTurn(request: NativeInputScope, turn: NativeTurnEvent, ready?: Promise<void>,
+		owner?: NativeOrdinaryOwner): Promise<{ token: string; runId: string; thinkingId: string; relation?: 'new' | 'attached' }> {
+		const store = this.getConversations(), proof = this.driver.turnBindingProof, provider = this.driver.type;
+		const validateInput = (proofReady = true) => {
+			const record = store.assertGeneration(this.selfUid, request.roomId, turn.generation);
+			const control = store.getControl(this.selfUid, request.roomId, request.requestId);
+			if (record.adapterInstanceId !== provider || record.conversationId !== turn.conversationId || record.identityId !== this.selfUid ||
+				(owner && (record.state !== 'ready' || !this.nativeAdmissionMatches(request))) ||
+				(!request.authorizationEpoch && !(owner && request.dm)) || !control || control.authorizationEpoch !== (request.authorizationEpoch ?? null) ||
+				control.generation !== turn.generation || control.state !== 'submitted' || turn.phase !== 'bound' ||
+				turn.requestIds.length !== 1 || turn.requestIds[0] !== request.requestId) throw new Error('native input association unconfirmed');
+			const relation = proof!.assertInput(record.nativeState[provider], control.recovery?.value, turn.nativeRef, request.requestId, proofReady);
+			if (relation === 'attached' && !this.nativeAdmissionMatches(request))
+				throw new Error('native input authorization changed');
+			return record;
+		};
+		if (proof) { try { validateInput(!ready); } catch (error) { return Promise.reject(error); } }
 		const key = this.nativeKey(turn.conversationId, turn.generation, turn.nativeRef);
 		if (this.nativeTerminal.has(key)) {
+			if (proof) return Promise.reject(new Error('native turn already terminal'));
 			const completed = this.nativeTerminal.get(key);
 			return completed && this.getConversations().resolveReplyBinding(completed.token)
 				? Promise.resolve(completed) : Promise.reject(new Error('completed native binding unavailable'));
 		}
+		const validateLease = (binding: { token: string; runId: string; thinkingId: string }) => {
+			const record = validateInput(), lease = store.resolveReplyBinding(binding.token);
+			const context = store.resolveReplyContext(binding.token, [{ provider, nativeId: turn.nativeRef.sessionId }]);
+			const original = record.pendingRuns?.find((r) => r.runId === binding.runId && r.generation === turn.generation);
+			if (!lease || lease.runId !== binding.runId || lease.thinkingId !== binding.thinkingId || lease.generation !== turn.generation ||
+				lease.conversationId !== record.conversationId || lease.authorizationEpoch !== request.authorizationEpoch ||
+				context?.identityId !== this.selfUid || context.roomId !== request.roomId || context.conversationId !== record.conversationId ||
+				context.generation !== turn.generation || !original || !proof!.matchesRun(original.recovery?.value, turn.nativeRef, true))
+				throw new Error('original native START lease unconfirmed');
+		};
 		const existing = this.nativeBindings.get(key);
-		if (existing) return existing;
+		if (existing) return !proof ? existing : Promise.all([existing, ready]).then(([binding]) => {
+			if (this.nativeTerminal.has(key)) throw new Error('native turn already terminal');
+			validateLease(binding);
+			return { ...binding, relation: 'attached' as const };
+		});
 		const pending = (async () => {
-			const store = this.getConversations();
+			if (ready) await ready;
 			const record = store.assertGeneration(this.selfUid, request.roomId, turn.generation);
-			if (record.conversationId !== turn.conversationId || !turn.nativeRef.messageId || !turn.nativeRef.inputId || turn.nativeRef.parentId !== turn.nativeRef.inputId) throw new Error('native turn association unconfirmed');
+			if (proof) {
+				validateInput();
+				proof.assertOrigin(store.getControl(this.selfUid, request.roomId, request.requestId)?.recovery?.value, turn.nativeRef);
+				if (record.pendingRuns?.some(run => proof.matchesRun(run.recovery?.value, turn.nativeRef, false)))
+					throw new Error('original native owner exists but its START lease is unconfirmed');
+			}
+			else if (record.conversationId !== turn.conversationId || !turn.nativeRef.messageId || !turn.nativeRef.inputId || turn.nativeRef.parentId !== turn.nativeRef.inputId) throw new Error('native turn association unconfirmed');
 			const runId = randomUUID();
-			const bound = store.beginRun(this.selfUid, request.roomId, runId, { authorizationEpoch: request.context.authorizationEpoch, nativeTurn: turn.nativeRef });
-			// This lifecycle is created AFTER native proof; it does not submit another AgentRun.
-			const agent: AgentRun = { events: { async *[Symbol.asyncIterator]() {} }, cancel: async () => ({ status: 'unsupported' }), dispose: async () => {} };
-			const session: ThinkingSession = { sessionKey: `native:${key}`, thinkingId: '', roomId: request.roomId, triggerMsgId: '',
-				startTime: Date.now(), accumulatedContent: '', finalized: false, events: [], authorizationEpoch: request.context.authorizationEpoch,
-				run: { id: runId, generation: turn.generation, agent, abort: new AbortController() } };
+			const bound = store.beginRun(this.selfUid, request.roomId, runId, { authorizationEpoch: request.authorizationEpoch, nativeTurn: turn.nativeRef });
+			if (proof) {
+				await bound.saveRecovery(store.getControl(this.selfUid, request.roomId, request.requestId)!.recovery!);
+				validateInput();
+			}
+			// This lifecycle is created AFTER native proof; ordinary input retains its real resource owner.
+			const agent: AgentRun = owner?.agent() ?? { events: { async *[Symbol.asyncIterator]() {} }, cancel: async () => ({ status: 'unsupported' }), dispose: async () => {} };
+			const session: ThinkingSession = { sessionKey: `native:${key}`, thinkingId: '', roomId: request.roomId, triggerMsgId: owner?.triggerMsgId ?? '',
+				startTime: Date.now(), accumulatedContent: '', finalized: false, events: [], authorizationEpoch: request.authorizationEpoch, dm: request.dm,
+				run: { id: runId, generation: turn.generation, agent, abort: owner?.abort ?? new AbortController() } };
 			this.nativeThinking.set(key, session); this.thinkingSessions.set(session.sessionKey, session);
+			if (owner) session.timeoutId = setTimeout(() => {
+				if (session.finalized || this.nativeThinking.get(key) !== session || store.get(this.selfUid, session.roomId)?.generation !== turn.generation) return;
+				session.finalized = true;
+				this.sendThinkingEnd(session, { durationMs: Date.now() - session.startTime, status: 'error', error: 'thinking_session_timeout', content: session.accumulatedContent });
+				this.teardownSession(session, session.roomId, true);
+			}, Math.max(1, this.THINKING_SESSION_TIMEOUT_MS - (Date.now() - session.startTime)));
 			const retry = setInterval(() => { if (this.ws.isConnected) this.sendThinkingStart(session); }, 2_000); retry.unref?.();
 			const deadline = setTimeout(() => { this.forgetThinkingStart(runId); }, this.startReceiptTimeout()); deadline.unref?.();
 			this.pendingThinkingStarts.set(runId, { session, retry, deadline });
 			const receipt = this.waitStartReceipt(runId); this.sendThinkingStart(session);
 			const outcome = await receipt;
 			if (outcome.status !== 'admitted') {
-				this.forgetThinkingStart(runId); store.markStopUnconfirmed(runId);
+				this.forgetThinkingStart(runId); if (session.timeoutId) clearTimeout(session.timeoutId); store.markStopUnconfirmed(runId);
 				throw new Error('native START receipt unconfirmed');
 			}
-			return { token: bound.replyToken, runId, thinkingId: outcome.thinkingId };
+			if (proof) validateLease({ token: bound.replyToken, runId, thinkingId: outcome.thinkingId });
+			return { token: bound.replyToken, runId, thinkingId: outcome.thinkingId, ...(proof ? { relation: 'new' as const } : {}) };
 		})();
 		this.nativeBindings.set(key, pending);
 		return pending;
@@ -628,9 +736,13 @@ export class MessageHandler {
 		if (!session || this.nativeTerminal.has(key)) return;
 		if (turn.event) { session.events.push(turn.event); if (turn.event.type === 'thinking') session.accumulatedContent += turn.event.text; }
 		if (turn.phase === 'bound') return;
-		this.nativeTerminal.set(key, null); session.finalized = true;
-		this.sendThinkingEnd(session, { durationMs: Date.now() - session.startTime, status: turn.phase === 'completed' ? 'complete' : 'error',
-			...(turn.phase !== 'completed' ? { error: 'native_request_failed' } : {}), content: session.accumulatedContent });
+		this.nativeTerminal.set(key, null);
+		if (session.timeoutId) { clearTimeout(session.timeoutId); session.timeoutId = undefined; }
+		if (!session.finalized) {
+			session.finalized = true;
+			this.sendThinkingEnd(session, { durationMs: Date.now() - session.startTime, status: turn.phase === 'completed' ? 'complete' : 'error',
+				...(turn.phase !== 'completed' ? { error: 'native_request_failed' } : {}), content: session.accumulatedContent });
+		}
 		this.releaseRun(session);
 	}
 
@@ -799,7 +911,7 @@ export class MessageHandler {
 	private runReady(roomId: string): boolean {
 		if (!this.getConversations) return true;
 		const record = this.getConversations().get(this.selfUid, roomId);
-		return !record || (record.state === 'ready' && !record.pendingRuns?.some((run) => !record.detachedGenerations?.includes(run.generation)));
+		return !record || (record.state === 'ready' && (Boolean(this.driver.createNativeInput) || !record.pendingRuns?.some((run) => !record.detachedGenerations?.includes(run.generation))));
 	}
 
 	/**
@@ -912,6 +1024,7 @@ export class MessageHandler {
 
 	private async handleReceiveMessage(data: ReceivedMessage): Promise<void> {
 		const msgId = String(data.message.id);
+		const connection = this.ws.openConnectionAttempt;
 
 		// 1. 发送 ACK（REQ-029 #29: msgId 作为不透明字符串发送，绝不 Number()——>2^53 会精度丢失）
 		this.ws.send(WSReqType.ACK, {
@@ -1003,8 +1116,12 @@ export class MessageHandler {
 		const fromName = data.fromUser.name ?? 'unknown';
 		// aichatoverview#485 (T4): freeze the authorization generation this input arrived under.
 		// The generation belongs to the INPUT, never to the moment a queued turn finally starts.
-		const authorizationEpoch = this.groupConfigCache.get(this.selfUid, roomId)?.authorizationEpoch;
-		channel.lastCtx = { roomId, fromUid, fromName, msgId, roomType: roomType ?? 1, isOwner, authorizationEpoch };
+		const nativeDm = isPrivate && this.driver.type === 'codex' && this.driver.createNativeInput;
+		const dm = nativeDm && typeof data.message.aiclaw?.isOwner === 'boolean' && data.fromUser.uid != null && fromUid.trim() && connection !== undefined
+			? { uid: fromUid, isOwner, connection } : undefined;
+		if (nativeDm && !dm) return; // No authenticated DM participant: do not batch, requeue or fall back.
+		const authorizationEpoch = nativeDm ? undefined : this.groupConfigCache.get(this.selfUid, roomId)?.authorizationEpoch;
+		channel.lastCtx = { roomId, fromUid, fromName, msgId, roomType: roomType ?? 1, isOwner, authorizationEpoch, dm };
 
 		// REQ-146: redact any `url:` line before previewing — media injections now embed a short-lived
 		// signed download URL that must NEVER reach node logs.
@@ -1025,7 +1142,7 @@ export class MessageHandler {
 
 		// 6. thinking 活跃 **或** 处于退避窗口时入队——退避窗口内不另起触发、不丢消息，
 		//    待 rescheduled 触发的思考结束后随 flushPendingMessages 处理。
-		if (this.thinkingSessions.has(sessionKey) || channel.antiLoopDelaying || !this.runReady(roomId)) {
+		if ((!this.driver.createNativeInput && this.thinkingSessions.has(sessionKey)) || channel.antiLoopDelaying || !this.runReady(roomId)) {
 			channel.pendingMessages.push(content);
 			this.syncSuspensionNotice(roomId, channel); // #343: 暂停排队必须对用户可见
 			console.log(`[handler] Message queued (thinking active or anti-loop delaying) room=${roomId}, pending: ${channel.pendingMessages.length}`);
@@ -1037,6 +1154,25 @@ export class MessageHandler {
 		channel.debouncer.push(content);
 	}
 
+	private async nativeOrdinaryInput(requestId: string, roomId: string, triggerMsgId: string, generation: number, authorizationEpoch: string | undefined, dm: NativeDmSender | undefined,
+		message: string, systemPrompt: string, workspace: string, abort: AbortController): Promise<void> {
+		let agent!: AgentRun;
+		const record = this.getConversations().assertGeneration(this.selfUid, roomId, generation);
+		const execution = this.controlExecution({ requestId, roomId, authorizationEpoch, dm }, record, systemPrompt, undefined,
+			{ agent: () => agent, abort, triggerMsgId });
+		try {
+			agent = this.driver.createNativeInput!({ message, workspace, signal: abort.signal, execution });
+			for await (const _event of agent.events) { /* Native events settle through the shared control execution. */ }
+		} catch (error) {
+			console.error(`[handler] native ordinary input failed: ${errMsg(error)}`);
+			const receipt = this.getConversations().getControl(this.selfUid, roomId, requestId)?.receipt;
+			if (!receipt || !['completed', 'failed'].includes(receipt.status))
+				await execution.emit({ type: 'receipt', receipt: { status: 'unknown', generation: String(generation), nativeRef: receipt?.nativeRef, error: 'native ordinary outcome unconfirmed; do not resubmit' } });
+		} finally {
+			try { await agent?.dispose(); }
+			catch (error) { console.error(`[handler] native ordinary cleanup failed: ${errMsg(error)}`); }
+		}
+	}
 	/**
 	 * REQ-004 Agent Loop 触发汇聚点。
 	 * 所有触发路径（直达 debounce / pendingMessages flush / 退避 reschedule）都经此进入，
@@ -1060,7 +1196,7 @@ export class MessageHandler {
 			channel.batchAiFromUid = '';
 			return;
 		}
-		const { msgId, roomType, fromUid, isOwner, authorizationEpoch } = channel.lastCtx;
+		const { msgId, roomType, fromUid, isOwner, authorizationEpoch, dm } = channel.lastCtx;
 		const sessionKey = bindingKey(this.selfUid, roomId);
 		if (!this.runReady(roomId)) {
 			channel.pendingMessages.push(message);
@@ -1113,7 +1249,7 @@ export class MessageHandler {
 		// 并发防护：必须先于「消费/清空积累缓冲」——只有真正进入交付路径时才消费缓冲，否则早返回会丢弃
 		// 已清空但从未发送的群聊上下文（P1-a）。REQ-011 S2：cc 现为 node-driven，
 		// 与 openclaw/opencode/codex 共用此标准守卫与 drop 语义（其消息内容不会因此丢失）。
-		if (this.thinkingSessions.has(sessionKey) || !this.runReady(roomId)) {
+		if ((!this.driver.createNativeInput && this.thinkingSessions.has(sessionKey)) || !this.runReady(roomId)) {
 			console.warn(`[handler] Thinking session already active or paused for ${sessionKey}`);
 			channel.pendingMessages.push(message);
 			this.syncSuspensionNotice(roomId, channel); // #343
@@ -1176,8 +1312,15 @@ export class MessageHandler {
 			try {
 				const store = this.getConversations();
 				const id = randomUUID();
-				const bound = store.beginRun(this.selfUid, roomId, id, { authorizationEpoch });
-				begunId = id;
+				const workspace = this.workspaceBase ? deriveWorkspaceDir(this.workspaceBase, this.selfUid, workspaceContext) : undefined;
+				if (this.driver.createNativeInput && (!workspace || !this.nativeAdmissionMatches({ roomId, authorizationEpoch, dm }))) {
+					console.warn('[handler] native ordinary admission unavailable; dropping input'); return;
+				}
+				const native = this.driver.createNativeInput ? store.prepareControl(this.selfUid, roomId, id,
+					createHash('sha256').update(JSON.stringify(['ordinary', agentEnvelope, workspace, store.get(this.selfUid, roomId)?.generation ?? 1])).digest('hex'), authorizationEpoch ?? null).entry : undefined;
+				if (native && store.assertGeneration(this.selfUid, roomId, native.generation).state !== 'ready') throw new Error('native ordinary admission unavailable');
+				const bound = native ? undefined : store.beginRun(this.selfUid, roomId, id, { authorizationEpoch });
+				begunId = bound ? id : undefined;
 				// Render server templates once at the core boundary; adapters only inject the prepared prompt.
 				let nameTimer: ReturnType<typeof setTimeout> | undefined;
 				let selfName: string | undefined;
@@ -1193,6 +1336,13 @@ export class MessageHandler {
 				const systemPrompt = this.templates
 					? buildSystemPrompt(this.templates, { displayName: selfName, uid: this.selfUid, persona: this.persona }) : '';
 				const abort = new AbortController();
+				if (native) {
+					// Once in the native lane, even recovery/receipt IO failure must never re-enter legacy preparation/replay.
+					await this.nativeOrdinaryInput(id, roomId, msgId, native.generation, authorizationEpoch, dm, agentEnvelope, systemPrompt, workspace!, abort)
+						.catch(error => console.error(`[handler] native ordinary settlement failed; do not resubmit: ${errMsg(error)}`));
+					return;
+				}
+				if (!bound) throw new Error('ordinary run admission unavailable');
 				const prepared: PreparedRun = {
 					runId: id, message: agentEnvelope, systemPrompt,
 					...(this.driver.type === 'cc' && roomType !== 2 && authorizationEpoch !== undefined ? { authorizationEpoch } : {}),
@@ -1204,9 +1354,18 @@ export class MessageHandler {
 					get replyThinkingId() { return session.thinkingId || undefined; },
 					selectedModel: store.get(this.selfUid, roomId)?.selectedModel,
 					getSelectedModel: () => store.assertGeneration(this.selfUid, roomId, bound.generation).selectedModel,
+					assertReplySettlement: (ref) => bound.assertReplySettlement(ref),
 					onNativeBound: (ref) => {
 						const key = this.nativeKey(bound.conversationId, bound.generation, ref);
 						if (!session.thinkingId) throw new Error('START not ready');
+						if (this.driver.turnBindingProof) {
+							const recovery = store.get(this.selfUid, roomId)?.pendingRuns?.find(run => run.runId === id)?.recovery;
+							// Existing pending run + frozen START lease, not a second admission/journal. No await before map visibility.
+							bound.saveRecovery(this.driver.turnBindingProof.bindSubmittedRun(recovery, ref, id));
+							bound.assertReplySettlement(ref);
+							if (this.nativeBindings.has(key) && this.nativeThinking.get(key)?.run?.id !== id)
+								throw new Error('native Codex turn already has a different original START lease');
+						}
 						this.nativeBindings.set(key, Promise.resolve({ token: bound.replyToken, runId: id, thinkingId: session.thinkingId }));
 						this.nativeThinking.set(key, session);
 					},

@@ -8,6 +8,22 @@ import type { AgentDriver, AgentCapabilityInvocation, NativeTurnEvent } from '..
 import type { HulaWSClient } from '../server/hula-ws.js';
 import type { HulaApiClient } from '../api/hula-api.js';
 const dirs: string[] = [];
+it('publishes and journals a Codex compact item receipt without inventing a summary', async () => {
+ const home = mkdtempSync(join(tmpdir(), 'compact-item-')); dirs.push(home);
+ const store = new ConversationStore({ home, serverNamespace: 'test', activeUids: new Set(['u']), activeProviders: new Map([['u', 'codex']]) });
+ const receipt = { status: 'completed', generation: '1', nativeRef: { sessionId: 'thread', turnId: 'turn' },
+  effect: { kind: 'compact', controlId: 'item', summary: false } } as const;
+ const report = vi.fn(async () => {}), driver = { type: 'codex', executeCapability: async () => receipt } as unknown as AgentDriver;
+ const handler = new MessageHandler({ send: vi.fn(), isConnected: true } as unknown as HulaWSClient, driver, 'u',
+  { reportAgentCommandResult: report } as unknown as HulaApiClient, undefined, () => {}, () => store, home);
+ try {
+  handler.handle({ type: 'agentCommand', data: { requestId: 'compact', roomId: 'room', aiclawUid: 'u', operation: 'invoke', capabilityId: 'session.compact', catalogVersion: 'v',
+   context: { roomType: 2, counterpartUid: 'owner', isOwner: true, authorizationEpoch: 'epoch' } } });
+  const expected = { ...receipt, framework: 'codex', phase: 'outcome' };
+  await vi.waitFor(() => expect(report).toHaveBeenCalledWith({ ...expected, requestId: 'compact', roomId: 'room' }));
+  expect(store.getControl('u', 'room', 'compact')?.receipt).toEqual(expected);
+ } finally { handler.destroy(); }
+});
 it('never turns an internal reconcileOnly request with missing journal into a native mutation', async () => {
  const home = mkdtempSync(join(tmpdir(), 'missing-control-')); dirs.push(home);
  const store = new ConversationStore({ home, serverNamespace: 'test', activeUids: new Set(['u']), activeProviders: new Map([['u', 'opencode']]) });
