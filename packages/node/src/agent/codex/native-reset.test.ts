@@ -186,7 +186,7 @@ describe('native Codex reset uses a fresh thread and generation CAS', () => {
 		expect((await f.lines()).filter((x) => x.method === 'turn/interrupt')).toEqual([]);
 		await expect(f.nativeChannels[0].request('thread/read', {})).resolves.toEqual({}); // unknown work is not an idle session
 		await f.release({ sessionId: threadId, turnId: 'turn-1' });
-		await vi.waitFor(async () => expect(readFile(f.grants[0].helper)).rejects.toMatchObject({ code: 'ENOENT' }));
+		await vi.waitFor(async () => expect(readdir(f.grants[0].directory)).rejects.toMatchObject({ code: 'ENOENT' }));
 		await expect(f.nativeChannels.at(-1)!.request('thread/read', {})).resolves.toEqual({});
 	});
 	it('cleans a dead channel grant directory before disconnect without recreating the same generation', async () => {
@@ -194,7 +194,7 @@ describe('native Codex reset uses a fresh thread and generation CAS', () => {
 		await vi.waitFor(async () => expect((await readdir(f.grants[0].directory)).some(name => name.endsWith('.env'))).toBe(true));
 		process.kill(await f.pid(0)); // owned child exits independently of driver.close()
 		expect(await old.result).toEqual([{ type: 'error', message: expect.stringContaining('NATIVE_OUTCOME_UNKNOWN:') }]);
-		await vi.waitFor(async () => expect(readFile(f.grants[0].helper)).rejects.toMatchObject({ code: 'ENOENT' }));
+		await vi.waitFor(async () => expect(readdir(f.grants[0].directory)).rejects.toMatchObject({ code: 'ENOENT' }));
 		expect(f.store.pendingRuns('owner', 'room')).toHaveLength(1); // channel loss did not settle core work
 		f.store.finishRun('lost'); // release the fixture's core admission to probe the driver cache directly
 		expect((await f.start('after-loss').result).at(-1)).toEqual({ type: 'error', message: 'CODEX_CHANNEL_CLOSED' });

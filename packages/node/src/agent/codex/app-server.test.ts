@@ -21,7 +21,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   };
   send({id:request.id,result}); return;
  }
- if (request.method === 'stdout-eof') { process.stdout.destroy(); fs.closeSync(1); return; } // stdin keeps this child alive
+ if (request.method === 'stdout-eof') {
+  // Only stderr stays inherited, so ChildProcess 'close' is withheld after protocol stdout EOF.
+  require('node:child_process').spawn(process.execPath, ['-e','setTimeout(()=>{}, 3000)'], {stdio:['ignore','ignore',process.stderr]}).unref();
+  process.exit(0);
+ }
  if (request.method === 'no-response') return;
  if (request.method === 'malformed') { process.stdout.write('{not-json}\\n'); return; }
  if (request.method === 'fail') { send({id:request.id,error:{code:-32602,message:'secret-must-not-escape'}}); return; }
@@ -112,7 +116,7 @@ describe('Codex 0.142.3 continuous app-server channel', () => {
 		expect(closed).toEqual(['early', 'late']);
 		await expect(channel.request('pid', {})).rejects.toThrow('CODEX_CHANNEL_CLOSED');
 	});
-	it('signals channel loss on stdout EOF instead of waiting for child exit or RPC timeout', async () => {
+	it('signals protocol stdout EOF without waiting for inherited stderr to close or the RPC to time out', async () => {
 		const { channel } = await create();
 		await channel.start();
 		await expect(channel.request('stdout-eof', {})).rejects.toThrow('CODEX_CHANNEL_CLOSED');

@@ -18,8 +18,9 @@ it.each(['group', 'owner DM', 'friend DM'])('binds %s ordinary input to the orig
 	const submissions: string[] = [], disposed = vi.fn();
 	let epoch = 'epoch', terminal!: () => Promise<void>;
 	const send = (type: number, data: Record<string, unknown>) => { if (type === WSReqType.THINKING_START) starts.push(data); };
-	const createNativeInput: NonNullable<AgentDriver['createNativeInput']> = ({ execution: e }) => ({
+	const createNativeInput: NonNullable<AgentDriver['createNativeInput']> = ({ execution: e, message }) => ({
 		events: { async *[Symbol.asyncIterator]() {
+			expect(message).not.toContain('missing-role');
 			const first = !submissions.length;
 			const nativeRef = { sessionId: 'thread', turnId: 'turn', inputId: e.requestId };
 			if (first) await e.conversation.registerNative('thread', { version: 1, value: { threadId: 'thread', nativeControls: true } });
