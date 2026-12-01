@@ -1,4 +1,5 @@
 import type { AgentCapabilityCatalog, AgentCapabilityContext, AgentCapabilityInvocation, AgentCapabilityResult, AgentDriver, AgentEvent, AgentRun, CapabilityExecution, NativeRef, PreparedRun } from '../events.js';
+import { COMPACT_SUBMITTED_UNCONFIRMED } from '../events.js';
 import { capabilityParameters } from '../capability-parameters.js';
 import { CodexAppServer } from './app-server.js';
 import { prepareCodexScope } from './codex-driver.js';
@@ -106,8 +107,9 @@ export class CodexNativeDriver implements AgentDriver {
 	async executeCapability(input: AgentCapabilityInvocation): Promise<AgentCapabilityResult> {
 		if (input.recovery) {
 			const receipt = input.recovery.receipt;
-			return input.capabilityId === 'session.compact' && receipt.status === 'accepted'
-				? { ...receipt, status: 'unknown', phase: 'outcome', error: 'native_compact_outcome_unconfirmed' }
+			return input.capabilityId === 'session.compact' && receipt.status === 'accepted' && receipt.phase === 'accepted' &&
+				receipt.generation === String(input.recovery.generation) && receipt.nativeRef?.sessionId
+				? { ...receipt, status: 'unknown', phase: 'outcome', error: COMPACT_SUBMITTED_UNCONFIRMED }
 				: receipt; // Read-only replay: no new native action.
 		}
 		let params: Record<string, string | number>;

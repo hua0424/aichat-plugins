@@ -75,6 +75,42 @@ const waitForReports = async (posted: Posted[], count: number) => {
 };
 
 describe('command reconcile evidence', () => {
+	it.each(['ACK after watchdog', 'ACK before driver error'])('keeps exact Codex compact submission proof: %s', async (ordering) => {
+		const home = mkdtempSync(join(tmpdir(), 'codex-compact-watchdog-')); dirs.push(home);
+		const store = new ConversationStore({ home, serverNamespace: 'test', activeUids: new Set(['u']), activeProviders: new Map([['u', 'codex' as const]]) });
+		store.getOrCreate('u', '20', 'codex');
+		const entered = Promise.withResolvers<void>(), ack = Promise.withResolvers<void>(), emitted = Promise.withResolvers<void>();
+		const nativeRef = { sessionId: 'native-thread' }, marker = 'native_compact_submitted_outcome_unconfirmed';
+		const execute = vi.fn(async ({ execution, recovery }: AgentCapabilityInvocation) => {
+			if (recovery) return recovery.receipt!;
+			await execution!.saveRecovery({ version: 1, value: { provider: 'codex', kind: 'compact', requestId: 'compact-proof', nativeRef } });
+			await execution!.submitted(nativeRef); entered.resolve();
+			await ack.promise;
+			await execution!.emit({ type: 'receipt', receipt: { status: 'accepted', phase: 'accepted', generation: '1', nativeRef } });
+			emitted.resolve();
+			throw new Error('fixture lost observation during cleanup');
+		});
+		const { handler, posted } = setup(store, execute, home, 'codex');
+		const data = request('compact-proof', { capabilityId: 'session.compact', context: { roomType: 2, counterpartUid: 'owner', isOwner: true, authorizationEpoch: 'f287c6e86faa447e0e0e51c09a54638a' } });
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		try {
+			handler.handle({ type: 'agentCommand', data });
+			await entered.promise;
+			if (ordering === 'ACK after watchdog') {
+				await vi.advanceTimersByTimeAsync(15_000);
+				expect(posted).toContainEqual(expect.objectContaining({ status: 'unknown', error: 'native_timeout' }));
+			}
+			ack.resolve(); await emitted.promise;
+			await vi.advanceTimersByTimeAsync(0);
+			const proof = { status: 'unknown', phase: 'outcome', error: marker, generation: '1', nativeRef, framework: 'codex' };
+			expect(store.getControl('u', '20', 'compact-proof')?.receipt).toMatchObject(proof);
+			const count = posted.length;
+			handler.handle({ type: 'agentCommand', data: { ...data, reconcileOnly: true } });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(posted.slice(count)).toContainEqual(expect.objectContaining({ requestId: 'compact-proof', ...proof }));
+			expect(execute.mock.calls.filter(([input]) => input.execution)).toHaveLength(1);
+		} finally { ack.resolve(); vi.useRealTimers(); }
+	});
 	it.each([false, true])('does not replace the result of an in-flight control (ACK=%s)', async (ack) => {
 		const home = mkdtempSync(join(tmpdir(), 'live-control-')); dirs.push(home);
 		const store = new ConversationStore({ home, serverNamespace: 'test', activeUids: new Set(['u']), activeProviders: new Map([['u', 'opencode' as const]]) });

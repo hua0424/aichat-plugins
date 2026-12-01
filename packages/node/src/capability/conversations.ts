@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSyn
 import { isAbsolute, join, resolve } from 'node:path';
 import { bindingKey, parseBindingKey } from '../agent/bind-token-store.js';
 import { parseSessionKey } from './session-key.js';
-import type { AgentCapabilityResult, NativeRef } from '../agent/events.js';
+import { COMPACT_SUBMITTED_UNCONFIRMED, type AgentCapabilityResult, type NativeRef } from '../agent/events.js';
 
 export interface ControlEntry {
  requestId: string; fingerprint: string; authorizationEpoch: string | null; generation: number;
@@ -429,7 +429,20 @@ export class ConversationStore {
 		if (result.generation !== undefined && result.generation !== String(c.generation)) throw new Error('control generation conflict');
 		if (c.nativeRef && result.nativeRef && Object.entries(c.nativeRef).some(([k, v]) =>
 			result.nativeRef![k as keyof NativeRef] !== undefined && result.nativeRef![k as keyof NativeRef] !== v)) throw new Error('native reference conflict');
+		const source = c.recovery?.value as { provider?: string; kind?: string; requestId?: string } | undefined;
+		const exactCompactAck = (receipt: AgentCapabilityResult) => source?.provider === 'codex' && source.kind === 'compact' &&
+			source.requestId === c.requestId && receipt.generation === String(c.generation) && c.nativeRef?.sessionId &&
+			receipt.nativeRef?.sessionId === c.nativeRef.sessionId && (receipt.status === 'accepted' && receipt.phase === 'accepted' ||
+				receipt.status === 'unknown' && receipt.error === COMPACT_SUBMITTED_UNCONFIRMED);
+		// Transport or cleanup loss can't erase an exact ACK already received; it still proves no effect.
+		if (old?.status === 'accepted' && result.status === 'unknown' && result.error !== 'authorization_changed' && exactCompactAck(old)) {
+			result = { ...result, framework: old.framework ?? result.framework, error: COMPACT_SUBMITTED_UNCONFIRMED };
+		}
 		if (old?.status === 'unknown') {
+			if (old.error !== 'authorization_changed' && old.error !== COMPACT_SUBMITTED_UNCONFIRMED && exactCompactAck(result)) {
+				c.receipt = { ...old, framework: result.framework ?? old.framework, error: COMPACT_SUBMITTED_UNCONFIRMED };
+				this.replace(r); return copy(c.receipt);
+			}
 			if (!result.reconciled || !['completed', 'failed', 'noop'].includes(result.status)) return retain(old);
 			if (!result.nativeRef && !result.effect) throw new Error('reconciliation evidence required');
 		}

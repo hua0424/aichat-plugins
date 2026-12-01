@@ -92,7 +92,8 @@ export class AgentCommandHandler {
      if (event.type === 'receipt' && event.receipt.status === 'accepted') {
       accepted = true;
       if (timer) clearTimeout(timer);
-      if (timedOut) return; // unknown cannot be erased by a late ACK.
+      // Exact Codex compact acceptance enriches unknown without replacing its outcome.
+      if (timedOut && !(this.driver.type === 'codex' && request.capabilityId === 'session.compact')) return;
      }
      await prepared.execution.emit(event.type === 'receipt' ? { ...event, receipt: { ...event.receipt, ...receiptFramework } } : event);
     } };

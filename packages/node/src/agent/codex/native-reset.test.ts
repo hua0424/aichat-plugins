@@ -33,6 +33,7 @@ if(x.method==='model/list')result={data:[{id:'model',model:'model',displayName:'
 if(x.method==='thread/start'||x.method==='thread/resume')result={thread:{id:process.env.REUSE||p.threadId||'thread-'+process.env.CHANNEL,cliVersion:'0.142.3',cwd:p.cwd},modelProvider:'openai'};
 if(x.method==='thread/read'&&p.includeTurns===false)result={thread:{id:p.threadId,status:{type:compacting||mode==='native-busy'?'active':'idle'}}};
 if(x.method==='thread/compact/start'&&mode==='timeout')return;
+ if(x.method==='thread/compact/start'&&mode==='ack-then-corrupt')return process.stdout.write(JSON.stringify({id:x.id,result:{}})+'\\n{bad frame\\n');
 if(x.method==='thread/compact/start'){const id='compact-1', threadId=p.threadId;compacting=true;
 const item={id:'compact-item',type:'contextCompaction'};send({method:'turn/started',params:{threadId,turn:{id,status:'inProgress'}}});
 send({method:'item/started',params:{threadId,turnId:id,item}});
@@ -103,7 +104,7 @@ if(x.id)send({id:x.id,result});});`);
 			async replaceSession(id, state, expectedModel) { return store.replaceNativeSession('owner', 'room', current.generation, 'codex', id, state.value as Record<string, unknown>, expectedModel).generation; },
 			async emit(event) {
 				if (capabilityId !== 'session.compact' || event.type !== 'receipt') throw new Error('control must not create a thinking turn');
-				receipts.push(event.receipt);
+				receipts.push(store.recordControl('owner', 'room', requestId, event.receipt));
 			}, async bindTurn() { throw new Error('control must not mint a run grant'); } };
 		return { capabilityId, catalogVersion: catalog.version, workspace: home, signal, execution };
 	};
@@ -298,7 +299,7 @@ describe('native Codex reset uses a fresh thread and generation CAS', () => {
 		await vi.waitFor(async () => expect((await f.lines()).some(x => x.method === 'thread/compact/start')).toBe(true));
 		abort.abort();
 		const receipt = await pending;
-		expect(receipt).toMatchObject({ status: 'unknown', nativeRef: { sessionId: ref.sessionId } }); expect(f.receipts).toEqual([]);
+		expect(receipt).toMatchObject({ status: 'unknown', nativeRef: { sessionId: ref.sessionId }, error: 'native_compact_outcome_unconfirmed' }); expect(f.receipts).toEqual([]);
 		expect(await f.driver.executeCapability({ ...request, recovery: { receipt, generation: first.bound.generation } })).toEqual(receipt);
 		expect(await f.driver.executeCapability(await f.command('new-request', 'persona-old', 'session.compact'))).toMatchObject({ status: 'failed', error: 'command_busy' });
 		expect(f.store.get('owner', 'room')?.nativeState.codex).toMatchObject({ threadId: ref.sessionId, compactPending: 'compact' });
@@ -306,6 +307,30 @@ describe('native Codex reset uses a fresh thread and generation CAS', () => {
 		cleanup.push(() => cold.disconnect());
 		await f.driver.disconnect();
 		expect(await f.start('after-restart', 'persona-old', cold).result).toContainEqual({ type: 'error', message: 'CODEX_COMPACT_BUSY_OR_UNCONFIRMED' });
+		expect((await f.lines()).filter(x => x.method === 'thread/compact/start')).toHaveLength(1);
+	});
+	it('retains the exact ACK when a later corrupt frame closes the same stdout batch', async () => {
+		const f = await fixture(false, 'ack-then-corrupt'), first = f.start('seed'), ref = await first.native;
+		await f.release(ref); await first.result;
+		const request = await f.command('ack-before-close', 'persona-old', 'session.compact');
+		expect(await f.driver.executeCapability(request)).toMatchObject({ status: 'unknown', phase: 'outcome', error: 'native_compact_submitted_outcome_unconfirmed', nativeRef: { sessionId: ref.sessionId } });
+		expect((await f.lines()).filter(x => x.method === 'thread/compact/start')).toHaveLength(1);
+	});
+	it('retains an exact compact ACK across a generic timeout and read-only recovery', async () => {
+		const f = await fixture(), first = f.start('seed'), ref = await first.native;
+		await f.release(ref); await first.result;
+		const generation = first.bound.generation, request = await f.command('late-ack', 'persona-old', 'session.compact');
+		const emit = request.execution!.emit;
+		request.execution!.emit = async (event) => {
+			f.store.recordControl('owner', 'room', 'late-ack', { status: 'unknown', error: 'native_timeout', phase: 'outcome' });
+			await emit(event);
+		};
+		const pending = f.driver.executeCapability(request);
+		await vi.waitFor(() => expect(f.receipts).toHaveLength(1));
+		await f.release({ sessionId: ref.sessionId, turnId: 'compact-1' }); await pending;
+		const receipt = f.store.getControl('owner', 'room', 'late-ack')!.receipt!;
+		const recovered = await f.driver.executeCapability({ ...request, recovery: { generation, receipt } });
+		expect(recovered).toMatchObject({ status: 'unknown', phase: 'outcome', error: 'native_compact_submitted_outcome_unconfirmed', nativeRef: { sessionId: ref.sessionId } });
 		expect((await f.lines()).filter(x => x.method === 'thread/compact/start')).toHaveLength(1);
 	});
 	it('submits compact once on the idle owned lane, treats ACK as accepted only, and continues the same thread', async () => {
@@ -325,7 +350,7 @@ describe('native Codex reset uses a fresh thread and generation CAS', () => {
 		f.store.finishRun('overlap-input');
 		await f.release({ sessionId: ref.sessionId, turnId: 'compact-1' });
 		const result = await pending;
-		expect(result).toMatchObject({ status: 'unknown', phase: 'outcome', nativeRef: { sessionId: ref.sessionId }, generation: String(generation) });
+		expect(result).toMatchObject({ status: 'unknown', phase: 'outcome', nativeRef: { sessionId: ref.sessionId }, generation: String(generation), error: 'native_compact_submitted_outcome_unconfirmed' });
 		expect(result.nativeRef?.turnId).toBeUndefined(); expect(result.effect).toBeUndefined();
 		expect(f.store.get('owner', 'room')?.nativeState.codex).not.toHaveProperty('compactPending');
 		expect(await f.driver.executeCapability({ ...request, recovery: { generation, receipt: result } })).toEqual(result);

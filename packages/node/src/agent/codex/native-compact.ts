@@ -1,4 +1,4 @@
-import type { AgentCapabilityResult } from '../events.js';
+import { COMPACT_SUBMITTED_UNCONFIRMED, type AgentCapabilityResult } from '../events.js';
 import type { CodexAppServer } from './app-server.js';
 
 export interface CompactProof {
@@ -36,6 +36,7 @@ export async function observeCompact(channel: Pick<CodexAppServer, 'request' | '
 		onObservedIdleCandidate?: () => void; onSend?: () => void } = {}): Promise<AgentCapabilityResult> {
 	const turns = new Map<string, Evidence>();
 	let turnId: string | undefined, observedTurn: string | undefined, acknowledged = false, sent = false, unexpectedActivity = false;
+	let nativeAck = false;
 	let finish!: (result: AgentCapabilityResult) => void;
 	const outcome = new Promise<AgentCapabilityResult>((resolve) => { finish = resolve; });
 	const ref = () => ({ sessionId: threadId, ...(turnId ? { turnId } : {}) });
@@ -116,7 +117,9 @@ export async function observeCompact(channel: Pick<CodexAppServer, 'request' | '
 		hooks.onSend?.(); sent = true;
 		void channel.request('thread/compact/start', { threadId }, requestId).then(async (raw) => {
 			const ack = record(raw);
-			if (lost || !ack || Object.keys(ack).length) return unknown();
+			if (!ack || Object.keys(ack).length) return unknown();
+			// A later frame can close observation in the same stdout batch, after this exact RPC resolved.
+			nativeAck = true;
 			await hooks.onAcknowledged?.();
 			acknowledged = true; check();
 		}, (error: unknown) => {
@@ -124,6 +127,7 @@ export async function observeCompact(channel: Pick<CodexAppServer, 'request' | '
 				finish({ status: 'failed', nativeRef: ref(), error: 'native_compact_rejected' });
 			else unknown();
 		}).catch(unknown);
-		return await outcome;
+		const result = await outcome;
+		return result.status === 'unknown' && nativeAck ? { ...result, error: COMPACT_SUBMITTED_UNCONFIRMED } : result;
 	} finally { for (const cleanup of cleanups) cleanup(); }
 }

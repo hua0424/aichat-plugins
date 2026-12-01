@@ -130,6 +130,8 @@ export interface AgentCapabilityInvocation extends AgentCapabilityContext {
 		ccCompactInputId?: string };
 }
 export interface NativeRef { sessionId: string; inputId?: string; messageId?: string; parentId?: string; turnId?: string }
+/** An exact manual compact ACK without evidence of its final effect. */
+export const COMPACT_SUBMITTED_UNCONFIRMED = 'native_compact_submitted_outcome_unconfirmed';
 export type CapabilityEffect =
 	| { kind: 'reset'; sessionId: string; generation: string }
 	| { kind: 'compact'; controlId: string; summaryId?: string; summary: boolean }
