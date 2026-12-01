@@ -170,6 +170,8 @@ export interface CapabilityExecution {
 	emit(event: { type: 'receipt'; receipt: AgentCapabilityResult } | { type: 'turn'; turn: NativeTurnEvent }): Promise<void>;
 	/** A pending ready reserves correlation only; the returned lease still requires durable proof and exact START. */
 	bindTurn(turn: NativeTurnEvent, ready?: Promise<void>): Promise<{ token: string; runId: string; thinkingId: string; relation?: 'new' | 'attached' }>;
+	/** Recheck the original envelope admission immediately before an in-process reply. */
+	assertReplyAdmission?(): void;
 }
 
 /** Disconnect could not confirm that driver-owned processes or shared writes have stopped. */

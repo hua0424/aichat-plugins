@@ -6,6 +6,7 @@ import { CodexGrantPublicationError, CodexTurnGrants, codexHookConfig } from './
 import { codexTurnBindingProof } from './turn-binding-proof.js';
 import { codexCatalog } from './native-catalog.js';
 import { compactEnvironmentVerified, compactIsolationConfig, observeCompact, remoteControlDisabled, type CompactProof } from './native-compact.js';
+import { nativeReplyInstructions, nativeReplyResult, nativeReplyText, nativeReplyTool, sendNativeReply, type DispatchNativeReply } from './native-reply.js';
 
 // A native transport can supply request→turn evidence only when it controls the writer.
 // The shipped stdio transport cannot authenticate a loopback exporter against same-UID tools.
@@ -34,6 +35,8 @@ interface Session {
 	observedTurns: Set<string>;
 	compactIsolated?: boolean;
 	compacting?: boolean;
+	hostReply?: DispatchNativeReply;
+	reply?: { turnId: string; handle(params: unknown): Promise<unknown> };
 }
 type SessionInput = Pick<PreparedRun, 'conversation' | 'systemPrompt' | 'workspace' | 'saveRecovery' | 'runId' | 'selectedModel'>;
 function frozenModel(input: Pick<PreparedRun, 'selectedModel' | 'getSelectedModel'>) {
@@ -44,6 +47,7 @@ function sessionState(session: Session, workspace: string) {
 	return { version: 1, value: {
 		...(session.scope.frozenPrompt !== undefined ? { originalPrompt: session.scope.systemPrompt, legacyConfirmationRequired: false } : {}),
 		threadId: session.threadId, promptHash: session.scope.digest, workspace, nativeControls: true,
+		...(session.hostReply ? { hostReply: 'v1' } : {}),
 	} };
 }
 
@@ -70,7 +74,7 @@ export class CodexNativeDriver implements AgentDriver {
 	private readonly sessions = new Map<string, Promise<Session>>();
 	// undefined: no live discovery channel; null: driver disconnected.
 	private discovery?: NativeChannel | null;
-	constructor(private readonly deps: { command: string; env: NodeJS.ProcessEnv; model?: string;
+	constructor(private readonly deps: { command: string; env: NodeJS.ProcessEnv; model?: string; reply?: DispatchNativeReply;
 		createChannel?: (args: string[], env: NodeJS.ProcessEnv) => NativeChannel;
 		createGrants?: () => Promise<CodexTurnGrants> }) {}
 	async connect(): Promise<void> {}
@@ -387,9 +391,11 @@ export class CodexNativeDriver implements AgentDriver {
 			await input.saveRecovery({ version: 1, value: { provider: 'codex', runId: input.runId, threadId: scope.threadId ?? null,
 				workspace: input.workspace, stopProbe: 'unknown-after-restart' } });
 			input.conversation.assertCurrent();
+			// The pinned protocol stores tools at thread/start; thread/resume cannot retrofit them.
+			const hostReply = (!scope.threadId || object(input.conversation.nativeState?.value)?.hostReply === 'v1') ? this.deps.reply : undefined;
 			const raw = await channel.request(scope.threadId ? 'thread/resume' : 'thread/start', {
-				...(scope.threadId ? { threadId: scope.threadId } : {}), cwd: input.workspace,
-				developerInstructions: scope.systemPrompt, approvalPolicy: 'never',
+				...(scope.threadId ? { threadId: scope.threadId } : hostReply ? { dynamicTools: [nativeReplyTool] } : {}), cwd: input.workspace,
+				developerInstructions: hostReply ? `${scope.systemPrompt}\n${nativeReplyInstructions}` : scope.systemPrompt, approvalPolicy: 'never',
 				...(compactIsolated ? { config: compactConfig } : {}),
 				...((input.selectedModel?.modelID ?? this.deps.model) ? { model: input.selectedModel?.modelID ?? this.deps.model } : {}),
 			}, input.runId);
@@ -399,7 +405,8 @@ export class CodexNativeDriver implements AgentDriver {
 				(input.selectedModel && response?.modelProvider !== input.selectedModel.providerID))
 				throw new Error('CODEX_NATIVE_THREAD_UNVERIFIED');
 			const session: Session = { channel, grants, threadId: thread.id, workspace: input.workspace!, scope, references: 0, retired: false,
-				observedTurns: new Set(), compactIsolated, modelProvider: typeof response?.modelProvider === 'string' ? response.modelProvider : undefined };
+				observedTurns: new Set(), compactIsolated, hostReply, modelProvider: typeof response?.modelProvider === 'string' ? response.modelProvider : undefined };
+			if (hostReply) channel.setToolCallHandler(async params => session.reply?.handle(params) ?? nativeReplyResult(false, 'Reply is not authorized for this turn.'));
 			const offTerminal = channel.onNotification((method, params) => {
 				const frame = object(params), turn = object(frame?.turn);
 				if (method === 'remoteControl/status/changed' && frame?.status !== 'disabled') session.compactIsolated = false;
@@ -468,8 +475,13 @@ class CodexNativeRun implements AgentRun {
 	}
 	private async *execute(): AsyncGenerator<AgentEvent> {
 		const input = this.input, started = Date.now();
-		const onAbort = () => { void this.cancel('aborted').catch(() => { this.channelFailure = 'CODEX_GRANT_REVOKE_FAILED'; this.wake?.(); }); };
+		const onAbort = () => {
+			admitReply?.();
+			void this.cancel('aborted').catch(() => { this.channelFailure = 'CODEX_GRANT_REVOKE_FAILED'; this.wake?.(); });
+		};
 		let unsubscribe: (() => void) | undefined, offClose: (() => void) | undefined;
+		let hostReply: Session['reply'];
+		let admitReply: ((handler?: NonNullable<Session['reply']>['handle']) => void) | undefined;
 		let admit!: () => void, rejectAdmission!: (reason: Error) => void;
 		const ready = new Promise<void>((resolve, reject) => { admit = resolve; rejectAdmission = reject; });
 		void ready.catch(() => {});
@@ -496,6 +508,19 @@ class CodexNativeRun implements AgentRun {
 						this.nativeInput = { itemId: item.id, turnId: frame.turnId };
 						session.activeTurnId = frame.turnId;
 						session.observedTurns.add(frame.turnId);
+						if (session.hostReply && !expectedTurnId && session.reply?.turnId !== frame.turnId) {
+							// An overlapping turn/start can attach; it cannot replace the original reservation.
+							const ready = new Promise<NonNullable<Session['reply']>['handle'] | undefined>(resolve => { admitReply = resolve; });
+							const nativeTurnId = frame.turnId;
+							let waiting = false, admitted = false;
+							void ready.then(handler => { admitted = !!handler; });
+							session.reply = hostReply = { turnId: nativeTurnId, async handle(raw) {
+								if (!nativeReplyText(raw, session.threadId, nativeTurnId) || (waiting && !admitted))
+									return nativeReplyResult(false, 'Reply is not authorized for this turn.');
+								waiting = true;
+								return (await ready)?.(raw) ?? nativeReplyResult(false, 'Reply is not authorized for this turn.');
+							} };
+						}
 						// Register the known ordinary owner synchronously, before either RPC ACK or recovery IO.
 						// This is not a grant: START, durable recovery and the original lease still gate grant below.
 						if (!this.command) {
@@ -576,7 +601,7 @@ class CodexNativeRun implements AgentRun {
 			} else assertSettlement();
 			if (this.channelFailure) throw new Error(this.channelFailure);
 			if (!this.cancelled && !this.attached) {
-				try { await session.grants.grant(this.ref, replyToken!); this.ownsGrant = true; }
+				try { await session.grants.grant(this.ref, replyToken!, !!session.hostReply); this.ownsGrant = true; }
 				catch (error) {
 					if (error instanceof CodexGrantPublicationError) {
 						this.ownsGrant = true;
@@ -596,6 +621,29 @@ class CodexNativeRun implements AgentRun {
 			// Only the original grant owner records telemetry. An attached input observes
 			// the same turn for its receipt; it does not own or double-count native work.
 			const { sessionId: threadId, turnId } = this.ref;
+			const dispatchReply = session.hostReply;
+			if (admitReply && dispatchReply && this.ownsGrant && !this.attached && replyToken && turnId) {
+				const token = replyToken;
+				let attempted = false;
+				const isActive = () => {
+					if (session.dead || session.activeTurnId !== turnId || this.channelFailure || this.cancelled || this.terminal || input.signal.aborted) return false;
+					// Reset may retire this channel without revoking its exact original reply lease.
+					try {
+						if (this.command) {
+							if (!this.command.execution.assertReplyAdmission) return false;
+							this.command.execution.assertReplyAdmission();
+						} else input.assertReplySettlement?.(this.ref!);
+						return true;
+					} catch { return false; }
+				};
+				admitReply(async raw => {
+					const content = nativeReplyText(raw, threadId, turnId);
+					if (!content || !isActive()) return nativeReplyResult(false, 'Reply is not authorized for this turn.');
+					if (attempted) return nativeReplyResult(false, 'A reply was already attempted for this turn. Do not resend.');
+					attempted = true;
+					return sendNativeReply(dispatchReply, isActive, token, threadId, turnId, runId, content);
+				});
+			} else admitReply?.();
 			const record = (data: Record<string, unknown>) => {
 				if (!this.ownsGrant || !logNativeId(threadId) || !logNativeId(turnId) || !logNativeId(runId)) return;
 				try {
@@ -662,6 +710,8 @@ class CodexNativeRun implements AgentRun {
 			yield { type: 'error', message };
 		} finally {
 			rejectAdmission(new Error('native input admission unconfirmed'));
+			admitReply?.();
+			if (hostReply && this.session?.reply === hostReply) this.session.reply = undefined;
 			unsubscribe?.(); offClose?.(); input.signal.removeEventListener('abort', onAbort);
 			if (this.ownsGrant && this.ref && this.session) {
 				try { await this.session.grants.revoke(this.ref); }

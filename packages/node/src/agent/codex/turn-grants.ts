@@ -60,12 +60,13 @@ process.stdin.on('end',async()=>{try{
 		return [node, '-e', GRANT_BOOTSTRAP, this.helper, this.helperHash].map(quote).join(' ');
 	}
 
-	async grant(ref: NativeRef, token: string): Promise<void> {
+	async grant(ref: NativeRef, token: string, hostOnly = false): Promise<void> {
 		if (this.closed) throw new Error('CODEX_TURN_GRANTS_CLOSED');
 		if (!token || token.length > 256) throw new Error('CODEX_INVALID_TURN_GRANT');
 		const id = key(ref);
 		const file = join(this.directory, `${id}.env`), temporary = join(this.directory, `${randomUUID()}.pending`);
-		const value = `export AICHAT_RUN_BIND=${quote(token)}\n`;
+		// Keep Bash admission and revocation unchanged, but expose no reply bearer on host-tool threads.
+		const value = hostOnly ? 'unset AICHAT_RUN_BIND\n' : `export AICHAT_RUN_BIND=${quote(token)}\n`;
 		await writeFile(temporary, value, { flag: 'wx', mode: 0o400 });
 		let published = false;
 		try {
@@ -74,7 +75,7 @@ process.stdin.on('end',async()=>{try{
 			published = true;
 			this.granted.add(id);
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || await readFile(file, 'utf8') !== value)
+			if (hostOnly || (error as NodeJS.ErrnoException).code !== 'EEXIST' || await readFile(file, 'utf8') !== value)
 				throw new Error('CODEX_TURN_GRANT_CONFLICT');
 		} finally {
 			try { await unlink(temporary); }

@@ -607,6 +607,9 @@ export class MessageHandler {
 				return next.generation;
 			},
 			bindTurn: (turn, ready) => this.bindCommandTurn(scope, turn, ready, owner),
+			assertReplyAdmission: () => {
+				if (!this.nativeAdmissionMatches(scope)) throw new Error('native reply authorization changed');
+			},
 			emit: async (event) => {
 				if (event.type === 'turn') { this.settleCommandTurn(event.turn); return; }
 				const receipt = store.recordControl(this.selfUid, room, requestId, event.receipt);

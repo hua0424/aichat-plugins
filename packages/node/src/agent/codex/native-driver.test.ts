@@ -3,10 +3,14 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import type { DispatchNativeReply } from './native-reply.js';
+import { CapabilityEndpoint } from '../../capability/endpoint.js';
+import { CapabilityRegistry, sendMessageCapability } from '../../capability/registry.js';
+import type { HulaApiClient } from '../../api/hula-api.js';
 import { CodexNativeDriver, codexNativeEnv } from './native-driver.js';
 import { CodexAppServer } from './app-server.js';
 import { CodexTurnGrants } from './turn-grants.js';
-import type { AgentEvent, PreparedRun } from '../events.js';
+import type { AgentEvent, CapabilityExecution, PreparedRun } from '../events.js';
 
 const publicationFault = vi.hoisted(() => ({ unlink: undefined as undefined | (() => Promise<void>), revoke: undefined as undefined | (() => Promise<void>) }));
 vi.mock('node:fs/promises', async (original) => {
@@ -27,6 +31,17 @@ const send=p=>process.stdout.write(JSON.stringify(p)+'\\n');let number=0;
 require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
  const r=JSON.parse(line);fs.appendFileSync(process.env.WIRE,JSON.stringify(r)+'\\n');
  if(r.method==='initialize')return send({id:r.id,result:{userAgent:'aichat/0.142.3 (test; 1)',codexHome:process.cwd(),platformFamily:process.platform==='win32'?'windows':'unix',platformOs:process.platform}});
+ if(process.env.REPLY==='1' && r.id===40 && ('result' in r || 'error' in r)){
+  const threadId='native-thread',turnId='turn-1';
+  const call=(id,overrides)=>send({method:'item/tool/call',id,params:{threadId,turnId,callId:'tool-'+id,namespace:null,tool:'aichat_reply',arguments:{content:'reply through host'},...overrides}});
+  call(41,{});call(42,{arguments:{content:'not a second post'}});
+  return;
+ }
+ if(process.env.REPLY==='1' && r.id===41 && ('result' in r || 'error' in r)){
+  send({method:'turn/completed',params:{threadId:'native-thread',turn:{id:'turn-1',status:'completed',items:[]}}});
+  send({method:'item/tool/call',id:43,params:{threadId:'native-thread',turnId:'turn-1',callId:'late',namespace:null,tool:'aichat_reply',arguments:{content:'late'}}});
+  return;
+ }
  if(r.method==='initialized')return;
  if(r.method==='config/read')return send({id:r.id,result:{config:{}}});
  if(r.method==='thread/start'||r.method==='thread/resume')return send({id:r.id,result:{thread:{id:r.params.threadId||'native-thread',cwd:r.params.cwd,cliVersion:process.env.BAD_CLI||'0.142.3'}}});
@@ -46,6 +61,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
  if(process.env.PROOF==='conflict-gated'){const gate=setInterval(()=>{if(fs.existsSync(process.env.PROOF_GATE)){clearInterval(gate);send({...proof,params:{...proof.params,turnId:'another-turn'}});}},5);}
  if(process.env.FLOOD==='1'){for(let n=0;n<4100;n++)send({method:'item/agentMessage/delta',params:{threadId,turnId:id,itemId:'a',delta:'x'}});send({id:r.id,result:{turn:{id,status:'inProgress',items:[]}}});return;}
  if(process.env.PARK==='1')return;
+ if(process.env.REPLY==='1'){
+  if(process.env.ATTACH==='1' && number===1)return;
+  const call=(rpcId,overrides)=>send({method:'item/tool/call',id:rpcId,params:{threadId,turnId:id,callId:'tool-'+rpcId,namespace:null,tool:'aichat_reply',arguments:{content:'reply through host'},...overrides}});
+  call(40,{threadId:'foreign-child'});return;
+ }
  setTimeout(()=>{
   send({method:'item/started',params:{threadId,turnId:id,item:{id:'exec-1',type:'commandExecution',command:'not-logged'}}});
   send({method:'item/started',params:{threadId,turnId:id,item:{id:'exec-1',type:'commandExecution'}}});
@@ -72,13 +92,13 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
 `;
 const disposers: Array<() => Promise<void>> = [];
 afterEach(async () => { publicationFault.unlink = undefined; publicationFault.revoke = undefined; vi.restoreAllMocks(); for (const dispose of disposers.splice(0).reverse()) await dispose(); });
-async function fixture(extra: NodeJS.ProcessEnv = {}) {
+async function fixture(extra: NodeJS.ProcessEnv = {}, reply?: DispatchNativeReply) {
 	const directory = await mkdtemp(join(tmpdir(), 'aichat-native-507-'));
 	const file = join(directory, 'native.cjs'), wire = join(directory, 'wire.jsonl');
 	await writeFile(file, script);
 	const grants = await CodexTurnGrants.create();
 	const channels: CodexAppServer[] = [];
-	const driver = new CodexNativeDriver({ command: 'unused', env: { ...process.env, WIRE: wire, PROOF_GATE: join(directory, 'proof-gate'), ...extra }, createGrants: async () => grants,
+	const driver = new CodexNativeDriver({ command: 'unused', reply, env: { ...process.env, WIRE: wire, PROOF_GATE: join(directory, 'proof-gate'), ...extra }, createGrants: async () => grants,
 		createChannel: (args, env) => { const channel = new CodexAppServer({ command: process.execPath, prefix: [file], args, env, timeoutMs: 2000 }); channels.push(channel); return channel; } });
 	let state: unknown;
 	let current = true;
@@ -97,6 +117,57 @@ async function fixture(extra: NodeJS.ProcessEnv = {}) {
 async function collect(events: AsyncIterable<AgentEvent>) { const result: AgentEvent[] = []; for await (const event of events) result.push(event); return result; }
 
 describe('Codex persistent native ordinary-message vertical', () => {
+	it.each(['deliver', 'cancel before write', 'revoke admission before write', 'overlapping start'])('handles an admitted root reply through the actual endpoint: %s', async mode => {
+		const probeEntered = Promise.withResolvers<void>(), releaseProbe = Promise.withResolvers<void>();
+		const sendMessage = vi.fn(async () => ({ msgId: '50701' }));
+		const apiClient = { supportsMessageReceipts: async () => { probeEntered.resolve(); await releaseProbe.promise; return true; }, sendMessage } as unknown as HulaApiClient;
+		const binding = { aiclawUid: 'bot', roomId: 'real-room', conversationId: 'conversation-1', generation: 1, apiClient };
+		const registry = new CapabilityRegistry(); registry.register('send-message', sendMessageCapability());
+		const endpoint = new CapabilityEndpoint({ registry, serverNamespace: 'codex-test', resolve: () => undefined,
+			resolveReplyContext: (token, contexts) => token === 'secret-token' && contexts[0]?.provider === 'codex' && contexts[0]?.nativeId === 'native-thread' ? binding : undefined,
+			resolveReplyBinding: (token) => token === 'secret-token' ? { ...binding, serverNamespace: 'codex-test', thinkingId: 'thinking-1', runId: 'core-run', authorizationEpoch: 'a'.repeat(32) } : undefined });
+		const overlap = mode === 'overlapping start', delivered = mode === 'deliver' || overlap;
+		const f = await fixture({ REPLY: '1', ATTACH: overlap ? '1' : '0' }, (body, active) => endpoint.handle({ body }, active));
+		const start = Promise.withResolvers<void>();
+		let submissions = 0, firstProof = true, allowed = true;
+		const execute = (requestId: string) => {
+			const execution: CapabilityExecution = {
+				requestId, conversation: f.input.conversation, systemPrompt: f.input.systemPrompt, contextKey: 'ctx', promptOwner: 'owner',
+				saveRecovery: async () => {}, emit: async () => {}, selectModel: async () => {}, replaceSession: async () => 1,
+				assertReplyAdmission: () => { if (!allowed) throw new Error('authorization changed'); },
+				submitted: async () => { if (overlap) { if (++submissions === 2) start.resolve(); await start.promise; } },
+				bindTurn: async (_turn, ready) => {
+					const relation = firstProof ? 'new' : 'attached'; firstProof = false;
+					await ready;
+					return { token: 'secret-token', runId: 'core-run', thinkingId: 'thinking-1', relation };
+				},
+			};
+			return f.driver.createNativeInput({ message: f.input.message, workspace: f.input.workspace!, signal: f.input.signal, execution });
+		};
+		const run = execute('request-1'), events = collect(run.events);
+		const second = overlap ? collect(execute('request-2').events) : undefined;
+		await probeEntered.promise;
+		if (mode === 'cancel before write') expect(await run.cancel('fixture cancel')).toMatchObject({ status: 'unconfirmed' });
+		if (mode === 'revoke admission before write') allowed = false;
+		releaseProbe.resolve();
+		const observed = await events;
+		await second;
+		if (delivered) expect(observed.at(-1)?.type).toBe('done');
+		await vi.waitFor(async () => expect((await f.wire()).some((frame) => frame.id === 43)).toBe(true));
+		const wire = await f.wire();
+		expect(wire.find((frame) => frame.method === 'thread/start')?.params.dynamicTools).toMatchObject([{ type: 'function', name: 'aichat_reply' }]);
+		for (const id of [40, 42, 43]) expect(wire.find((frame) => frame.id === id)?.result?.success).toBe(false);
+		if (overlap) expect(wire.filter((frame) => frame.method === 'turn/start')).toHaveLength(2);
+		if (delivered) {
+			expect(wire.find((frame) => frame.id === 41)?.result).toMatchObject({ success: true, contentItems: [{ type: 'inputText', text: expect.stringContaining('50701') }] });
+			expect(sendMessage).toHaveBeenCalledTimes(1);
+			expect(sendMessage).toHaveBeenCalledWith('real-room', 'reply through host', { cliGeneration: 1, thinkingId: 'thinking-1', authorizationEpoch: 'a'.repeat(32) }, expect.stringMatching(/^codex-reply:[a-f0-9]{64}$/));
+		} else {
+			expect(wire.find((frame) => frame.id === 41)?.result).toMatchObject({ success: false, contentItems: [{ type: 'inputText', text: expect.stringContaining('refused before delivery') }] });
+			expect(sendMessage).not.toHaveBeenCalled();
+		}
+		expect(JSON.stringify(wire)).not.toContain('secret-token');
+	});
 	it.each(['recovery', 'publication'])('keeps contradictory proof unknown across the %s await without borrowing cleanup ownership', async (window) => {
 		const f = await fixture({ PROOF: 'conflict-gated', PARK: '1' });
 		const unrelated = { sessionId: 'native-thread', turnId: 'other-owner' };

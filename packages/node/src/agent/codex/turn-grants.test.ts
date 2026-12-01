@@ -56,6 +56,13 @@ describe('Codex exact native turn grants', () => {
 		const id = createHash('sha256').update(JSON.stringify(['thread-1', 'turn-1'])).digest('hex');
 		expect(await readFile(join(grant.directory, `${id}.env`), 'utf8')).toContain("'first'");
 	});
+	it('never treats an occupied host-only grant as caller ownership or publishes its bearer', async () => {
+		const grant = await create(), ref = { sessionId: 'thread-1', turnId: 'turn-1' };
+		await grant.grant(ref, 'first-secret', true);
+		await expect(grant.grant(ref, 'second-secret', true)).rejects.toThrow('CODEX_TURN_GRANT_CONFLICT');
+		const id = createHash('sha256').update(JSON.stringify(['thread-1', 'turn-1'])).digest('hex');
+		expect(await readFile(join(grant.directory, `${id}.env`), 'utf8')).toBe('unset AICHAT_RUN_BIND\n');
+	});
 	it('rejects an old/revoked native unit instead of attaching it to a new generation', async () => {
 		const grant = await create();
 		await grant.grant({ sessionId: 'thread-1', turnId: 'turn-2' }, 'new');

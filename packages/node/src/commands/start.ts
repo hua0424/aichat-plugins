@@ -37,10 +37,10 @@ import { installSkill } from '../capability/skill.js';
 import { ensureAichatOnPath } from '../util/path-inject.js';
 import { errMsg } from '../util/err.js';
 
-export function createCodexDriver(entry: AgentEntry, env: Record<string, string>): CodexDriver | CodexNativeDriver {
+export function createCodexDriver(entry: AgentEntry, env: Record<string, string>, reply?: ConstructorParameters<typeof CodexNativeDriver>[0]['reply']): CodexDriver | CodexNativeDriver {
 	if (entry.codexNative === true) {
 		if (platform() === 'win32') throw new Error('codexNative: true is not supported on Windows; use the SDK adapter (omit codexNative or set it to false)');
-		return new CodexNativeDriver({ command: 'codex', env, ...(entry.model !== undefined ? { model: entry.model } : {}) });
+		return new CodexNativeDriver({ command: 'codex', env, reply, ...(entry.model !== undefined ? { model: entry.model } : {}) });
 	}
 	return new CodexDriver({
 		createCodex: (systemPrompt: string, runEnv?: Record<string, string>) => new Codex({ env: { ...env, ...runEnv },
@@ -179,7 +179,7 @@ async function startMultiIdentity(config: AichatConfig, registry: AgentEntry[]):
 		['codex', { contractVersion: DRIVER_CONTRACT_VERSION, type: 'codex', workspaceBase: codexWorkspaceBase,
 			context: nativeContext('codex'),
 			features: { cancel: 'best-effort', reset: 'supported', promptUpdate: 'new-session' },
-			create: (entry) => createCodexDriver(entry, codexEnv) }],
+			create: (entry) => createCodexDriver(entry, codexEnv, (body, isActive) => endpoint.handle({ body }, isActive)) }],
 		['cc', { contractVersion: DRIVER_CONTRACT_VERSION, type: 'cc', workspaceBase: ccWorkspaceBase,
 			context: nativeContext('cc'),
 			features: { cancel: 'best-effort', reset: 'supported', promptUpdate: 'per-run' },
@@ -252,7 +252,7 @@ async function startMultiIdentity(config: AichatConfig, registry: AgentEntry[]):
 			conversationId: record.conversationId, generation: record.generation,
 			replyBindingRequired: record.replyBindingRequired } : undefined;
 	};
-	const endpoint = new CapabilityEndpoint({
+	const endpoint: CapabilityEndpoint = new CapabilityEndpoint({
 		registry: registry$,
 		resolve: (sessionKey) => bound(conversations?.resolveLegacy(sessionKey)),
 		resolveCandidate: (candidate: ContextCandidate) => bound(conversations?.resolveCandidate(candidate as
@@ -265,7 +265,7 @@ async function startMultiIdentity(config: AichatConfig, registry: AgentEntry[]):
 			return binding?.thinkingId === undefined ? undefined : {
 				token: binding.token, runId: binding.runId, conversationId: binding.conversationId,
 				serverNamespace: binding.serverNamespace, generation: binding.generation,
-				thinkingId: binding.thinkingId,
+				thinkingId: binding.thinkingId, authorizationEpoch: binding.authorizationEpoch,
 			};
 		},
 		serverNamespace: restBaseUrl,

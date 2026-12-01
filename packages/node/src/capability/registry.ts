@@ -24,6 +24,9 @@ export interface CapabilityContext {
 	 * Set ONLY by the endpoint — never from capability args (model-claimed IDs stay untrusted).
 	 */
 	replyThinkingId?: string;
+	replyAuthorizationEpoch?: string;
+	/** In-process reply lifecycle fence, rechecked immediately before a business write. */
+	assertReplyActive?: () => void;
 	/** Set only after a successful, explicit T15 capability probe. */
 	receiptSupported?: boolean;
 	resetBearer?: string;
@@ -87,14 +90,16 @@ export function sendMessageCapability(): Capability {
 		// server's existing authorized-association transaction consumes it; unassociated sends carry
 		// no thinkingId and count as unknown coverage, never as proof of no reply.
 		const thinkingExtra = ctx.replyThinkingId !== undefined ? { thinkingId: ctx.replyThinkingId } : {};
+		const replyExtra = ctx.replyAuthorizationEpoch !== undefined ? { ...thinkingExtra, authorizationEpoch: ctx.replyAuthorizationEpoch } : thinkingExtra;
 		const attempts = ctx.receiptSupported && autoRetrySafe(ctx.requestId) ? 3 : 1;
 		for (let attempt = 0; attempt < attempts; attempt++) {
 			if (attempt > 0 && !autoRetrySafe(ctx.requestId)) throw new Error('receipt retry window elapsed');
+			ctx.assertReplyActive?.();
 			try {
 				const { msgId } = ctx.receiptSupported
-					? await ctx.apiClient.sendMessage(ctx.roomId, content, { cliGeneration: ctx.generation, ...thinkingExtra }, ctx.requestId)
-					: Object.keys(thinkingExtra).length
-						? await ctx.apiClient.sendMessage(ctx.roomId, content, thinkingExtra)
+					? await ctx.apiClient.sendMessage(ctx.roomId, content, { cliGeneration: ctx.generation, ...replyExtra }, ctx.requestId)
+					: Object.keys(replyExtra).length
+						? await ctx.apiClient.sendMessage(ctx.roomId, content, replyExtra)
 						: await ctx.apiClient.sendMessage(ctx.roomId, content);
 				if (!/^\d+$/.test(msgId) || msgId === '0') throw new Error('send-message: missing committed msgId');
 				return { msgId, roomId: ctx.roomId, receiptMode: ctx.receiptSupported ? 'durable' : 'legacy', ...thinkingExtra };

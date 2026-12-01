@@ -9,6 +9,8 @@ export class CodexAppServer {
 	private readonly pending = new Map<string, { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
 	private readonly listeners = new Set<(method: string, params: unknown) => void>();
 	private readonly closeListeners = new Set<() => void>();
+	private toolCall?: (params: unknown) => Promise<unknown>;
+	setToolCallHandler(handler: (params: unknown) => Promise<unknown>): void { this.toolCall = handler; }
 	/** Explicit journal IDs remain tombstones after timeout; a late native reply must never match a replay. */
 	private readonly coreRequestIds = new Set<string>();
 	private startPromise?: Promise<void>;
@@ -118,8 +120,21 @@ export class CodexAppServer {
 		const frame = message as Record<string, unknown>;
 		if (typeof frame.method === 'string') {
 			if ('id' in frame) {
-				// Never auto-approve server-initiated permission/tool requests.
-				this.child!.stdin.write(JSON.stringify({ id: frame.id, error: { code: -32601, message: 'Unsupported client request' } }) + '\n');
+				const id = frame.id;
+				if (!(typeof id === 'string' && id.length > 0 && id.length <= 256) && !Number.isSafeInteger(id)) throw new Error('invalid request id');
+				const send = (response: Record<string, unknown>) => {
+					if (this.closed) return;
+					this.child!.stdin.write(JSON.stringify({ id, ...response }) + '\n', error => {
+						if (error) this.fail('CODEX_RESULT_UNKNOWN: native response write failed; do not resubmit');
+					});
+				};
+				const unsupported = () => send({ error: { code: -32601, message: 'Unsupported client request' } });
+				// A typed application reply is not a shell or server-initiated permission approval.
+				if (frame.method === 'item/tool/call' && this.toolCall) {
+					void this.toolCall(frame.params).then(result => send({ result }), () => {
+						send({ error: { code: -32603, message: 'Tool request failed' } });
+					}).catch(() => this.fail('CODEX_RESULT_UNKNOWN: native response failed; do not resubmit'));
+				} else unsupported();
 				return;
 			}
 			for (const listener of this.listeners) listener(frame.method, frame.params);
