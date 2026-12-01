@@ -81,8 +81,21 @@ async function fixture(mode = '', dm = false) {
   rejectStart(index = 0) { const frame = frames.filter(x => x.type === 20)[index]; handler.handle({ type: 'thinkingEnd', data: { ...frame.data, fromUid: 'u', thinkingId: 'thinking-' + frame.data.clientRunId, status: 'error', error: 'authorization_revoked' } }); },
  ordinary(id = 'ordinary', content = 'hello') { handler.handle({ type: 'receiveMessage', data: { fromUser: { uid: 'owner', name: 'Owner', userType: 1 }, message: { id, roomId: 'room', type: 1, roomType: context.roomType, ...(dm ? { aiclaw: { isOwner: true } } : {}), body: { content } } } }); }, setAck(value: boolean) { ack = value; }, ackStart(index = -1) { const data = frames.filter(f => f.type === 20).at(index)!.data; handler.handle({ type: 'thinkingStart', data: { ...data, fromUid: 'u', thinkingId: 'thinking-' + data.clientRunId } }); } };
 }
+const telemetry = (calls: Parameters<typeof console.info>[]) => calls
+ .filter(([line]) => typeof line === 'string' && line.startsWith('[codex-native] '))
+ .map(([line]) => JSON.parse(line.slice('[codex-native] '.length)));
+it('joins owned skill telemetry to the START run, not to the command request', async () => {
+ const f = await fixture(), log = vi.spyOn(console, 'info').mockImplementation(() => {});
+ f.request('audit-request', 'invoke', f.catalog.version);
+ expect(await f.result('audit-request')).toMatchObject({ status: 'completed' });
+ const runId = f.frames.find(f => f.type === 20)?.data.clientRunId;
+ expect(runId).toEqual(expect.any(String)); expect(runId).not.toBe('audit-request');
+ expect(telemetry(log.mock.calls)).toEqual([expect.objectContaining({ type: 'turn', status: 'completed', runId })]);
+ expect(telemetry(log.mock.calls)[0]).not.toHaveProperty('requestId');
+});
 it.each(['ordinary', 'skill'])('steers busy %s input with the exact native turn and literal text without another grant', async kind => {
  const f = await fixture('attach'), mint = vi.spyOn(f.store, 'beginRun');
+ const log = vi.spyOn(console, 'info').mockImplementation(() => {});
  f.ordinary('owner'); await f.grantPath();
  const grant = vi.spyOn(f.grants[0], 'grant'), revoke = vi.spyOn(f.grants[0], 'revoke');
  if (kind === 'ordinary') f.ordinary('borrower', '$x\nsecond line');
@@ -97,6 +110,7 @@ it.each(['ordinary', 'skill'])('steers busy %s input with the exact native turn 
  expect(grant).not.toHaveBeenCalled(); expect(revoke).not.toHaveBeenCalled();
  expect(wire.filter(r => r.method === 'turn/start')).toHaveLength(1); expect(wire.filter(r => r.method === 'turn/interrupt')).toHaveLength(0);
  await writeFile(join(f.home, 'done'), '1'); await waitFor(() => expect(f.frames.filter(x => x.type === 22)).toHaveLength(1));
+ expect(telemetry(log.mock.calls)).toEqual([expect.objectContaining({ type: 'turn', runId: f.frames.find(f => f.type === 20)!.data.clientRunId })]);
 });
 it.each(['ordinary', 'skill'])('keeps a contradicted %s steer unknown even when its RPC is rejected', async kind => {
  const f = await fixture('attach-steer-contradicted-reject'), mint = vi.spyOn(f.store, 'beginRun'); f.ordinary('owner'); await f.grantPath();

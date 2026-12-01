@@ -12,6 +12,20 @@ import { compactEnvironmentVerified, compactIsolationConfig, observeCompact, rem
 interface NativeChannel extends CodexAppServer { compactProof?: CompactProof }
 
 const COMPACT_BUSY = 'CODEX_COMPACT_BUSY_OR_UNCONFIRMED';
+const MAX_TOOL_AUDIT_RECORDS = 1024;
+const toolKinds = new Set(['commandExecution', 'mcpToolCall', 'collabAgentToolCall', 'dynamicToolCall', 'fileChange']);
+const auditOnlyToolKinds = new Set(['webSearch', 'imageView', 'imageGeneration', 'sleep']);
+const toolStatuses = new Set(['inProgress', 'completed', 'failed', 'declined', 'interrupted']);
+const logNativeId = (value: unknown): value is string => typeof value === 'string' && /^[\w.:-]{1,128}$/.test(value);
+
+// `total` is a thread counter reported on this turn, not per-turn billing. `last`
+// can be only a single provider sample (or an estimate) and is not additive.
+function threadUsage(value: unknown) {
+	const total = object(object(value)?.total);
+	const fields = ['totalTokens', 'inputTokens', 'cachedInputTokens', 'outputTokens', 'reasoningOutputTokens'] as const;
+	return total && fields.every((key) => typeof total[key] === 'number' && Number.isSafeInteger(total[key]) && total[key] >= 0)
+		? { threadTotal: Object.fromEntries(fields.map((key) => [key, total[key]])) } : undefined;
+}
 type Scope = Awaited<ReturnType<typeof prepareCodexScope>>;
 interface Session {
 	channel: NativeChannel; grants: CodexTurnGrants; threadId: string; workspace: string; scope: Scope; modelProvider?: string;
@@ -422,7 +436,7 @@ class CodexNativeRun implements AgentRun {
 	private ref?: NativeRef;
 	private nativeInput?: { itemId: string; turnId: string };
 	private wake?: () => void;
-	private readonly inbox: Array<{ method: string; params: unknown }> = [];
+	private readonly inbox: Array<{ method: string; params: unknown; afterInputProof: boolean }> = [];
 	attached = false;
 	get nativeRef(): NativeRef | undefined { return this.ref; }
 	constructor(private readonly input: Pick<PreparedRun, 'runId' | 'message' | 'workspace' | 'systemPrompt' | 'conversation' | 'saveRecovery' | 'signal' | 'replyToken' | 'replyThinkingId' | 'onNativeBound' | 'assertReplySettlement'>,
@@ -497,7 +511,7 @@ class CodexNativeRun implements AgentRun {
 				}
 				// ponytail: bound per-run buffering; overflow is unknown, never a silently dropped terminal.
 				if (this.inbox.length >= 4096) this.channelFailure = 'CODEX_RESULT_UNKNOWN: native event buffer exceeded';
-				else this.inbox.push({ method, params });
+				else this.inbox.push({ method, params, afterInputProof: !!this.nativeInput });
 				this.wake?.();
 			});
 			offClose = session.channel.onClose(() => { this.channelFailure = 'CODEX_RESULT_UNKNOWN: native channel lost; do not resubmit'; this.wake?.(); });
@@ -550,13 +564,13 @@ class CodexNativeRun implements AgentRun {
 				try { input.assertReplySettlement(this.ref!); }
 				catch { this.settlementUnconfirmed = true; throw new Error('NATIVE_OUTCOME_UNKNOWN: original native reply lease unconfirmed; no new grant'); }
 			};
-			let replyToken = input.replyToken;
+			let replyToken = input.replyToken, runId = input.runId;
 			if (this.command) {
 				const e = this.command.execution;
 				admit();
 				const lease = await binding;
 				if (!lease?.relation) throw new Error('native Codex core lease relation unconfirmed');
-				this.attached = lease.relation === 'attached'; replyToken = lease.token;
+				this.attached = lease.relation === 'attached'; replyToken = lease.token; runId = lease.runId;
 				await e.emit({ type: 'receipt', receipt: { status: 'accepted', phase: 'accepted', generation: String(input.conversation.generation), nativeRef: this.ref } });
 				input.conversation.assertCurrent();
 			} else assertSettlement();
@@ -576,7 +590,18 @@ class CodexNativeRun implements AgentRun {
 			}
 			// Cancellation may have arrived while grant IO was pending; now clean only our acquired grant.
 			if (this.cancelled && this.ownsGrant) await this.cancel('cancelled during grant');
-			const seen = new Set<string>();
+			const seen = new Set<string>(), recordedTools = new Set<string>();
+			let auditTruncated = false;
+			let usage: ReturnType<typeof threadUsage>;
+			// Only the original grant owner records telemetry. An attached input observes
+			// the same turn for its receipt; it does not own or double-count native work.
+			const { sessionId: threadId, turnId } = this.ref;
+			const record = (data: Record<string, unknown>) => {
+				if (!this.ownsGrant || !logNativeId(threadId) || !logNativeId(turnId) || !logNativeId(runId)) return;
+				try {
+					console.info(`[codex-native] ${JSON.stringify({ runId, generation: input.conversation.generation, threadId, turnId, ...data })}`);
+				} catch { /* An unavailable audit sink must not change native turn settlement. */ }
+			};
 			while (!this.terminal) {
 				if (this.cancelled) { yield { type: 'cancelled', reason: 'Codex native stop unconfirmed' }; return; }
 				if (this.channelFailure) throw new Error(this.channelFailure);
@@ -590,21 +615,42 @@ class CodexNativeRun implements AgentRun {
 					const complete = object(params.turn);
 					if (!complete || complete.id !== this.ref.turnId) continue;
 					this.terminal = true;
+					if (frame.afterInputProof && (complete.status === 'completed' || complete.status === 'interrupted' || complete.status === 'failed')) {
+						record({ type: 'turn', status: complete.status, durationMs: Date.now() - started, usage,
+							...(auditTruncated ? { toolAuditTruncated: true } : {}) });
+					}
 					if (this.ownsGrant) await session.grants.revoke(this.ref);
-					if (complete.status === 'completed') yield { type: 'done', durationMs: Date.now() - started };
+					if (complete.status === 'completed') yield { type: 'done', durationMs: Date.now() - started, ...(usage ? { usage } : {}) };
 					else if (complete.status === 'interrupted') yield { type: 'cancelled', reason: 'Native turn interrupted; background process stop unconfirmed' };
 					else yield { type: 'error', message: 'CODEX_NATIVE_TURN_FAILED' };
 					return;
 				}
 				if (params.turnId !== this.ref.turnId) continue;
+				if (frame.method === 'thread/tokenUsage/updated' && this.ownsGrant && frame.afterInputProof) usage = threadUsage(params.tokenUsage) ?? usage;
 				if (frame.method === 'item/agentMessage/delta' && typeof params.delta === 'string') yield { type: 'thinking', text: params.delta };
 				const item = object(params.item);
 				if ((frame.method === 'item/started' || frame.method === 'item/completed') && typeof item?.id === 'string' &&
-					['commandExecution', 'mcpToolCall', 'collabAgentToolCall', 'dynamicToolCall', 'fileChange'].includes(String(item.type))) {
+					typeof item.type === 'string' && (toolKinds.has(item.type) || auditOnlyToolKinds.has(item.type))) {
+					const collab = item.type === 'collabAgentToolCall';
 					const id = `${frame.method}:${item.id}`;
-					if (seen.has(id)) continue;
+					const phase = frame.method === 'item/started' ? 'start' : 'end';
+					if (this.ownsGrant && frame.afterInputProof && (!collab || item.senderThreadId === threadId) &&
+						logNativeId(item.id) && !recordedTools.has(id)) {
+						// ponytail: cap per-turn audit output; sustained bulk telemetry needs a separate bounded sink.
+						if (recordedTools.size >= MAX_TOOL_AUDIT_RECORDS) auditTruncated = true;
+						else {
+							recordedTools.add(id);
+							const children = item.receiverThreadIds;
+							// A successful native spawn proves parentage only; child work never acquires the root grant.
+							const child = collab && phase === 'end' && item.tool === 'spawnAgent' && item.status === 'completed' &&
+								Array.isArray(children) && children.length === 1 && logNativeId(children[0]) && children[0] !== threadId ? children[0] : undefined;
+							record({ type: 'tool', itemId: item.id, kind: item.type, phase,
+								status: typeof item.status === 'string' && toolStatuses.has(item.status) ? item.status : undefined, childThreadId: child });
+						}
+					}
+					if (!toolKinds.has(item.type) || seen.has(id)) continue;
 					seen.add(id);
-					yield { type: 'tool', name: String(item.tool ?? item.type), phase: frame.method === 'item/started' ? 'start' : 'end' };
+					yield { type: 'tool', name: String(item.tool ?? item.type), phase };
 				}
 			}
 		} catch (error) {

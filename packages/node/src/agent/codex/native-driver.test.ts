@@ -36,6 +36,9 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
  send({method:'turn/completed',params:{threadId,turn:{id:'unrelated',status:'completed',items:[]}}});
  if(process.env.FLOOD!=='1')send({id:r.id,result:{turn:{id:process.env.DIFFERENT_ACK==='1'?'submission-only':id,status:'inProgress',items:[]}}});
  send({method:'turn/started',params:{threadId,turn:{id,status:'inProgress',items:[]}}});
+ const tokens=n=>({totalTokens:n,inputTokens:n-2,cachedInputTokens:1,outputTokens:2,reasoningOutputTokens:0});
+ const usage=(threadId,turnId,n)=>send({method:'thread/tokenUsage/updated',params:{threadId,turnId,tokenUsage:{total:tokens(n),last:tokens(10),modelContextWindow:200000}}});
+ if(process.env.TELEMETRY)usage(threadId,id,999);
  const proof={method:'item/started',params:{threadId:process.env.PROOF==='foreign-thread'?'other-thread':threadId,turnId:id,item:{id:'input-'+number,type:'userMessage',clientId:process.env.PROOF==='foreign-client'?'other-input':r.params.clientUserMessageId,content:r.params.input}}};
  if(process.env.PROOF!=='missing')send(proof);
  if(process.env.PROOF==='duplicate')send({...proof,method:'item/completed'});
@@ -49,7 +52,20 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   send({method:'item/agentMessage/delta',params:{threadId:'foreign-child',turnId:id,itemId:'a',delta:'must-not-leak'}});
   send({method:'item/agentMessage/delta',params:{threadId,turnId:id,itemId:'a',delta:'visible'}});
   send({method:'item/completed',params:{threadId,turnId:id,item:{id:'exec-1',type:'commandExecution'}}});
+  if(process.env.TELEMETRY==='bulk')for(let n=0;n<1024;n++)send({method:'item/completed',params:{threadId,turnId:id,item:{id:'bulk-'+n,type:'commandExecution'}}});
+  if(process.env.TELEMETRY==='1'){
+   send({method:'item/completed',params:{threadId,turnId:id,item:{id:'search-1',type:'webSearch',query:'do-not-log-query'}}});
+   const completed=(threadId,turnId,item)=>send({method:'item/completed',params:{threadId,turnId,item}});
+   const spawn={id:'spawn-1',type:'collabAgentToolCall',tool:'spawnAgent',status:'completed',senderThreadId:threadId,receiverThreadIds:['owned-child'],prompt:'do-not-record-prompt'};
+   completed(threadId,id,spawn);completed(threadId,id,spawn);
+   completed(threadId,id,{...spawn,id:'wrong-sender',senderThreadId:'foreign-child',receiverThreadIds:['unproven-child']});
+   completed(threadId,'old-turn',{...spawn,id:'old-spawn',receiverThreadIds:['unproven-child']});
+   completed('owned-child',id,{id:'child-tool',type:'commandExecution',command:'child-secret'});
+   usage(threadId,id,48);usage(threadId,id,32);usage(threadId,id,32);usage('owned-child',id,200);usage(threadId,'old-turn',300);
+   usage(threadId,id,-1);
+  }
   send({method:'turn/completed',params:{threadId,turn:{id,status:'completed',items:[]}}});
+  if(process.env.TELEMETRY)usage(threadId,id,701);
    if(process.env.DIFFERENT_ACK==='1'||process.env.PROOF)setTimeout(()=>process.exit(0),100);
  },30);
 });
@@ -183,6 +199,58 @@ describe('Codex persistent native ordinary-message vertical', () => {
 		]);
 		expect(JSON.stringify(wire)).not.toContain('secret-token');
 		expect(await readFile(join(f.grants.directory, `${id}.env`), 'utf8')).not.toContain('next-token');
+	});
+	it('records only root-turn tools, proven child links and the latest native thread-counter snapshot', async () => {
+		const f = await fixture({ TELEMETRY: '1' });
+		const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+		const events = await collect(f.driver.createRun(f.input).events);
+		const usage = { threadTotal: { totalTokens: 32, inputTokens: 30, cachedInputTokens: 1, outputTokens: 2, reasoningOutputTokens: 0 } };
+		expect(events.at(-1)).toEqual({ type: 'done', durationMs: expect.any(Number), usage });
+		const records = log.mock.calls.filter(([line]) => typeof line === 'string' && line.startsWith('[codex-native] '))
+			.map(([line]) => JSON.parse(line.slice('[codex-native] '.length)));
+		const owner = { runId: 'request-1', generation: 1, threadId: 'native-thread', turnId: 'turn-1' };
+		expect(records).toEqual([
+			{ ...owner, type: 'tool', itemId: 'exec-1', kind: 'commandExecution', phase: 'start' },
+			{ ...owner, type: 'tool', itemId: 'exec-1', kind: 'commandExecution', phase: 'end' },
+			{ ...owner, type: 'tool', itemId: 'search-1', kind: 'webSearch', phase: 'end' },
+			{ ...owner, type: 'tool', itemId: 'spawn-1', kind: 'collabAgentToolCall', phase: 'end', status: 'completed', childThreadId: 'owned-child' },
+			{ ...owner, type: 'turn', status: 'completed', durationMs: expect.any(Number), usage },
+		]);
+	});
+	it('does not backfill usage from before input proof or after terminal', async () => {
+		const f = await fixture({ TELEMETRY: 'outside-only' });
+		const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+		const events = await collect(f.driver.createRun(f.input).events);
+		expect(events.at(-1)).toEqual({ type: 'done', durationMs: expect.any(Number) });
+		const records = log.mock.calls.map(([line]) => String(line));
+		expect(records.some(line => line.includes('"type":"turn"'))).toBe(true);
+		expect(records.some(line => line.includes('"usage"'))).toBe(false);
+	});
+	it('settles normally and revokes the exact grant even when telemetry throws', async () => {
+		const f = await fixture({ TELEMETRY: '1' });
+		const log = vi.spyOn(console, 'info').mockImplementation(() => { throw new Error('test sink unavailable'); });
+		const events = await collect(f.driver.createRun(f.input).events);
+		expect(events.at(-1)).toMatchObject({ type: 'done', usage: { threadTotal: { totalTokens: 32 } } });
+		expect(log).toHaveBeenCalledTimes(5);
+		const key = createHash('sha256').update(JSON.stringify(['native-thread', 'turn-1'])).digest('hex');
+		expect(await readdir(f.grants.directory)).toContain(`${key}.revoked`);
+	});
+	it('keeps the observed native terminal even when the core run reports a cleanup fault', async () => {
+		const f = await fixture({ TELEMETRY: '1' });
+		const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+		publicationFault.revoke = async () => { publicationFault.revoke = undefined; throw new Error('test revocation IO fault'); };
+		const events = await collect(f.driver.createRun(f.input).events);
+		expect(events.at(-1)).toEqual({ type: 'error', message: 'test revocation IO fault' });
+		expect(log).toHaveBeenLastCalledWith(expect.stringContaining('"type":"turn","status":"completed"'));
+	});
+	it('caps audit records independently of normalized tool events and keeps the terminal', async () => {
+		const f = await fixture({ TELEMETRY: 'bulk' });
+		const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+		const events = await collect(f.driver.createRun(f.input).events);
+		expect(events.filter(e => e.type === 'tool')).toHaveLength(1026);
+		expect(events.at(-1)).toMatchObject({ type: 'done' });
+		expect(log).toHaveBeenCalledTimes(1025);
+		expect(log).toHaveBeenLastCalledWith(expect.stringContaining('"toolAuditTruncated":true'));
 	});
 	it('binds the registered userMessage notification, never the turn/start submission ID', async () => {
 		const f = await fixture({ DIFFERENT_ACK: '1' });
