@@ -3,6 +3,7 @@ import { mkdir, realpath } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import type { AgentCapability, AgentCapabilityCatalog } from '../events.js';
 import type { CodexAppServer } from './app-server.js';
+import { compactIsolationConfig, remoteControlDisabled } from './native-compact.js';
 
 type Models = NonNullable<AgentCapabilityCatalog['models']>['items'];
 const object = (value: unknown): Record<string, unknown> | undefined =>
@@ -10,12 +11,13 @@ const object = (value: unknown): Record<string, unknown> | undefined =>
 const id = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\x00-\x1f\x7f]/.test(value);
 
 /** Codex-only discovery: native inventory is complete before the public menu is paged. */
-export async function codexCatalog(channel: CodexAppServer, workspace: string, signal: AbortSignal, compactProof = false) {
+export async function codexCatalog(channel: CodexAppServer, workspace: string, signal: AbortSignal, proof = false) {
 	await mkdir(workspace, { recursive: true });
 	const cwd = await realpath(workspace);
 	signal.throwIfAborted();
 	const config = object(object(await channel.request('config/read', { cwd, includeLayers: false }))?.config);
 	const provider = id(config?.model_provider) ? config.model_provider : undefined;
+	const compact = proof || (!!compactIsolationConfig(config) && await remoteControlDisabled(channel));
 	const skills = object(await channel.request('skills/list', { cwds: [cwd], forceReload: true }));
 	if (!Array.isArray(skills?.data) || skills.data.length !== 1) throw new Error('CODEX_NATIVE_DISCOVERY_UNVERIFIED');
 	const entry = object(skills.data[0]);
@@ -62,8 +64,10 @@ export async function codexCatalog(channel: CodexAppServer, workspace: string, s
 			parameters: [{ name: 'providerId', type: 'string', required: true }, { name: 'modelId', type: 'string', required: true }] },
 		{ id: 'session.reset', kind: 'command', name: 'New Codex thread', supported: true, executable: true,
 			defaultVisibility: 'public', scope: 'conversation', parameters: [], source: 'session' },
-		{ id: 'session.compact', kind: 'command', name: 'Compact Codex context', supported: compactProof, executable: compactProof,
-			...(!compactProof ? { reason: 'native_compact_request_attribution_unverified' } : {}), defaultVisibility: 'public', scope: 'conversation', parameters: [], source: 'session' },
+		{ id: 'session.compact', kind: 'command', name: 'Compact Codex context',
+			description: 'Submit on an idle Codex thread. The native acknowledgement does not confirm the outcome.',
+			supported: compact, executable: compact, ...(!compact ? { reason: 'native_compact_isolation_unverified' } : {}),
+			defaultVisibility: 'public', scope: 'conversation', parameters: [], source: 'session' },
 	];
 	for (const skill of inventory) {
 		if (names.has(skill.name)) continue;
@@ -75,6 +79,6 @@ export async function codexCatalog(channel: CodexAppServer, workspace: string, s
 			defaultVisibility: 'public', scope: 'workspace', source: 'skill', parameters: [{ name: 'arguments', type: 'string', required: false }] });
 	}
 	const catalog: AgentCapabilityCatalog = { framework: 'codex', runtimeVersion: '0.142.3', capabilities,
-		version: createHash('sha256').update(JSON.stringify(['codex-native-catalog-v2', '0.142.3', compactProof, cwd, provider ?? null, inventory, nativeModels])).digest('hex') };
+		version: createHash('sha256').update(JSON.stringify(['codex-native-catalog-v4', '0.142.3', cwd, provider ?? null, inventory, nativeModels, compact])).digest('hex') };
 	return { catalog, models, provider, skills: inventory };
 }

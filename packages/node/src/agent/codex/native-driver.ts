@@ -5,18 +5,21 @@ import { prepareCodexScope } from './codex-driver.js';
 import { CodexGrantPublicationError, CodexTurnGrants, codexHookConfig } from './turn-grants.js';
 import { codexTurnBindingProof } from './turn-binding-proof.js';
 import { codexCatalog } from './native-catalog.js';
-import { observeCompact, type CompactProof } from './native-compact.js';
+import { compactEnvironmentVerified, compactIsolationConfig, observeCompact, remoteControlDisabled, type CompactProof } from './native-compact.js';
 
 // A native transport can supply request→turn evidence only when it controls the writer.
 // The shipped stdio transport cannot authenticate a loopback exporter against same-UID tools.
 interface NativeChannel extends CodexAppServer { compactProof?: CompactProof }
 
+const COMPACT_BUSY = 'CODEX_COMPACT_BUSY_OR_UNCONFIRMED';
 type Scope = Awaited<ReturnType<typeof prepareCodexScope>>;
 interface Session {
 	channel: NativeChannel; grants: CodexTurnGrants; threadId: string; workspace: string; scope: Scope; modelProvider?: string;
 	references: number; retired: boolean; cacheKey?: string; cleanup?: Promise<void>; activeTurnId?: string; dead?: boolean;
 	// Proven native turns outlive consumers that leave with an unknown outcome.
 	observedTurns: Set<string>;
+	compactIsolated?: boolean;
+	compacting?: boolean;
 }
 type SessionInput = Pick<PreparedRun, 'conversation' | 'systemPrompt' | 'workspace' | 'saveRecovery' | 'runId' | 'selectedModel'>;
 function frozenModel(input: Pick<PreparedRun, 'selectedModel' | 'getSelectedModel'>) {
@@ -83,12 +86,22 @@ export class CodexNativeDriver implements AgentDriver {
 		return catalog;
 	}
 	async executeCapability(input: AgentCapabilityInvocation): Promise<AgentCapabilityResult> {
-		if (input.recovery) return input.recovery.receipt; // Read-only replay; unknown never starts another thread.
+		if (input.recovery) {
+			const receipt = input.recovery.receipt;
+			return input.capabilityId === 'session.compact' && receipt.status === 'accepted'
+				? { ...receipt, status: 'unknown', phase: 'outcome', error: 'native_compact_outcome_unconfirmed' }
+				: receipt; // Read-only replay: no new native action.
+		}
 		let params: Record<string, string | number>;
 		try { params = capabilityParameters('invoke', input.capabilityId, input.parameters); }
 		catch { return { status: 'failed', error: 'invalid_parameters' }; }
 		if (!input.capabilityId.startsWith('skill:') && !['session.reset', 'session.compact', 'model.list', 'model.set'].includes(input.capabilityId)) return { status: 'unsupported', error: 'execution_not_connected' };
-		const { catalog, models, skills } = await this.snapshot(input);
+		const snapshot = await this.snapshot(input).catch((error: unknown) => {
+			if (input.capabilityId === 'session.compact') return undefined;
+			throw error;
+		});
+		if (!snapshot) return { status: 'failed', error: 'native_compact_not_submitted' };
+		const { catalog, models, skills } = snapshot;
 		if (catalog.version !== input.catalogVersion) return { status: 'failed', error: 'catalog_stale' };
 		const capability = catalog.capabilities.find((c) => c.id === input.capabilityId);
 		if (!capability?.executable) return { status: 'unsupported', error: input.capabilityId === 'session.compact' ? capability?.reason : 'native_provider_unverified' };
@@ -109,25 +122,12 @@ export class CodexNativeDriver implements AgentDriver {
 		const previous = object(execution.conversation.nativeState?.value)?.threadId;
 		const nativeRef = typeof previous === 'string' ? { sessionId: previous } : undefined;
 		if (input.capabilityId === 'session.compact') {
-			execution.conversation.assertCurrent(); input.signal.throwIfAborted();
+			try { execution.conversation.assertCurrent(); input.signal.throwIfAborted(); }
+			catch { return { status: 'failed', generation, error: 'native_compact_not_submitted' }; }
 			if (!execution.conversation.nativeState) return { status: 'noop', generation,
 				text: 'No Codex thread bound to this request. No compaction was submitted.' };
 			if (!nativeRef) return { status: 'failed', generation, error: 'native_thread_unverified' };
-			const session = await this.session({ runId: `${execution.requestId}:session`, workspace: input.workspace,
-				systemPrompt: execution.systemPrompt, conversation: execution.conversation, saveRecovery: execution.saveRecovery, selectedModel: frozenModel(execution) });
-			let settled = true;
-			try {
-				if (!session.channel.compactProof) return { status: 'unsupported', generation, error: 'native_compact_trace_unavailable' };
-				await execution.saveRecovery({ version: 1, value: { provider: 'codex', kind: 'compact', nativeRef, requestId: execution.requestId } });
-				execution.conversation.assertCurrent(); input.signal.throwIfAborted();
-				const result = await observeCompact(session.channel, session.channel.compactProof, nativeRef.sessionId, execution.requestId, input.signal, async () => {
-					await execution.submitted(nativeRef);
-					execution.conversation.assertCurrent(); input.signal.throwIfAborted();
-					settled = false;
-				});
-				settled = result.status !== 'unknown';
-				return { ...result, generation, phase: 'outcome' };
-			} finally { await this.release(session, settled); }
+			return this.compact(input, execution, nativeRef.sessionId, generation);
 		}
 		// Explicit reset uses the currently prepared persona, never silently resumes an unverified old thread.
 		const fresh: SessionInput = { runId: execution.requestId, workspace: input.workspace, systemPrompt: execution.systemPrompt,
@@ -156,6 +156,56 @@ export class CodexNativeDriver implements AgentDriver {
 			if (created) { try { await this.closeSession(created); } catch { revokeFailed = true; } }
 			return { status: 'unknown', generation, nativeRef, error: revokeFailed ? 'CODEX_GRANT_REVOKE_FAILED' : 'native_request_failed',
 				text: 'Native reset outcome unconfirmed. Retain the recorded thread evidence; do not automatically retry.' };
+		}
+	}
+	private async compact(input: AgentCapabilityInvocation, execution: CapabilityExecution, threadId: string, generation: string): Promise<AgentCapabilityResult> {
+		const nativeRef = { sessionId: threadId };
+		const key = JSON.stringify([execution.conversation.id, execution.conversation.generation]);
+		// Bare stdio cannot prove that a cold/recovered thread has no other live writer.
+		const session = await this.sessions.get(key)?.catch(() => undefined);
+		const notSubmitted = { status: 'failed', generation, error: 'native_compact_not_submitted' } as const;
+		try { execution.conversation.assertCurrent(); input.signal.throwIfAborted(); }
+		catch { return notSubmitted; }
+		const state = execution.conversation.nativeState!;
+		const persisted = object(state.value)!;
+		if (!session || session.dead || session.retired || session.threadId !== threadId || session.workspace !== input.workspace ||
+			(!session.compactIsolated && !session.channel.compactProof))
+			return { status: 'unsupported', generation, error: 'native_compact_isolation_unverified' };
+		const busy = { status: 'failed', generation, error: 'command_busy' } as const;
+		if (session.references || session.observedTurns.size || session.activeTurnId || session.compacting || 'compactPending' in persisted) return busy;
+		session.compacting = true;
+		let releasable = true, observedIdleCandidate = false, fenceWritten = false;
+		const idle = async () => {
+			const thread = object(object(await session.channel.request('thread/read', { threadId, includeTurns: false }))?.thread);
+			return thread?.id === threadId && object(thread.status)?.type === 'idle';
+		};
+		try {
+			const result = await observeCompact(session.channel, session.channel.compactProof, threadId, execution.requestId, input.signal, {
+				beforeSubmit: async () => {
+					if (!session.channel.compactProof && !await compactEnvironmentVerified(session.channel, threadId)) return { status: 'unsupported', generation, error: 'native_compact_isolation_unverified' };
+					if (!await idle()) return busy;
+					await execution.saveRecovery({ version: 1, value: { provider: 'codex', kind: 'compact', nativeRef, requestId: execution.requestId } });
+					execution.conversation.assertCurrent(); input.signal.throwIfAborted();
+					// Persist ownership before the write; losing this app-server is not proof of a stop.
+					fenceWritten = true;
+					await execution.conversation.saveNativeState({ ...state, value: { ...persisted, compactPending: execution.requestId } });
+					await execution.submitted(nativeRef);
+					execution.conversation.assertCurrent(); input.signal.throwIfAborted();
+				},
+				onAcknowledged: () => execution.emit({ type: 'receipt', receipt: { status: 'accepted', phase: 'accepted', generation, nativeRef } }),
+				onObservedIdleCandidate: () => { observedIdleCandidate = true; },
+				onSend: () => { releasable = false; },
+			});
+			releasable = result.status !== 'unknown' || (observedIdleCandidate && await idle().catch(() => false) && session.compactIsolated);
+			return { ...result, generation, phase: 'outcome' };
+		} catch (error) {
+			if (!releasable) throw error;
+			return notSubmitted;
+		} finally {
+			if (releasable) {
+				try { if (fenceWritten && !session.retired) await execution.conversation.saveNativeState(state); }
+				finally { session.compacting = false; await this.closeIfRetired(session); }
+			}
 		}
 	}
 	createNativeInput(input: { message: string; workspace: string; signal: AbortSignal; execution: CapabilityExecution }): AgentRun {
@@ -188,12 +238,19 @@ export class CodexNativeDriver implements AgentDriver {
 		execution.conversation.assertCurrent(); input.signal.throwIfAborted();
 		const generation = String(execution.conversation.generation);
 		const previous = object(execution.conversation.nativeState?.value)?.threadId;
-		await execution.submitted(typeof previous === 'string' ? { sessionId: previous } : undefined);
+		let submitted = false;
+		const markSubmitted = async () => {
+			if (submitted) return;
+			await execution.submitted(typeof previous === 'string' ? { sessionId: previous } : undefined);
+			submitted = true;
+		};
 		let session: Session | undefined;
 		try {
 			session = await this.session({ runId: `${execution.requestId}:session`, workspace: input.workspace,
-				systemPrompt: execution.systemPrompt, conversation: execution.conversation, saveRecovery: execution.saveRecovery, selectedModel: frozenModel(execution) });
+				systemPrompt: execution.systemPrompt, conversation: execution.conversation, selectedModel: frozenModel(execution),
+				saveRecovery: async (value) => { await markSubmitted(); await execution.saveRecovery(value); } });
 			if (session.modelProvider !== model.providerId) return { status: 'failed', generation, error: 'native_provider_mismatch' };
+			await markSubmitted();
 			const nativeRef = { sessionId: session.threadId };
 			await execution.saveRecovery({ version: 1, value: { provider: 'codex', kind: 'model', nativeRef,
 				requestId: execution.requestId, modelId: model.modelId, modelProvider: model.providerId } });
@@ -205,7 +262,8 @@ export class CodexNativeDriver implements AgentDriver {
 			return { status: 'completed', phase: 'outcome', generation, nativeRef,
 				effect: { kind: 'model', providerId: model.providerId, modelId: model.modelId, effective: 'next_request' },
 				text: 'Native model setting accepted for subsequent turns. Response effectiveness has not been observed.' };
-		} catch {
+		} catch (error) {
+			if (error instanceof Error && error.message === COMPACT_BUSY) return { status: 'failed', generation, error: 'command_busy' };
 			return { status: 'unknown', generation, ...(session ? { nativeRef: { sessionId: session.threadId } } : {}),
 				error: 'native_model_outcome_unconfirmed', text: 'Native model outcome unconfirmed. Do not automatically retry.' };
 		} finally {
@@ -233,7 +291,7 @@ export class CodexNativeDriver implements AgentDriver {
 		if (forget && session.cacheKey) this.sessions.delete(session.cacheKey);
 	}
 	private async closeIfRetired(session: Session): Promise<void> {
-		if (session.retired && (session.dead || (!session.references && !session.observedTurns.size))) await this.closeSession(session);
+		if (session.retired && (session.dead || (!session.references && !session.observedTurns.size && !session.compacting))) await this.closeSession(session);
 	}
 	private async retire(key: string): Promise<void> {
 		const session = await this.sessions.get(key)?.catch(() => undefined);
@@ -255,12 +313,14 @@ export class CodexNativeDriver implements AgentDriver {
 	private async session(input: SessionInput): Promise<Session> {
 		const scope = await prepareCodexScope(input);
 		input.conversation.assertCurrent();
+		if (object(input.conversation.nativeState?.value)?.compactPending !== undefined) throw new Error(COMPACT_BUSY);
 		const key = JSON.stringify([input.conversation.id, input.conversation.generation]);
 		const existing = this.sessions.get(key);
 		if (existing) {
 			const session = await existing;
 			input.conversation.assertCurrent();
 			if (session.dead) throw new Error('CODEX_CHANNEL_CLOSED');
+			if (session.compacting) throw new Error(COMPACT_BUSY);
 			// A sibling may capture no thread before this exact initialization registers it in core.
 			const registered = object(input.conversation.nativeState?.value);
 			const joinedInitialization = scope.threadId === undefined && session.scope.threadId === undefined &&
@@ -296,8 +356,12 @@ export class CodexNativeDriver implements AgentDriver {
 			channel = this.deps.createChannel?.(args, env) ?? new CodexAppServer({ command: this.deps.command, args, env });
 			await channel.start();
 			input.conversation.assertCurrent();
+			const config = (!scope.threadId || input.selectedModel) ? object(object(await channel.request('config/read', {
+				cwd: input.workspace, includeLayers: false,
+			}).catch(() => undefined))?.config) : undefined;
+			const compactConfig = !scope.threadId && compactIsolationConfig(config);
+			const compactIsolated = !!compactConfig && await remoteControlDisabled(channel);
 			if (input.selectedModel) {
-				const config = object(object(await channel.request('config/read', { cwd: input.workspace, includeLayers: false }))?.config);
 				if (config?.model_provider !== input.selectedModel.providerID) throw new Error('CODEX_NATIVE_SELECTED_MODEL_PROVIDER_UNVERIFIED');
 				if (scope.threadId) {
 					const existing = object(object(await channel.request('thread/read', { threadId: scope.threadId, includeTurns: false }))?.thread);
@@ -312,6 +376,7 @@ export class CodexNativeDriver implements AgentDriver {
 			const raw = await channel.request(scope.threadId ? 'thread/resume' : 'thread/start', {
 				...(scope.threadId ? { threadId: scope.threadId } : {}), cwd: input.workspace,
 				developerInstructions: scope.systemPrompt, approvalPolicy: 'never',
+				...(compactIsolated ? { config: compactConfig } : {}),
 				...((input.selectedModel?.modelID ?? this.deps.model) ? { model: input.selectedModel?.modelID ?? this.deps.model } : {}),
 			}, input.runId);
 			const response = object(raw), thread = object(response?.thread);
@@ -320,9 +385,10 @@ export class CodexNativeDriver implements AgentDriver {
 				(input.selectedModel && response?.modelProvider !== input.selectedModel.providerID))
 				throw new Error('CODEX_NATIVE_THREAD_UNVERIFIED');
 			const session: Session = { channel, grants, threadId: thread.id, workspace: input.workspace!, scope, references: 0, retired: false,
-				observedTurns: new Set(), modelProvider: typeof response?.modelProvider === 'string' ? response.modelProvider : undefined };
+				observedTurns: new Set(), compactIsolated, modelProvider: typeof response?.modelProvider === 'string' ? response.modelProvider : undefined };
 			const offTerminal = channel.onNotification((method, params) => {
 				const frame = object(params), turn = object(frame?.turn);
+				if (method === 'remoteControl/status/changed' && frame?.status !== 'disabled') session.compactIsolated = false;
 				if (method !== 'turn/completed' || frame?.threadId !== session.threadId || typeof turn?.id !== 'string' ||
 					!['completed', 'failed', 'interrupted'].includes(String(turn.status))) return;
 				if (turn.id === session.activeTurnId) session.activeTurnId = undefined;
