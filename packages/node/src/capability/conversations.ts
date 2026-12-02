@@ -11,6 +11,11 @@ export interface ControlEntry {
 	ccCompactInputId?: string;
 	/** Process containment is independent of the public command receipt. */
 	ccCompactFence?: true;
+	mayHaveResetNativeSession?: true;
+}
+export function hasUnconfirmedNativeReset(record: ConversationRecord, ownRequestId?: string): boolean {
+	return record.controls?.some((c) => c.generation === record.generation && c.requestId !== ownRequestId &&
+		c.mayHaveResetNativeSession === true && c.receipt?.status !== 'failed') ?? false;
 }
 export function hasUnconfirmedCcCompact(record: ConversationRecord): boolean {
 	return record.controls?.some((c) => c.generation === record.generation && c.ccCompactFence === true) ?? false;
@@ -302,6 +307,7 @@ export class ConversationStore {
 		}
 		const old = this.get(identityId, roomId) ?? this.newRecord(identityId, roomId);
 		if (hasUnconfirmedCcCompact(old)) throw new Error('CC_COMPACT_FENCED');
+		if (hasUnconfirmedNativeReset(old)) throw new Error('OPENCLAW_RESET_FENCED');
 		if (this.options.activeProviders?.has(identityId) && old.adapterInstanceId !== this.options.activeProviders.get(identityId))
 			throw new Error('activated provider changed for existing conversation');
 		if (!Number.isSafeInteger(old.generation + 1)) throw new Error('generation exhausted');
@@ -350,10 +356,20 @@ export class ConversationStore {
 		if (!r || !c) throw new Error('control not prepared');
 		return { r, c };
 	}
-	submitControl(uid: string, room: string, requestId: string, ref?: NativeRef): void {
+	submitControl(uid: string, room: string, requestId: string, ref?: NativeRef, nativeReset = false): void {
 		const { r, c } = this.controlRecord(uid, room, requestId);
 		if (r.generation !== c.generation || c.state !== 'prepared') throw new Error('STALE_GENERATION');
 		if (hasUnconfirmedCcCompact(r)) throw new Error('CC_COMPACT_FENCED');
+		if (hasUnconfirmedNativeReset(r)) throw new Error('OPENCLAW_RESET_FENCED');
+		if (nativeReset) {
+			const recovery = c.recovery?.value as { key?: unknown; previousSessionId?: unknown } | undefined;
+			const prior = r.nativeState.openclaw;
+			if (r.adapterInstanceId !== 'openclaw' || !validId(prior?.nativeRef) || !validId(recovery?.key) ||
+				recovery?.previousSessionId !== ref?.sessionId || (ref && (!validId(ref.sessionId) || Object.keys(ref).length !== 1 ||
+					ref.sessionId.includes(prior.nativeRef) || (validId(prior.token) && ref.sessionId.includes(prior.token)))))
+				throw new Error('OpenClaw reset session mismatch');
+			c.mayHaveResetNativeSession = true; // Persist before the native request can reach the gateway.
+		}
 		if (ref) c.nativeRef = copy(ref);
 		c.state = 'submitted'; this.replace(r);
 	}
@@ -429,6 +445,12 @@ export class ConversationStore {
 		if (result.generation !== undefined && result.generation !== String(c.generation)) throw new Error('control generation conflict');
 		if (c.nativeRef && result.nativeRef && Object.entries(c.nativeRef).some(([k, v]) =>
 			result.nativeRef![k as keyof NativeRef] !== undefined && result.nativeRef![k as keyof NativeRef] !== v)) throw new Error('native reference conflict');
+		if (c.mayHaveResetNativeSession && result.status === 'failed') {
+			if (result.generation !== String(c.generation) || result.nativeRef?.sessionId !== c.nativeRef?.sessionId)
+				throw new Error('OpenClaw reset denial evidence required');
+			// IM may already have received a transient unknown from the reset's own read.
+			result = { ...result, reconciled: true };
+		}
 		const source = c.recovery?.value as { provider?: string; kind?: string; requestId?: string } | undefined;
 		const exactCompactAck = (receipt: AgentCapabilityResult) => source?.provider === 'codex' && source.kind === 'compact' &&
 			source.requestId === c.requestId && receipt.generation === String(c.generation) && c.nativeRef?.sessionId &&
@@ -444,7 +466,8 @@ export class ConversationStore {
 				this.replace(r); return copy(c.receipt);
 			}
 			if (!result.reconciled || !['completed', 'failed', 'noop'].includes(result.status)) return retain(old);
-			if (!result.nativeRef && !result.effect) throw new Error('reconciliation evidence required');
+			if (!result.nativeRef && !result.effect && !(c.mayHaveResetNativeSession && result.status === 'failed'))
+				throw new Error('reconciliation evidence required');
 		}
 		if (result.nativeRef) c.nativeRef = { ...c.nativeRef, ...result.nativeRef };
 		c.receipt = { ...result, generation: String(c.generation), ...(c.nativeRef ? { nativeRef: c.nativeRef } : {}) };
@@ -459,32 +482,53 @@ export class ConversationStore {
 	}
 	saveControlNativeState(uid: string, room: string, generation: number, provider: Provider, state: Record<string, unknown>): void {
 		this.assertProvider(provider, uid);
-		const r = this.assertGeneration(uid, room, generation); this.assertCodexNativeWrite(r, provider, state); this.assertCcNativeWrite(provider, state);
+		const r = this.assertGeneration(uid, room, generation);
+		if (hasUnconfirmedNativeReset(r)) throw new Error('OPENCLAW_RESET_FENCED');
+		this.assertCodexNativeWrite(r, provider, state); this.assertCcNativeWrite(provider, state);
 		r.nativeState[provider] = copy(state); this.replace(r);
 	}
 	selectModel(uid: string, room: string, generation: number, model: { providerID: string; modelID: string }): void {
 		if (!validId(model.providerID) || !validId(model.modelID)) throw new Error('invalid model');
-		const r = this.assertGeneration(uid, room, generation); r.selectedModel = copy(model); this.replace(r);
+		const r = this.assertGeneration(uid, room, generation);
+		if (hasUnconfirmedNativeReset(r)) throw new Error('OPENCLAW_RESET_FENCED');
+		r.selectedModel = copy(model); this.replace(r);
 	}
-	replaceNativeSession(uid: string, room: string, generation: number, provider: Provider, id: string, state: Record<string, unknown>, expectedModel?: ConversationRecord['selectedModel'] | null): ConversationRecord {
+	replaceNativeSession(uid: string, room: string, generation: number, provider: Provider, id: string, state: Record<string, unknown>, expectedModel?: ConversationRecord['selectedModel'] | null, resetRequestId?: string): ConversationRecord {
 		this.assertProvider(provider, uid);
 		const old = this.assertGeneration(uid, room, generation);
 		if (hasUnconfirmedCcCompact(old)) throw new Error('CC_COMPACT_FENCED');
+		if (hasUnconfirmedNativeReset(old, resetRequestId)) throw new Error('OPENCLAW_RESET_FENCED');
 		if (expectedModel !== undefined && ((expectedModel !== null && (!validId(expectedModel.providerID) || !validId(expectedModel.modelID))) ||
 			(old.selectedModel?.providerID ?? null) !== (expectedModel?.providerID ?? null) ||
 			(old.selectedModel?.modelID ?? null) !== (expectedModel?.modelID ?? null))) throw new Error('MODEL_SELECTION_CONFLICT');
 		if (!validId(id) || !Number.isSafeInteger(generation + 1)) throw new Error('invalid native reset');
 		if (provider === 'opencode') this.assertOpencodeDirectoryOwner(old.conversationId, state.directory as string);
+		if (provider === 'openclaw') {
+			const c = old.controls?.find(c => c.requestId === resetRequestId && c.generation === generation && c.mayHaveResetNativeSession);
+			const prior = old.nativeState.openclaw;
+			const recovery = c?.recovery?.value as { key?: unknown; previousSessionId?: unknown; sessionId?: unknown } | undefined;
+			if (!c || (c.receipt && c.receipt.status !== 'unknown') || !validId(recovery?.key) || recovery.previousSessionId !== c.nativeRef?.sessionId ||
+				prior?.nativeRef !== id || state.nativeRef !== id || state.token !== prior.token || !validId(state.sessionId) ||
+				state.sessionId !== recovery.sessionId || state.sessionId === recovery.previousSessionId || state.sessionId === prior.sessionId ||
+				state.sessionId.includes(id) || (validId(prior.token) && state.sessionId.includes(prior.token)))
+				throw new Error('OpenClaw reset fence ownership mismatch');
+			// Persist the successful receipt together with the new generation, not in a later write.
+			c.receipt = { status: 'completed', phase: 'outcome', generation: String(generation), nativeRef: c.nativeRef,
+				effect: { kind: 'reset', sessionId: state.sessionId, generation: String(generation + 1) }, reconciled: true };
+			c.state = 'settled';
+		}
 		const r: ConversationRecord = { ...old, generation: generation + 1, contextKey: randomBytes(32).toString('hex'),
 			state: 'ready', detachedGenerations: [...(old.detachedGenerations ?? []), generation],
-			nativeState: { [provider]: copy(state) }, nativeAliases: [{ provider, id }],
+			// OpenClaw reuses its CLI alias: only an exact run lease may now choose its generation.
+			...(provider === 'openclaw' ? { replyBindingRequired: true } : {}),
+			nativeState: { [provider]: copy(state) }, nativeAliases: provider === 'openclaw' ? old.nativeAliases : [{ provider, id }],
 			replyBindings: (old.replyBindings ?? []).filter((b) => b.thinkingId && b.authorizationEpoch &&
 				(old.pendingRuns ?? []).some((run) => run.runId === b.runId)).map((b) => ({ ...b,
 					nativeAliases: b.generation === generation ? copy(old.nativeAliases) : b.nativeAliases })) };
 		this.assertCodexNativeWrite(r, provider, state);
 		this.commit(this.snapshot.records.map((item) => item.conversationId === r.conversationId ? r : item), {
 			revokedKeys: [...(this.snapshot.revokedKeys ?? []), old.contextKey],
-			revokedAliases: [...(this.snapshot.revokedAliases ?? []), ...old.nativeAliases],
+			...(provider === 'openclaw' ? {} : { revokedAliases: [...(this.snapshot.revokedAliases ?? []), ...old.nativeAliases] }),
 		});
 		return copy(r);
 	}
@@ -516,6 +560,7 @@ export class ConversationStore {
 		if (!validId(runId)) throw new Error('invalid runId');
 		const record = this.getOrCreate(identityId, roomId);
 		if (hasUnconfirmedCcCompact(record)) throw new Error('CC_COMPACT_FENCED');
+		if (hasUnconfirmedNativeReset(record)) throw new Error('OPENCLAW_RESET_FENCED');
 		if (record.state !== 'ready' || (!options?.nativeTurn && executionRuns(record).length)) throw new Error('conversation paused or occupied');
 		if (this.snapshot.records.some((r) => r.pendingRuns?.some((run) => run.runId === runId))) throw new Error('duplicate runId');
 		record.pendingRuns = [...(record.pendingRuns ?? []), { runId, generation: record.generation, startedAt: new Date().toISOString(),
@@ -542,6 +587,7 @@ export class ConversationStore {
 			if (this.closed || !r || r.conversationId !== conversationId || r.generation !== generation ||
 				!r.pendingRuns?.some((run) => run.runId === runId)) throw new Error('STALE_GENERATION');
 			if (r.state !== 'ready') throw new Error('conversation paused');
+			if (hasUnconfirmedNativeReset(r)) throw new Error('OPENCLAW_RESET_FENCED');
 			return r;
 		};
 		return {
@@ -613,8 +659,10 @@ export class ConversationStore {
 		if (!record || this.closed) throw new Error('run no longer pending');
 		const updated = copy(record);
 		updated.pendingRuns = updated.pendingRuns!.filter((run) => run.runId !== runId);
-		updated.state = executionRuns(updated).length && updated.state !== 'ready' ? 'stop_unconfirmed'
-			: ccCwdPending(updated) || codexThreadPending(updated) || ccResumeBroken(updated) ? 'suspended' : 'ready';
+		const run = record.pendingRuns!.find((run) => run.runId === runId)!;
+		if (!updated.detachedGenerations?.includes(run.generation))
+			updated.state = executionRuns(updated).length && updated.state !== 'ready' ? 'stop_unconfirmed'
+				: ccCwdPending(updated) || codexThreadPending(updated) || ccResumeBroken(updated) ? 'suspended' : 'ready';
 		this.replace(updated);
 	}
 	private updateRunState(runId: string, state: 'suspended' | 'stop_unconfirmed'): void {
@@ -642,6 +690,7 @@ export class ConversationStore {
 			if (binding.thinkingId !== thinkingId) throw new Error('conflicting START receipt for run');
 			return copy(binding);
 		}
+		if (hasUnconfirmedNativeReset(record)) throw new Error('OPENCLAW_RESET_FENCED');
 		const updated = copy(record);
 		updated.replyBindings!.find((b) => b.runId === runId)!.thinkingId = thinkingId;
 		this.replace(updated);
@@ -691,6 +740,7 @@ export class ConversationStore {
 		this.assertProvider(provider, identityId);
 		if (!validId(id) || (runtimeScope !== undefined && !validId(runtimeScope))) throw new Error('invalid native alias');
 		const prior = this.get(identityId, roomId);
+		if (prior && hasUnconfirmedNativeReset(prior)) throw new Error('OPENCLAW_RESET_FENCED');
 		if (prior && (prior.state !== 'ready' || executionRuns(prior).some((run) => run.generation !== prior.generation)))
 			throw new Error('conversation paused');
 		if (prior && this.options.activeProviders?.has(identityId) && prior.adapterInstanceId !== this.options.activeProviders.get(identityId))
@@ -983,6 +1033,8 @@ export class ConversationStore {
 			if (r.selectedModel && (!validId(r.selectedModel.providerID) || !validId(r.selectedModel.modelID))) throw new Error('invalid selected model');
 			if (r.controls && (!Array.isArray(r.controls) || r.controls.length > 10000 || new Set(r.controls.map((c) => c.requestId)).size !== r.controls.length ||
 				r.controls.some((c) => !validId(c.requestId) || !validId(c.fingerprint) || !(validId(c.authorizationEpoch) || (r.adapterInstanceId === 'codex' && c.authorizationEpoch === null)) || !Number.isSafeInteger(c.generation) || c.generation < 1 || c.generation > r.generation || !['prepared', 'submitted', 'settled'].includes(c.state) ||
+					(c.mayHaveResetNativeSession !== undefined && (c.mayHaveResetNativeSession !== true || r.adapterInstanceId !== 'openclaw' || c.state === 'prepared' ||
+						(c.nativeRef !== undefined && (!validId(c.nativeRef.sessionId) || Object.keys(c.nativeRef).length !== 1)))) ||
 					(c.ccCompactInputId !== undefined && (!validId(c.ccCompactInputId) || r.adapterInstanceId !== 'cc' || c.state === 'prepared' ||
 						!validId(c.nativeRef?.sessionId) || Object.keys(c.nativeRef).length !== 1)) ||
 					(c.ccCompactFence !== undefined && (c.ccCompactFence !== true || c.ccCompactInputId === undefined))))) throw new Error('invalid control journal');

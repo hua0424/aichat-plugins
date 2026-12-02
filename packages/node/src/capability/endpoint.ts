@@ -11,7 +11,8 @@ import { HulaApiRejectedError, type HulaApiClient } from '../api/hula-api.js';
 import { parseSessionKey } from './session-key.js';
 
 /** The resolve() result: the bound identity+room + the per-identity api client (REQ-029: opaque strings). */
-type Resolved = { aiclawUid: string; roomId: string; apiClient: HulaApiClient; replyBindingRequired?: boolean };
+type Resolved = { aiclawUid: string; roomId: string; apiClient: HulaApiClient; replyBindingRequired?: boolean;
+	adapterInstanceId?: string; conversationId?: string; generation?: number };
 export type ContextCandidate = { key: string } | { provider: string; nativeId: string; runtimeScope?: string };
 export type ResolvedCandidate = Resolved & { conversationId: string; generation: number };
 /** #404: core-verified single-round reply target; endpoint compares it against the resolved binding. */
@@ -75,7 +76,7 @@ type OwnedWriterFile = { path: string; token: string; dev: bigint; ino: bigint }
  * Anti-spoofing: the room/identity are taken ONLY from `resolve(sessionKey)` — never from the
  * request args. The agent's CLI carries only its session id, never room/identity.
  */
-class InactiveHostReplyError extends CapabilityRejectedError {}
+class InactiveReplyError extends CapabilityRejectedError {}
 
 export class CapabilityEndpoint {
 	private readonly registry: CapabilityRegistry;
@@ -186,8 +187,12 @@ export class CapabilityEndpoint {
 			console.log(`[capability] ${sanitizeLogField(parsed.command, 64)} ${logKey} → (unresolved) err=unknown session`);
 			return { status: 404, json: { ok: false, code: parsed.sessionKey ? 'CONTEXT_REVOKED' : 'UNKNOWN_CONTEXT', error: 'unknown session', retryable: false } };
 		}
-		// Persistent Codex shells cannot fall back to an unassociated V1/V2 send if the
-		// hook fails open or its environment marker is removed. This flag is core-owned.
+		// Persistent Codex shells and OpenClaw after a native reset cannot downgrade
+		// to an unassociated V1/V2 send. The provider and sticky flag are core-owned.
+		// Fence an exact V3 reply even before the first reset: it may become detached during the receipt probe.
+		const openclawSend = parsed.command === 'send-message' && resolved.adapterInstanceId === 'openclaw';
+		const openclawReply = openclawSend && (exactReply !== undefined || resolved.replyBindingRequired === true);
+		const openclawUnbound = openclawSend && parsed.runBinding === undefined;
 		if (parsed.command === 'send-message' && resolved.replyBindingRequired && parsed.runBinding === undefined)
 			return { status: 403, json: { ok: false, code: 'RUN_BINDING_REQUIRED', error: 'exact native turn reply binding required', retryable: false } };
 		// #404: a run-bound (V3) send must present a live core-verified binding for the SAME
@@ -209,6 +214,7 @@ export class CapabilityEndpoint {
 			try { verified = this.resolveReplyBinding(parsed.runBinding); } catch { /* broken index must fail closed */ }
 			const boundConversation = resolved as ResolvedCandidate;
 			if (!verified || !verified.thinkingId || !boundConversation.conversationId ||
+				(openclawReply && (!exactReply || verified.token !== parsed.runBinding)) ||
 				verified.conversationId !== boundConversation.conversationId ||
 				verified.generation !== generation || verified.serverNamespace !== this.serverNamespace) {
 				console.log(`[capability] ${sanitizeLogField(parsed.command, 64)} ${logKey} → (uid=${resolved.aiclawUid}, room=${resolved.roomId}) err=run binding rejected`);
@@ -216,7 +222,9 @@ export class CapabilityEndpoint {
 			}
 			replyThinkingId = verified.thinkingId;
 			replyRunId = verified.runId;
-			if (isHostReplyActive) replyEpoch = verified.authorizationEpoch;
+			// Detached OpenClaw lookup already requires a frozen epoch. A current DM may
+			// legitimately have none; never substitute a caller-supplied or fresh epoch.
+			if (isHostReplyActive || openclawReply) replyEpoch = verified.authorizationEpoch;
 		}
 		if (parsed.command === 'send-message' && this.isPaused?.(resolved.aiclawUid, resolved.roomId)) {
 			return { status: 409, json: { ok: false, code: 'RUN_STOP_UNCONFIRMED', error: 'conversation execution paused pending stop confirmation', retryable: true } };
@@ -232,6 +240,9 @@ export class CapabilityEndpoint {
 		}
 
 		const roomKey = JSON.stringify([this.serverNamespace, resolved.aiclawUid, resolved.roomId]);
+		const sameTarget = (target: Resolved | undefined): target is Resolved => target !== undefined &&
+			target.conversationId === resolved.conversationId && target.generation === resolved.generation &&
+			target.apiClient === resolved.apiClient && target.roomId === resolved.roomId && target.aiclawUid === resolved.aiclawUid;
 		const ctx: CapabilityContext = {
 			aiclawUid: resolved.aiclawUid,
 			roomId: resolved.roomId,
@@ -240,18 +251,28 @@ export class CapabilityEndpoint {
 			...(parsed.command === 'send-message' ? { generation: generation ?? this.roomGeneration.get(roomKey) ?? 0 } : {}),
 			// #404: core-verified single-round target only; never populated from capability args.
 			...(parsed.command === 'send-message' && replyThinkingId !== undefined ? { replyThinkingId } : {}),
-			...(isHostReplyActive ? { replyAuthorizationEpoch: replyEpoch, assertReplyActive: () => {
+			...(isHostReplyActive || openclawReply || openclawUnbound ? { replyAuthorizationEpoch: replyEpoch, assertReplyActive: (retry) => {
 				try {
-					const current = this.resolveReplyBinding?.(parsed.runBinding!);
-					const target = this.resolveReplyContext?.(parsed.runBinding!, parsed.contexts!);
-					if (isHostReplyActive() && current?.runId === replyRunId && current?.thinkingId === replyThinkingId &&
-						current?.conversationId === exactReply?.conversationId && current?.generation === generation &&
-						current?.serverNamespace === this.serverNamespace && current?.authorizationEpoch === replyEpoch &&
-						target?.conversationId === exactReply?.conversationId &&
-						target?.generation === generation && target?.apiClient === resolved.apiClient && target?.roomId === resolved.roomId &&
-						target?.aiclawUid === resolved.aiclawUid && !this.isPaused?.(resolved.aiclawUid, resolved.roomId)) return;
+					if (openclawUnbound) {
+						// Native reset reuses the alias; a pre-reset V1/V2 send has no lease to settle on the old generation.
+						const unchanged = (target: Resolved | undefined) => sameTarget(target) && target.adapterInstanceId === 'openclaw' && !target.replyBindingRequired;
+						if (resolved.conversationId && resolved.generation && Number.isSafeInteger(resolved.generation) && resolved.generation > 0 &&
+							!this.isPaused?.(resolved.aiclawUid, resolved.roomId) && (parsed.contexts
+								? parsed.contexts.every((candidate) => unchanged(this.resolveCandidate?.(candidate)))
+								: unchanged(this.resolve(parsed.sessionKey!)))) return;
+					} else {
+						const current = this.resolveReplyBinding?.(parsed.runBinding!);
+						const target = this.resolveReplyContext?.(parsed.runBinding!, parsed.contexts!);
+						if ((!isHostReplyActive || isHostReplyActive()) && current?.runId === replyRunId && current?.thinkingId === replyThinkingId &&
+							current?.conversationId === exactReply?.conversationId && current?.generation === generation &&
+							current?.serverNamespace === this.serverNamespace && current?.authorizationEpoch === replyEpoch && sameTarget(target) &&
+							!this.isPaused?.(resolved.aiclawUid, resolved.roomId) &&
+							(!openclawReply || (current?.token === parsed.runBinding && target.adapterInstanceId === 'openclaw' &&
+								(!resolved.replyBindingRequired || target.replyBindingRequired)))) return;
+					}
 				} catch { /* failed lookups cannot permit a write */ }
-				throw new InactiveHostReplyError('inactive host reply');
+				if (openclawSend && (retry || oldUnknown)) throw new Error('reply became inactive after a possible write');
+				throw new InactiveReplyError('inactive reply target');
 			} } : {}),
 			...(parsed.command === 'reset-session' ? { resetBearer: JSON.stringify(parsed.sessionKey ?? parsed.contexts) } : {}),
 		};
@@ -270,6 +291,7 @@ export class CapabilityEndpoint {
 			typeof parsed.args.content === 'string' ? parsed.args.content : null,
 			...(parsed.command === 'send-message' && replyRunId !== undefined && replyThinkingId !== undefined
 				? [replyRunId, replyThinkingId] : []),
+			...(openclawReply && replyEpoch !== undefined ? [replyEpoch] : []),
 		])).digest('hex') : '';
 		const oldUnknown = this.unknown.get(key);
 		if (write) {
@@ -325,7 +347,7 @@ export class CapabilityEndpoint {
 				// An upstream error may contain a bearer. Log only the stable class, never its raw message.
 				const code = err instanceof HulaApiRejectedError ? err.code
 					: err instanceof ReceiptProbeError ? 'UPSTREAM_FAILED'
-					: err instanceof InactiveHostReplyError ? 'FORBIDDEN'
+					: err instanceof InactiveReplyError ? 'FORBIDDEN'
 					: err instanceof CapabilityRejectedError ? 'IDENTITY_UNAVAILABLE'
 					: err instanceof CapabilityPersistenceError ? 'PERSISTENCE_FAILED'
 					: write ? 'DELIVERY_UNKNOWN' : 'UPSTREAM_FAILED';

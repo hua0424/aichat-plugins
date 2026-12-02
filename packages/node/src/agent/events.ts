@@ -11,7 +11,7 @@ export type AgentEvent =
 	| { type: 'tool'; name: string; phase: 'start' | 'end' }
 	| { type: 'done'; durationMs: number; usage?: Record<string, unknown> }
 	| { type: 'error'; message: string }
-	| { type: 'cancelled'; reason: string };
+	| { type: 'cancelled'; reason: string; nativeTerminalConfirmed?: true };
 
 /**
  * #382 — error-message prefix a driver stamps when a live run PROVED a persisted native session
@@ -101,8 +101,8 @@ export interface AgentCapabilityCatalog {
 	framework: string;
 	runtimeVersion: string;
 	capabilities: AgentCapability[];
-	models?: { items: { providerId: string; modelId: string; label: string; connected: boolean }[]; total: number; offset: number; nextOffset?: number };
-	discovery?: { source: 'native'; coverage: 'partial' | 'unavailable'; reason?: 'context_unavailable' };
+	models?: { items: { providerId: string; modelId: string; label: string; connected?: boolean }[]; total: number; offset: number; nextOffset?: number };
+	discovery?: { source: 'native'; coverage: 'complete' | 'partial' | 'unavailable'; reason?: 'context_unavailable' | 'context_mismatch' | 'native_limit' | 'native_unavailable' };
 }
 export interface AgentCapabilityContext {
 	/** Read-only core snapshot; absence never authorizes guessing from a workspace. */

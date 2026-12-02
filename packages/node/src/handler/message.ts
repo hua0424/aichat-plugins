@@ -21,7 +21,7 @@ import type { AgentCommandRequest } from '../stream/protocol.js';
 import type { CapabilityExecution, AgentCapabilityResult, NativeTurnEvent, NativeRef } from '../agent/events.js';
 import type { CapabilityRegistry } from '../capability/registry.js';
 import type { AgentRun, PreparedRun } from '../agent/events.js';
-import { hasUnconfirmedCcCompact, suspensionReason, type ConversationRecord, type ConversationStore, type SuspensionReason } from '../capability/conversations.js';
+import { hasUnconfirmedCcCompact, hasUnconfirmedNativeReset, suspensionReason, type ConversationRecord, type ConversationStore, type SuspensionReason } from '../capability/conversations.js';
 
 /**
  * REQ-004 S4: THINKING_END content 帧安全上限（字节）。
@@ -96,6 +96,8 @@ interface ThinkingSession {
 	events: AgentEvent[];
 	/** #299: persisted run owns the room until upstream termination is proven. */
 	run?: { id: string; generation: number; agent: AgentRun; abort: AbortController };
+	/** A confirmed OpenClaw reset proves this retired run stopped even if its terminal event is late. */
+	nativeResetConfirmed?: true;
 	/**
 	 * aichatoverview#485 (T4): the server authorization generation read when this input was
 	 * enqueued. Frozen here so a queued/retried turn can never be re-stamped with a newer
@@ -103,6 +105,7 @@ interface ThinkingSession {
 	 */
 	authorizationEpoch?: string;
 	dm?: NativeDmSender;
+	isInputCurrent?: () => boolean;
 }
 
 /**
@@ -194,6 +197,7 @@ interface RoomChannel {
 	debouncer: MessageDebouncer;
 	pendingMessages: string[];
 	lastCtx: LastMessageContext;
+	openclawBufferScope?: { generation: number; connection?: number; epoch?: string; group: boolean };
 	/**
 	 * REQ-004 S5: 群聊惰性积累缓冲。
 	 * 未触发（未点名机器人）的群消息以 `[name(uid)]: content` 形式 FIFO 入此缓冲，
@@ -365,7 +369,7 @@ export class MessageHandler {
 		this.agentCommands = new AgentCommandHandler(driver, selfUid, workspaceBase, {
 			prepare: (request, workspace, matchingInvocationPending) => this.prepareCommand(request, workspace, matchingInvocationPending),
 			generation: (request) => this.snapshotGeneration(request),
-			...(driver.type === 'cc' ? { conversation: (request: AgentCommandRequest) => this.discoveryConversation(request) } : {}),
+			...(['cc', 'openclaw'].includes(driver.type) ? { conversation: (request: AgentCommandRequest) => this.discoveryConversation(request) } : {}),
 		});
 		this.selfUid = selfUid;
 		this.antiLoopGuard = new AntiLoopGuard();
@@ -410,15 +414,23 @@ export class MessageHandler {
 			const store = this.getConversations(), record = store.get(this.selfUid, request.roomId);
 			if (!record || record.adapterInstanceId !== this.driver.type) return undefined;
 			const connection = this.ws.openConnectionAttempt;
-			// The scoped model.list invoke reuses the owner-only compact profile.
+			const openclaw = this.driver.type === 'openclaw';
+			const scope = this.openclawCommandScope(request, connection);
+			// Claude scoped model.list reuses its owner-only compact profile.
 			const ownerOnly = request.operation === 'invoke';
 			const readCurrent = () => {
 				const current = store.assertGeneration(this.selfUid, request.roomId, record.generation);
-				if (current.conversationId !== record.conversationId || current.state !== 'ready' || hasUnconfirmedCcCompact(current) ||
-					!this.ccCommandAdmissionMatches(request.roomId, epoch, request.context, connection, ownerOnly) ||
-					current.nativeState.cc?.sessionId !== record.nativeState.cc?.sessionId || current.nativeState.cc?.workspace !== record.nativeState.cc?.workspace ||
+				if (current.conversationId !== record.conversationId || current.state !== 'ready' ||
 					(request.context.expectedGeneration !== undefined && request.context.expectedGeneration !== String(record.generation)))
 					throw new Error('discovery context changed');
+				if (openclaw) {
+					if (!this.openclawCommandAdmissionMatches(scope, connection) || !record.nativeState.openclaw?.nativeRef ||
+						current.nativeState.openclaw?.nativeRef !== record.nativeState.openclaw?.nativeRef) throw new Error('OpenClaw discovery context changed');
+					return current.nativeState.openclaw;
+				}
+				if (hasUnconfirmedCcCompact(current) || !this.ccCommandAdmissionMatches(request.roomId, epoch, request.context, connection, ownerOnly) ||
+					current.nativeState.cc?.sessionId !== record.nativeState.cc?.sessionId || current.nativeState.cc?.workspace !== record.nativeState.cc?.workspace)
+					throw new Error('Claude discovery context changed');
 				return current.nativeState.cc;
 			};
 			readCurrent();
@@ -439,6 +451,18 @@ export class MessageHandler {
 		return !this.groupConfigCache.isStale(this.selfUid, room) && this.groupConfigCache.get(this.selfUid, room)?.authorizationEpoch === epoch;
 	}
 
+	private openclawCommandScope(request: AgentCommandRequest, connection = this.ws.openConnectionAttempt): NativeInputScope {
+		const { roomType, counterpartUid, isOwner, authorizationEpoch } = request.context;
+		const dmCommand = roomType === 2;
+		const dm = dmCommand && connection !== undefined && this.ws.isConnected && counterpartUid && typeof isOwner === 'boolean'
+			? { uid: counterpartUid, isOwner, connection } : undefined;
+		return { requestId: request.requestId, roomId: request.roomId, authorizationEpoch, dmCommand, dm };
+	}
+
+	private openclawCommandAdmissionMatches(scope: NativeInputScope, connection: number | undefined): boolean {
+		return this.ws.isConnected && connection !== undefined && this.ws.openConnectionAttempt === connection && this.nativeAdmissionMatches(scope);
+	}
+
 	private async prepareCommand(request: AgentCommandRequest, workspace?: string, matchingInvocationPending?: true): Promise<{ execution: CapabilityExecution } | { receipt: AgentCapabilityResult } | undefined> {
 		if (!workspace || !request.context.authorizationEpoch) {
 			if (request.reconcileOnly) return { receipt: { status: 'unknown', error: 'native_request_failed' } };
@@ -451,6 +475,10 @@ export class MessageHandler {
 		const ccSkill = this.driver.type === 'cc' && request.capabilityId?.startsWith('skill:');
 		const ccScoped = ccSessionControl || ccSkill;
 		const connection = this.ws.openConnectionAttempt;
+		const openclaw = this.driver.type === 'openclaw';
+		const openclawScope = this.openclawCommandScope(request, connection);
+		if (openclaw && !this.openclawCommandAdmissionMatches(openclawScope, connection))
+			return { receipt: { status: request.reconcileOnly ? 'unknown' : 'failed', error: 'authorization_changed' } };
 		const dmCommand = this.driver.type === 'codex' && request.context.roomType === 2;
 		const dm = dmCommand && connection !== undefined && request.context.counterpartUid && typeof request.context.isOwner === 'boolean'
 			? { uid: request.context.counterpartUid, isOwner: request.context.isOwner, connection } : undefined;
@@ -487,7 +515,12 @@ export class MessageHandler {
 				return { receipt: { status: 'failed', error: 'authorization_changed' } };
 			}
 		}
-		if (request.reconcileOnly && matchingInvocationPending && !terminalReplay) return undefined;
+		if (request.reconcileOnly && matchingInvocationPending && !terminalReplay) {
+			// A pending reset's own query can read its uncertainty without settling the live journal.
+			return openclaw && request.capabilityId === 'session.reset' && existing?.mayHaveResetNativeSession
+				? { receipt: existing.receipt ?? { status: 'unknown', phase: 'outcome', error: 'native_request_failed', generation: String(existing.generation), nativeRef: existing.nativeRef } }
+				: undefined;
+		}
 		const prepared = store.prepareControl(this.selfUid, room, request.requestId, fingerprint, epoch);
 		if (!prepared.fresh) {
 			const entry = prepared.entry;
@@ -518,6 +551,7 @@ export class MessageHandler {
 			return { receipt: persisted };
 		}
 		const record = store.assertGeneration(this.selfUid, room, prepared.entry.generation), generation = record.generation;
+		const openclawReset = openclaw && request.capabilityId === 'session.reset';
 		const assertCurrent = () => {
 			const current = store.assertGeneration(this.selfUid, room, generation);
 			if (ccScoped && (current.conversationId !== record.conversationId || current.state !== 'ready' ||
@@ -525,12 +559,19 @@ export class MessageHandler {
 				current.nativeState.cc?.sessionId !== record.nativeState.cc?.sessionId || current.nativeState.cc?.workspace !== record.nativeState.cc?.workspace ||
 				(ccSkill && JSON.stringify(current.nativeState.cc?.skillObservation) !== JSON.stringify(record.nativeState.cc?.skillObservation))))
 				throw new Error('Claude command authorization changed');
+			// The original submitted reset may finish cleaning up an old run that paused meanwhile.
+			if (openclaw && (current.conversationId !== record.conversationId || (current.state !== 'ready' &&
+				!(openclawReset && current.controls?.some(c => c.requestId === request.requestId && c.generation === generation && c.mayHaveResetNativeSession))) ||
+				hasUnconfirmedNativeReset(current, request.requestId) || !this.openclawCommandAdmissionMatches(openclawScope, connection) ||
+				current.nativeState.openclaw?.nativeRef !== record.nativeState.openclaw?.nativeRef))
+				throw new Error('OpenClaw command authorization changed');
 		};
 		const systemPrompt = this.templates ? buildSystemPrompt(this.templates, { displayName: await this.resolveSelfName(), uid: this.selfUid, persona: this.persona }) : '';
-		const execution = this.controlExecution({ requestId: request.requestId, roomId: room, authorizationEpoch: epoch, dm, dmCommand },
-			ccScoped ? record : store.assertGeneration(this.selfUid, room, generation), systemPrompt,
+		const execution = this.controlExecution(openclaw ? openclawScope : { requestId: request.requestId, roomId: room, authorizationEpoch: epoch, dm, dmCommand },
+			ccScoped || openclaw ? record : store.assertGeneration(this.selfUid, room, generation), systemPrompt,
 			(receipt) => { void this.apiClient?.reportAgentCommandResult({ ...receipt, requestId: request.requestId, roomId: room })
-				.catch(() => console.error('[command] control receipt publication failed; retained for explicit query')); }, undefined, ccScoped ? assertCurrent : undefined);
+				.catch(() => console.error('[command] control receipt publication failed; retained for explicit query')); }, undefined, ccScoped || openclaw ? assertCurrent : undefined,
+			openclawReset);
 		if (!ccScoped) return { execution };
 		return { execution: { ...execution,
 			submitted: async () => { throw new Error('Scoped Claude commands cannot use generic native submission'); },
@@ -553,10 +594,10 @@ export class MessageHandler {
 	}
 
 	private controlExecution(scope: NativeInputScope, record: ConversationRecord, systemPrompt: string,
-		report?: (receipt: AgentCapabilityResult) => void, owner?: NativeOrdinaryOwner, assertCcCurrent?: () => void): CapabilityExecution {
+		report?: (receipt: AgentCapabilityResult) => void, owner?: NativeOrdinaryOwner, assertScopedCurrent?: () => void, openclawReset = false): CapabilityExecution {
 		const store = this.getConversations(), room = scope.roomId, epoch = scope.authorizationEpoch, requestId = scope.requestId;
 		const generation = record.generation, provider = this.driver.type;
-		const assertCurrent = assertCcCurrent ?? (() => {
+		const assertCurrent = assertScopedCurrent ?? (() => {
 			const current = store.assertGeneration(this.selfUid, room, generation);
 			if (owner && (current.state !== 'ready' || !this.nativeAdmissionMatches(scope)))
 				throw new Error('native ordinary authorization changed');
@@ -592,17 +633,26 @@ export class MessageHandler {
 						}
 					}
 				}
-				store.submitControl(this.selfUid, room, requestId, ref);
+				store.submitControl(this.selfUid, room, requestId, ref, openclawReset);
 			},
-			selectModel: async (model) => store.selectModel(this.selfUid, room, generation, model),
+			selectModel: async (model) => {
+				if (provider === 'openclaw') assertCurrent();
+				store.selectModel(this.selfUid, room, generation, model);
+			},
 			replaceSession: async (id, state, expectedModel) => {
-				const next = store.replaceNativeSession(this.selfUid, room, generation, this.driver.type, id, state.value as Record<string, unknown>, expectedModel);
+				// Pinned OpenClaw completes native cleanup before changing S. The separate old
+				// lifecycle event may arrive later; it is not another prerequisite for reset.
+				if (openclawReset) assertCurrent();
+				const next = store.replaceNativeSession(this.selfUid, room, generation, provider, id, state.value as Record<string, unknown>, expectedModel, openclawReset ? requestId : undefined);
+				const channel = openclawReset ? this.roomChannels.get(room) : undefined;
+				if (channel) this.discardOpenclawBuffer(channel);
 				for (const session of this.nativeThinking.values()) if (session.roomId === room && session.run?.generation === generation && session.timeoutId) {
 					clearTimeout(session.timeoutId); session.timeoutId = undefined;
 				}
 				const key = bindingKey(this.selfUid, room), old = this.thinkingSessions.get(key);
 				if (old?.run?.generation === generation) {
 					this.thinkingSessions.delete(key); old.sessionKey = `${key}:retired:${generation}`; this.thinkingSessions.set(old.sessionKey, old);
+					if (openclawReset) old.nativeResetConfirmed = true;
 				}
 				return next.generation;
 			},
@@ -612,7 +662,21 @@ export class MessageHandler {
 			},
 			emit: async (event) => {
 				if (event.type === 'turn') { this.settleCommandTurn(event.turn); return; }
+				const before = openclawReset && store.getControl(this.selfUid, room, requestId);
 				const receipt = store.recordControl(this.selfUid, room, requestId, event.receipt);
+				if (before && before.mayHaveResetNativeSession && before.receipt?.status !== 'failed' && receipt.status === 'failed') {
+					const channel = this.roomChannels.get(room);
+					if (channel) {
+						let scoped = false;
+						try { assertCurrent(); scoped = true; } catch { /* The refusal proves no change, not continuing admission. */ }
+						const buffered = channel.openclawBufferScope;
+						if (scoped && this.openclawBufferIsCurrent(room, channel) &&
+							(!buffered?.group || this.nativeAdmissionMatches({ roomId: room, authorizationEpoch: buffered.epoch }))) {
+							channel.suspendNoticeKey = undefined;
+							if (!channel.antiLoopDelaying) this.flushPendingMessages(room);
+						} else this.discardOpenclawBuffer(channel);
+					}
+				}
 				if (owner && receipt.status === 'unknown' && receipt.nativeRef && store.get(this.selfUid, room)?.generation === generation) {
 					const key = this.nativeKey(record.conversationId, generation, receipt.nativeRef), session = this.nativeThinking.get(key);
 					if (session?.run?.agent === owner.agent() && session.run.generation === generation && !this.nativeTerminal.has(key) &&
@@ -750,6 +814,7 @@ export class MessageHandler {
 	}
 
 	private sendThinkingStart(session: ThinkingSession): void {
+		if (session.isInputCurrent && !session.isInputCurrent()) return;
 		this.ws.send(WSReqType.THINKING_START, {
 			fromUid: this.selfUid,
 			roomId: session.roomId,
@@ -877,6 +942,11 @@ export class MessageHandler {
 	private async stopRun(session: ThinkingSession, reason: string): Promise<void> {
 		const run = session.run;
 		if (!run || this.thinkingSessions.get(session.sessionKey) !== session) return;
+		if (session.nativeResetConfirmed) {
+			run.abort.abort(); // Local stream only; no additional native stop against the reused K.
+			this.releaseRun(session);
+			return;
+		}
 		try {
 			this.getConversations!().markCancelling(run.id);
 		} catch (error) {
@@ -914,7 +984,44 @@ export class MessageHandler {
 	private runReady(roomId: string): boolean {
 		if (!this.getConversations) return true;
 		const record = this.getConversations().get(this.selfUid, roomId);
-		return !record || (record.state === 'ready' && (Boolean(this.driver.createNativeInput) || !record.pendingRuns?.some((run) => !record.detachedGenerations?.includes(run.generation))));
+		return !record || (record.state === 'ready' && !hasUnconfirmedNativeReset(record) && (Boolean(this.driver.createNativeInput) || !record.pendingRuns?.some((run) => !record.detachedGenerations?.includes(run.generation))));
+	}
+
+	private openclawInputRevision(roomId: string): string {
+		const record = this.getConversations?.().get(this.selfUid, roomId);
+		// An in-progress START/preparation cannot resume the same native attempt across a reset.
+		return `${record?.generation ?? 1}:${record?.controls?.filter(c => c.generation === record.generation && c.mayHaveResetNativeSession).length ?? 0}`;
+	}
+
+	private openclawBufferIsCurrent(roomId: string, channel: RoomChannel): boolean {
+		const scope = channel.openclawBufferScope;
+		if (!scope) return true;
+		return this.ws.isConnected && this.ws.openConnectionAttempt === scope.connection &&
+			(this.getConversations?.().get(this.selfUid, roomId)?.generation ?? 1) === scope.generation &&
+			this.groupConfigCache.get(this.selfUid, roomId)?.authorizationEpoch === scope.epoch &&
+			(!scope.group || !scope.epoch || this.nativeAdmissionMatches({ roomId, authorizationEpoch: scope.epoch }));
+	}
+
+	private discardOpenclawBuffer(channel: RoomChannel): void {
+		channel.debouncer.cancel();
+		channel.pendingMessages = [];
+		channel.accumulatedMessages = [];
+		channel.batchSawHuman = false;
+		channel.batchAiFromUid = '';
+		channel.suspendNoticeKey = undefined;
+		channel.openclawBufferScope = undefined;
+	}
+
+	private rejectDuringNativeReset(roomId: string): boolean {
+		if (this.driver.type !== 'openclaw') return false;
+		const record = this.getConversations?.().get(this.selfUid, roomId);
+		if (!record || !hasUnconfirmedNativeReset(record)) return false;
+		const channel = this.getRoomChannel(roomId);
+		if (channel.suspendNoticeKey !== 'native-reset-unconfirmed') {
+			channel.suspendNoticeKey = 'native-reset-unconfirmed';
+			this.sendNotice(roomId, '助理会话已暂停：原生会话重置的结果尚未确认。受阻消息不会执行，也不会自动重试。请勿重发重置命令。');
+		}
+		return true;
 	}
 
 	/**
@@ -1049,12 +1156,20 @@ export class MessageHandler {
 		if (String(data.fromUser.uid) === String(this.selfUid)) return;
 		// Visible system/command feedback never enters media signing, accumulation or the agent queue.
 		if (isFeedbackMessage(data.message)) return;
-		// REQ-007 #73: 文本(1)直接用；图片(3)/文件(4)注入 file-attachment；其余类型跳过。
-		// REQ-146 (#146): server 已停发 7 天下载地址——图片(3)/文件(4)落地时先 async 换取一个短效签名地址
-		// （signDownload），把它作为 resolvedFileUrl 注入本轮 agent 输入；文本(1)不触发任何网络调用（同步路径不变）。
-		const mediaType = data.message.type;
-		const resolvedFileUrl =
-			mediaType === 3 || mediaType === 4 ? await this.resolveDownloadUrl(data.message) : undefined;
+		// REQ-029 (#29): normalize inbound ids with String(...) (NOT Number()) — opaque strings end-to-end.
+		const roomId = String(data.message.roomId);
+		const mediaType = data.message.type, media = mediaType === 3 || mediaType === 4;
+		if ((mediaType === 1 || media) && this.rejectDuringNativeReset(roomId)) return;
+		const revision = media && this.driver.type === 'openclaw' ? this.openclawInputRevision(roomId) : undefined;
+		const epoch = revision !== undefined ? this.groupConfigCache.get(this.selfUid, roomId)?.authorizationEpoch : undefined;
+		// REQ-146 (#146): resolve a short-lived download URL only for media; text stays synchronous.
+		const resolvedFileUrl = media ? await this.resolveDownloadUrl(data.message) : undefined;
+		if (revision !== undefined && this.rejectDuringNativeReset(roomId)) return;
+		if (revision !== undefined && (revision !== this.openclawInputRevision(roomId) ||
+			epoch !== this.groupConfigCache.get(this.selfUid, roomId)?.authorizationEpoch)) {
+			this.sendNotice(roomId, '助理会话或授权已变化，本条媒体消息未执行，也不会自动重试。');
+			return;
+		}
 		const content = buildAgentInjection(data.message, resolvedFileUrl);
 		if (!content?.trim()) {
 			// #146: 空注入即跳过——补一行观测（曾是静默黑洞，导致 objectKey-only 文件消息无声丢失）。
@@ -1068,8 +1183,6 @@ export class MessageHandler {
 			return;
 		}
 
-		// REQ-029 (#29): normalize inbound ids with String(...) (NOT Number()) — opaque strings end-to-end.
-		const roomId = String(data.message.roomId);
 		const fromUid = String(data.fromUser.uid);
 		const isFromAi = data.fromUser.userType === 4; // 4 = AICLAW
 
@@ -1091,6 +1204,11 @@ export class MessageHandler {
 		//   注意：此判定必须在「thinking 活跃入队」(step 6) 之前——否则未点名消息会被错误地排入 pendingMessages 并在本轮思考结束后误触发。
 		const roomType = data.message.roomType;
 		const isPrivate = roomType === 2;
+		if (this.driver.type === 'openclaw') {
+			if (!this.openclawBufferIsCurrent(roomId, channel)) this.discardOpenclawBuffer(channel);
+			channel.openclawBufferScope = { generation: this.getConversations?.().get(this.selfUid, roomId)?.generation ?? 1,
+				connection, epoch: this.groupConfigCache.get(this.selfUid, roomId)?.authorizationEpoch, group: !isPrivate };
+		}
 		// 私聊始终触发；群聊：mentionRequired（缺省 true，与 server 新默认对齐）关闭时全触发，开启时仅显式
 		// @ 机器人（atUidList 含 selfUid）才算点名——0=@所有人 不算点名（裁决）。短路求值：私聊不读群配置/atUid。
 		const triggerEligible =
@@ -1194,11 +1312,23 @@ export class MessageHandler {
 			return;
 		}
 
+		if (!this.openclawBufferIsCurrent(roomId, channel)) {
+			this.discardOpenclawBuffer(channel);
+			return;
+		}
+		const record = this.driver.type === 'openclaw' ? this.getConversations?.().get(this.selfUid, roomId) : undefined;
+		if (record && hasUnconfirmedNativeReset(record)) {
+			// A previously admitted debounce may mature during the fence; hold it for an exact refusal.
+			channel.pendingMessages.unshift(message);
+			return;
+		}
 		if (this.rejectDuringCcCompact(roomId, channel)) {
 			channel.batchSawHuman = false;
 			channel.batchAiFromUid = '';
 			return;
 		}
+		const revision = this.driver.type === 'openclaw' ? this.openclawInputRevision(roomId) : undefined;
+		const inputCurrent = () => revision === undefined || revision === this.openclawInputRevision(roomId);
 		const { msgId, roomType, fromUid, isOwner, authorizationEpoch, dm } = channel.lastCtx;
 		const sessionKey = bindingKey(this.selfUid, roomId);
 		if (!this.runReady(roomId)) {
@@ -1239,6 +1369,11 @@ export class MessageHandler {
 				setTimeout(() => {
 					const ch = this.roomChannels.get(roomId);
 					if (ch) ch.antiLoopDelaying = false;
+					if (!inputCurrent()) {
+						// A stale retry must not drain or replace work queued under the new generation.
+						if (!this.destroyed) this.flushPendingMessages(roomId);
+						return;
+					}
 					// 退避窗口结束：rescheduled 触发不再重复评估守卫（skipGuard=true）
 					this.triggerAgentLoop(roomId, message, true).catch((err) => {
 						console.error(`[handler] triggerAgentLoop (anti-loop reschedule) unhandled error (room ${roomId}):`, err.message);
@@ -1301,6 +1436,7 @@ export class MessageHandler {
 			events: [],
 			// aichatoverview#485 (T4): the input's generation travels with the run, never re-read at START.
 			authorizationEpoch,
+			...(revision !== undefined ? { isInputCurrent: inputCurrent } : {}),
 		};
 
 		// Persist the run slot before emitting THINKING_START or touching the native driver.
@@ -1346,6 +1482,10 @@ export class MessageHandler {
 					return;
 				}
 				if (!bound) throw new Error('ordinary run admission unavailable');
+				if (this.driver.type === 'openclaw') {
+					if (!inputCurrent()) throw new Error('OpenClaw reset superseded input preparation');
+					bound.assertCurrent();
+				}
 				const prepared: PreparedRun = {
 					runId: id, message: agentEnvelope, systemPrompt,
 					...(this.driver.type === 'cc' && roomType !== 2 && authorizationEpoch !== undefined ? { authorizationEpoch } : {}),
@@ -1377,7 +1517,11 @@ export class MessageHandler {
 						? deriveWorkspaceDir(this.workspaceBase, this.selfUid, workspaceContext) : undefined,
 					conversation: {
 						id: bound.conversationId, generation: bound.generation,
-						assertCurrent: () => bound.assertCurrent(),
+						assertCurrent: () => {
+							bound.assertCurrent();
+							if (!inputCurrent() || (this.driver.type === 'openclaw' && this.groupConfigCache.get(this.selfUid, roomId)?.authorizationEpoch !== authorizationEpoch))
+								throw new Error('OpenClaw run reset or authorization changed');
+						},
 						nativeState: bound.nativeState[this.driver.type]
 							? { version: 1, value: bound.nativeState[this.driver.type] } : undefined,
 						saveNativeState: async (v) => bound.saveNativeState(this.driver.type, v.value as Record<string, unknown>),
@@ -1403,9 +1547,11 @@ export class MessageHandler {
 					try { this.getConversations().finishRun(begunId); }
 					catch (releaseError) { console.error(`[handler] pre-submit run ${begunId} remains occupied: ${errMsg(releaseError)}`); }
 				}
-				channel.accumulatedMessages = [...accumulated, ...channel.accumulatedMessages];
-				channel.pendingMessages.unshift(message);
+				if (inputCurrent()) {
+					channel.accumulatedMessages = [...accumulated, ...channel.accumulatedMessages];
+					channel.pendingMessages.unshift(message);
 					this.syncSuspensionNotice(roomId, channel); // #343: 准备失败常因暂停竞态——通告真实状态
+				} else if (!this.destroyed) this.flushPendingMessages(roomId);
 				console.error(`[handler] run preparation failed for ${sessionKey}: ${errMsg(error)}`);
 				return;
 			}
@@ -1462,9 +1608,12 @@ export class MessageHandler {
 			const outcome: StartOutcome = early
 				? { status: 'rejected', error: early }
 				: await this.waitStartReceipt(barrierRunId);
-			if (outcome.status !== 'admitted') {
+			if (outcome.status !== 'admitted' || !inputCurrent()) {
 				this.forgetThinkingStart(barrierRunId);
 				if (session.timeoutId) clearTimeout(session.timeoutId);
+				if (!session.finalized && session.thinkingId && !inputCurrent()) this.sendThinkingEnd(session, {
+					durationMs: Date.now() - session.startTime, status: 'error', error: 'conversation_reset', content: session.accumulatedContent,
+				});
 				session.finalized = true;
 				// A concurrent teardown may have released the slot already — only release what is
 				// still pending, so a normal destroy/barrier race never logs a false "occupied".
@@ -1474,7 +1623,11 @@ export class MessageHandler {
 				} catch (releaseError) { console.error(`[handler] unconfirmed run ${barrierRunId} remains occupied: ${errMsg(releaseError)}`); }
 				try { await barrierRun.agent.dispose(); }
 				catch (disposeError) { console.error(`[handler] unconfirmed run ${barrierRunId} dispose failed: ${errMsg(disposeError)}`); }
-				if (this.thinkingSessions.get(sessionKey) === session) this.thinkingSessions.delete(sessionKey);
+				if (this.thinkingSessions.get(session.sessionKey) === session) this.thinkingSessions.delete(session.sessionKey);
+				if (!inputCurrent()) {
+					if (!this.destroyed) this.flushPendingMessages(roomId);
+					return;
+				}
 				if (outcome.status === 'rejected') {
 					// The authorization/approval behind this input is gone: the batch is spent for good.
 					// Do NOT repush the debouncer — a retried turn would just be refused again, and
@@ -1495,15 +1648,17 @@ export class MessageHandler {
 		// Native runs consume only the prepared, generation-bound core input.
 		// done 事件：clean finalize-complete，用 reduceThinking 归约整段事件序列，
 		// 帧字节必须与既有 onThinkingEnd 完全一致。
-		const finalizeComplete = () => {
+		const finalizeComplete = (cancelledReason?: string) => {
 			if (session.finalized) return;
 			session.finalized = true;
 			if (session.timeoutId) clearTimeout(session.timeoutId);
 			const outcome = reduceThinking(session.events);
 			// 可选 driver 钩子：openclaw 借此过滤自有的 NO_REPLY 哨兵及空/纯空白思考正文；其它 driver 无钩子 → 逐字节不变。
 			const rawContent = this.driver.finalizeThinking?.(outcome.content) ?? outcome.content;
-			this.sendThinkingEnd(session, { durationMs: outcome.durationMs, status: 'complete', content: rawContent });
-			console.log(`[thinking] end session=${sessionKey} durationMs=${outcome.durationMs}`);
+			const durationMs = cancelledReason === undefined ? outcome.durationMs : Date.now() - session.startTime;
+			this.sendThinkingEnd(session, { durationMs, content: rawContent,
+				...(cancelledReason === undefined ? { status: 'complete' } : { status: 'error', error: cancelledReason }) });
+			console.log(`[thinking] end session=${sessionKey} durationMs=${durationMs}`);
 			// clean-complete：迭代器已自然结束，不再 close（closeDriver=false）。
 			this.teardownSession(session, roomId, false);
 		};
@@ -1524,6 +1679,7 @@ export class MessageHandler {
 		};
 
 		let runDone = false;
+		let nativeCancelledReason: string | undefined;
 		try {
 			const stream = session.run!.agent.events;
 			for await (const ev of stream) {
@@ -1548,6 +1704,11 @@ export class MessageHandler {
 					else await this.stopRun(session, ev.message);
 					break;
 				} else if (ev.type === 'cancelled') {
+					if (ev.nativeTerminalConfirmed) {
+						nativeCancelledReason = ev.reason;
+						runDone = true;
+						continue; // Still require natural stream return before releasing the run.
+					}
 					finalizeError(ev.reason);
 					await this.stopRun(session, ev.reason);
 					break;
@@ -1559,8 +1720,8 @@ export class MessageHandler {
 			}
 			if (session.run && !session.finalized) {
 				if (runDone && this.canSettleGeneration(roomId, session.run.generation)) {
-					finalizeComplete();
-					this.releaseRun(session); // done AND stream return: bridge must prove upstream terminal.
+					finalizeComplete(nativeCancelledReason);
+					this.releaseRun(session); // Proven terminal AND stream return.
 				} else {
 					finalizeError('UNEXPECTED_EOF');
 					this.getConversations!().markStopUnconfirmed(session.run.id);
@@ -1575,6 +1736,7 @@ export class MessageHandler {
 			if (isDshDriftGateError(message)) this.sendNotice(roomId, DSH_PERSONA_CHANGED_NOTICE);
 			if (session.run) this.getConversations!().markStopUnconfirmed(session.run.id);
 		} finally {
+			if (session.nativeResetConfirmed) this.releaseRun(session);
 			void session.run!.agent.dispose();
 		}
 	}
@@ -2053,6 +2215,7 @@ export class MessageHandler {
 			this.runReady(roomId) &&
 			channel.pendingMessages.length === 0 &&
 			channel.debouncer.pending === 0 &&
+			!channel.antiLoopDelaying &&
 			// REQ-004 S5: 仍持有未注入的群聊上下文时不回收，避免丢失积累上下文
 			channel.accumulatedMessages.length === 0 &&
 			!this.thinkingSessions.has(sessionKey)

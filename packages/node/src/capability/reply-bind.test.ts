@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { HulaApiClient } from '../api/hula-api.js';
 import { CapabilityEndpoint } from './endpoint.js';
+import { postCapability } from './client.js';
 import { CapabilityRegistry, sendMessageCapability } from './registry.js';
 import { ConversationStore, REPLY_BINDING_TTL_MS, REPLY_BINDING_MAX_LIVE_PER_CONVERSATION } from './conversations.js';
 
@@ -193,19 +194,23 @@ function serverEmulator() {
 	return { posts, fetcher };
 }
 
-function liveEndpoint(s: ConversationStore, client: HulaApiClient, opts?: { resolveReplyBinding?: false }) {
+function liveEndpoint(s: ConversationStore, client: HulaApiClient, opts?: {
+	resolveReplyBinding?: false;
+	replyEpoch?: (epoch: string | undefined) => string | undefined;
+}) {
 	const registry = new CapabilityRegistry();
 	registry.register('send-message', sendMessageCapability());
 	const bound = (r: ReturnType<ConversationStore['resolveCandidate']>) => r && ({
 		aiclawUid: r.identityId, roomId: r.roomId, apiClient: client,
-		conversationId: r.conversationId, generation: r.generation });
-	return new CapabilityEndpoint({ registry, resolve: () => undefined,
+		conversationId: r.conversationId, generation: r.generation,
+		adapterInstanceId: r.adapterInstanceId, replyBindingRequired: r.replyBindingRequired });
+	return new CapabilityEndpoint({ registry, resolve: (key) => bound(s.resolveLegacy(key)),
 		resolveCandidate: (candidate) => bound(s.resolveCandidate(candidate)),
+		resolveReplyContext: (token, candidates) => bound(s.resolveReplyContext(token, candidates)),
 		...(opts?.resolveReplyBinding === false ? {} : { resolveReplyBinding: (token: string) => {
 			const b = s.resolveReplyBinding(token);
-			return b?.thinkingId === undefined ? undefined : { token: b.token, runId: b.runId,
-				conversationId: b.conversationId, serverNamespace: b.serverNamespace,
-				generation: b.generation, thinkingId: b.thinkingId };
+			return b?.thinkingId === undefined ? undefined : { ...b, thinkingId: b.thinkingId,
+				authorizationEpoch: opts?.replyEpoch ? opts.replyEpoch(b.authorizationEpoch) : b.authorizationEpoch };
 		} }),
 		serverNamespace: 'test-ns' });
 }
@@ -374,6 +379,140 @@ describe('V3 run-bound send-message', () => {
 		expect(posts).toHaveLength(2);
 		expect(posts[0].extra).toEqual(posts[1].extra);
 		s.close();
+	});
+});
+
+describe('OpenClaw CLI replies across native reset', () => {
+	const socketPath = (h: string) => process.platform === 'win32' ? `\\\\.\\pipe\\aichat-reply-bind-${randomUUID()}` : join(h, 'capability.sock');
+	function detachedOpenClaw(resetNow = true, epoch: string | null = 'frozen-old-epoch') {
+		const h = home();
+		const s = new ConversationStore({ home: h, serverNamespace: 'test-ns', activeUids: new Set(['7']),
+			activeProviders: new Map([['7', 'openclaw']]) });
+		const token = s.contextKey('7', '42'), nativeRef = `${token}:aiclaw-7-room-42`;
+		s.registerNative('openclaw', token, '7', '42', { token, nativeRef, sessionId: 'native-old' });
+		const old = s.beginRun('7', '42', 'run-old', { authorizationEpoch: epoch ?? undefined });
+		const lease = s.confirmReplyBindingThinking('run-old', '555');
+		const reset = () => {
+			s.prepareControl('7', '42', 'reset', 'fingerprint', 'reset-epoch');
+			s.saveControlRecovery('7', '42', 'reset', { version: 1, value: { key: nativeRef, previousSessionId: 'native-old', sessionId: 'native-new' } });
+			s.submitControl('7', '42', 'reset', { sessionId: 'native-old' }, true);
+			s.replaceNativeSession('7', '42', 1, 'openclaw', nativeRef, { token, nativeRef, sessionId: 'native-new' }, undefined, 'reset');
+		};
+		if (resetNow) reset();
+		const body = { version: 3, contexts: [{ provider: 'openclaw', nativeId: token }], command: 'send-message',
+			args: { content: 'old completion', authorizationEpoch: 'caller-epoch' }, requestId: generatedId(), runBinding: old.replyToken };
+		return { h, s, body, reset, expiresAt: Date.parse(lease.expiresAt) };
+	}
+
+	it('uses the frozen old epoch and target on the real CLI socket, never the caller or current run', async () => {
+		const { h, s, body } = detachedOpenClaw();
+		const { posts } = serverEmulator();
+		const endpoint = liveEndpoint(s, new HulaApiClient('http://test', 'secret'));
+		const socket = socketPath(h);
+		try {
+			const current = s.beginRun('7', '42', 'run-new'); // Current ordinary DM can lack an epoch.
+			s.confirmReplyBindingThinking('run-new', '777');
+			await endpoint.listen(socket);
+			expect(await postCapability(socket, body)).toMatchObject({ status: 200, body: { result: { thinkingId: '555' } } });
+			expect(await postCapability(socket, { ...body, runBinding: current.replyToken, requestId: generatedId() }))
+				.toMatchObject({ status: 200, body: { result: { thinkingId: '777' } } });
+			expect(posts.map(post => post.extra)).toEqual([
+				{ cliGeneration: 1, thinkingId: '555', authorizationEpoch: 'frozen-old-epoch' },
+				{ cliGeneration: 2, thinkingId: '777' },
+			]);
+		} finally { await endpoint.close(); s.close(); }
+	});
+
+	it.each(['expired lease', 'changed epoch'])('rejects a detached reply after the receipt probe if the verifier reports %s', async (change) => {
+		const { s, body, expiresAt } = detachedOpenClaw();
+		const { posts, fetcher } = serverEmulator();
+		let changed = false;
+		const endpoint = liveEndpoint(s, new HulaApiClient('http://test', 'secret'), {
+			replyEpoch: epoch => change === 'changed epoch' && changed ? 'replacement-epoch' : epoch,
+		});
+		fetcher.mockImplementationOnce(async (url) => {
+			expect(String(url)).toMatch(/\/receipt-capability$/);
+			if (change === 'expired lease') vi.spyOn(Date, 'now').mockReturnValue(expiresAt);
+			changed = true;
+			return ok('requestId-v1;retention-min=7d');
+		});
+		try {
+			expect(await endpoint.handle({ body })).toMatchObject({ status: 403, json: { code: 'FORBIDDEN' } });
+			expect(posts).toHaveLength(0);
+		} finally { s.close(); }
+	});
+
+	it.each(['frozen-old-epoch', null])('rechecks a V3 reply crossing the first native reset during the receipt probe (epoch=%s)', async (epoch) => {
+		const { s, body, reset } = detachedOpenClaw(false, epoch);
+		const { posts, fetcher } = serverEmulator();
+		const endpoint = liveEndpoint(s, new HulaApiClient('http://test', 'secret'));
+		fetcher.mockImplementationOnce(async (url) => {
+			expect(String(url)).toMatch(/\/receipt-capability$/);
+			reset();
+			return ok('requestId-v1;retention-min=7d');
+		});
+		try {
+			const result = await endpoint.handle({ body });
+			if (epoch) {
+				expect(result).toMatchObject({ status: 200, json: { result: { thinkingId: '555' } } });
+				expect(posts.map(post => post.extra)).toEqual([{ cliGeneration: 1, thinkingId: '555', authorizationEpoch: epoch }]);
+			} else {
+				expect(result).toMatchObject({ status: 403, json: { code: 'FORBIDDEN' } });
+				expect(posts).toHaveLength(0);
+			}
+		} finally { s.close(); }
+	});
+
+	it.each([[1, false], [2, false], [1, true], [2, true]])(
+		'fences unbound V%i on the real CLI socket when reset crosses %s (false=probe, true=ambiguous POST)', async (version, afterPost) => {
+			const { h, s, body, reset } = detachedOpenClaw(false);
+			const { posts, fetcher } = serverEmulator();
+			const endpoint = liveEndpoint(s, new HulaApiClient('http://test', 'secret'));
+			const socket = socketPath(h);
+			const request = version === 1 ? { sessionKey: `openclaw:${body.contexts[0].nativeId}` } : { version, contexts: body.contexts };
+			const send = () => postCapability(socket, { ...request, command: body.command, args: body.args, requestId: generatedId() });
+			const extra = { cliGeneration: version === 1 ? 0 : 1 };
+			try {
+				await endpoint.listen(socket);
+				expect(await send()).toMatchObject({ status: 200, body: { result: { receiptMode: 'durable' } } });
+				expect(posts.map(post => post.extra)).toEqual([extra]);
+				fetcher.mockImplementationOnce(async (url) => {
+					expect(String(url)).toMatch(/\/receipt-capability$/);
+					if (!afterPost) reset();
+					return ok('requestId-v1;retention-min=7d');
+				});
+				if (afterPost) fetcher.mockImplementationOnce(async (_url, init) => {
+					posts.push(JSON.parse(init?.body as string));
+					reset();
+					throw new Error('first POST response lost');
+				});
+				expect(await send()).toMatchObject(afterPost
+					? { status: 503, body: { code: 'DELIVERY_UNKNOWN' } }
+					: { status: 403, body: { code: 'FORBIDDEN' } });
+				expect(posts.map(post => post.extra)).toEqual(afterPost ? [extra, extra] : [extra]);
+				expect(await send()).toMatchObject({ status: 403, body: { code: 'RUN_BINDING_REQUIRED' } });
+			} finally { await endpoint.close(); s.close(); }
+		},
+	);
+
+	it('never retries the POST after the exact epoch changes, without claiming the first POST did not commit', async () => {
+		const { s, body } = detachedOpenClaw();
+		const { fetcher, posts } = serverEmulator();
+		let changed = false;
+		const endpoint = liveEndpoint(s, new HulaApiClient('http://test', 'secret'), {
+			replyEpoch: epoch => changed ? 'replacement-epoch' : epoch,
+		});
+		fetcher.mockImplementationOnce(async () => ok('requestId-v1;retention-min=7d'))
+			.mockImplementationOnce(async (_url, init) => {
+				posts.push(JSON.parse(init?.body as string));
+				changed = true;
+				throw new Error('first POST response lost');
+			});
+		try {
+			expect(await endpoint.handle({ body })).toMatchObject({ status: 503, json: { code: 'DELIVERY_UNKNOWN' } });
+			expect(posts).toHaveLength(1);
+			expect(posts[0].extra).toEqual({ cliGeneration: 1, thinkingId: '555', authorizationEpoch: 'frozen-old-epoch' });
+		} finally { s.close(); }
 	});
 });
 

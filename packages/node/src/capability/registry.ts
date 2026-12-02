@@ -25,8 +25,8 @@ export interface CapabilityContext {
 	 */
 	replyThinkingId?: string;
 	replyAuthorizationEpoch?: string;
-	/** In-process reply lifecycle fence, rechecked immediately before a business write. */
-	assertReplyActive?: () => void;
+	/** Exact reply lifecycle fence, rechecked immediately before each business write. */
+	assertReplyActive?: (retry: boolean) => void;
 	/** Set only after a successful, explicit T15 capability probe. */
 	receiptSupported?: boolean;
 	resetBearer?: string;
@@ -94,7 +94,7 @@ export function sendMessageCapability(): Capability {
 		const attempts = ctx.receiptSupported && autoRetrySafe(ctx.requestId) ? 3 : 1;
 		for (let attempt = 0; attempt < attempts; attempt++) {
 			if (attempt > 0 && !autoRetrySafe(ctx.requestId)) throw new Error('receipt retry window elapsed');
-			ctx.assertReplyActive?.();
+			ctx.assertReplyActive?.(attempt > 0);
 			try {
 				const { msgId } = ctx.receiptSupported
 					? await ctx.apiClient.sendMessage(ctx.roomId, content, { cliGeneration: ctx.generation, ...replyExtra }, ctx.requestId)

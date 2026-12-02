@@ -78,7 +78,8 @@ export class AgentCommandHandler {
    const context: AgentCapabilityContext = { workspace, signal: abort.signal, ...(this.driver.type === 'cc' ? {
     roomType, isOwner, authorizationEpoch, ...(workspace && !request.context.workspaceDir?.trim() ? { defaultWorkspace: true } : {}),
    } : {}) };
-   const receiptFramework = this.driver.type === 'codex' && (request.capabilityId?.startsWith('skill:') || request.capabilityId === 'session.compact')
+   const receiptFramework = (this.driver.type === 'codex' && request.capabilityId?.startsWith('skill:') ||
+     ['codex', 'openclaw'].includes(this.driver.type) && request.capabilityId === 'session.compact')
     ? { framework: this.driver.type } : {};
    if (mutation) {
     if (!this.preparation) return { ...correlation, status: 'unsupported', error: 'execution_not_supported' };

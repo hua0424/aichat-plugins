@@ -250,7 +250,7 @@ async function startMultiIdentity(config: AichatConfig, registry: AgentEntry[]):
 		const agent = supervisor.agents.find((a) => a.uid === record.identityId && a.status !== 'offline');
 		return agent ? { aiclawUid: agent.uid, roomId: record.roomId, apiClient: agent.api,
 			conversationId: record.conversationId, generation: record.generation,
-			replyBindingRequired: record.replyBindingRequired } : undefined;
+			adapterInstanceId: record.adapterInstanceId, replyBindingRequired: record.replyBindingRequired } : undefined;
 	};
 	const endpoint: CapabilityEndpoint = new CapabilityEndpoint({
 		registry: registry$,
