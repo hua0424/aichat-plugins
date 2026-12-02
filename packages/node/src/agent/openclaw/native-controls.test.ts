@@ -22,7 +22,7 @@ async function fixture(options: { scopes?: string[]; version?: string; protocol?
  const token = store.contextKey('1', '2'), rawK = `${token}:aiclaw-1-room-2`, canonicalK = 'agent:native-a:' + rawK;
  store.registerNative('openclaw', token, '1', '2', { token, nativeRef: rawK });
  store.selectModel('1', '2', 1, { providerID: 'provider-b', modelID: 'model-b' });
- const native: { payload: unknown; description: unknown; resolvedKey?: string; models: unknown; modelPayload?: unknown; selectedModel?: string; beforeResolve?: () => void | Promise<void>; beforeCompact?: () => void | Promise<void>; beforePatch?: () => void | Promise<void>; afterPatch?: (model: string) => void | Promise<void>; errorCode?: string; modelErrorCode?: string; patchErrorCode?: string; dropReply?: boolean; dropModels?: boolean; dropPatch?: boolean } = {
+ const native: { payload: unknown; description: unknown; resolvedKey?: string; models: unknown; modelPayload?: unknown; selectedModel?: string; beforeResolve?: () => void | Promise<void>; beforeCompact?: () => void | Promise<void>; beforePatch?: () => void | Promise<void>; afterPatch?: (model: string) => void | Promise<void>; errorCode?: string; modelErrorCode?: string; patchErrorCode?: string; dropModels?: boolean; dropPatch?: boolean } = {
   payload: { ok: true, key: canonicalK, compacted: true, result: { summary: 'native summary', firstKeptEntryId: 'kept-entry', tokensBefore: 100, tokensAfter: 50 } },
   description: { session: { key: canonicalK, sessionId: 'native-session-old' } },
   models: { models: [{ provider: 'provider-c', id: 'model-c', name: 'Model C', available: false }, { provider: 'provider-d', id: 'model-d', name: 'Model D', available: true }] },
@@ -52,7 +52,6 @@ async function fixture(options: { scopes?: string[]; version?: string; protocol?
     }
     if (frame.method === 'sessions.compact') {
      await native.beforeCompact?.();
-     if (native.dropReply) return;
      if (native.errorCode) this.emit('message', Buffer.from(JSON.stringify({ type: 'res', id: frame.id, ok: false, error: { code: native.errorCode, message: 'native permission denied' } })));
      else this.reply(frame.id, native.payload);
     }
@@ -415,13 +414,29 @@ it.each(['before', 'after'])('never borrows a reconnected socket %s Native mutat
  expect(f.sockets.flatMap(socket => socket.sent).filter(frame => frame.method === 'sessions.compact')).toHaveLength(when === 'before' ? 0 : 1);
 });
 
-it('records side-effect-without-response as unknown after the existing deadline and never resends', async () => {
- const f = await fixture(); f.native.dropReply = true;
+it('reconciles the original compact when the Gateway returns after the public deadline', async () => {
+ const f = await fixture();
+ f.native.beforeCompact = () => new Promise<void>(resolve => setTimeout(resolve, 16_500));
+ vi.useFakeTimers();
+ f.handler.handle({ type: 'agentCommand', data: { requestId: 'compact-delayed', roomId: '2', aiclawUid: '1', operation: 'invoke', capabilityId: 'session.compact', catalogVersion: f.catalog.version,
+  context: { roomType: 1, counterpartUid: 'owner', isOwner: true, authorizationEpoch: 'epoch' } } });
+ await vi.advanceTimersByTimeAsync(15_001);
+ expect(f.store.getControl('1', '2', 'compact-delayed')?.receipt).toMatchObject({ status: 'unknown', error: 'native_timeout', nativeRef: { sessionId: 'native-session-old' } });
+ await vi.advanceTimersByTimeAsync(1_600);
+ expect(f.store.getControl('1', '2', 'compact-delayed')?.receipt).toMatchObject({ status: 'completed', reconciled: true, generation: '1', nativeRef: { sessionId: 'native-session-old' }, effect: { kind: 'compact', controlId: 'compact-delayed', summary: true } });
+ expect((await f.invoke('compact-delayed', { reconcileOnly: true })).status).toBe('completed');
+ expect(f.sockets[0].sent.filter(frame => frame.method === 'sessions.compact')).toHaveLength(1);
+});
+
+it('bounds observation without resending or accepting replies past the native horizon', async () => {
+ const f = await fixture();
+ f.native.beforeCompact = () => new Promise<void>(resolve => setTimeout(resolve, 120_001));
  vi.useFakeTimers();
  f.handler.handle({ type: 'agentCommand', data: { requestId: 'compact-timeout', roomId: '2', aiclawUid: '1', operation: 'invoke', capabilityId: 'session.compact', catalogVersion: f.catalog.version,
   context: { roomType: 1, counterpartUid: 'owner', isOwner: true, authorizationEpoch: 'epoch' } } });
  await vi.advanceTimersByTimeAsync(15_001);
  expect(f.store.getControl('1', '2', 'compact-timeout')?.receipt?.status).toBe('unknown');
+ await vi.advanceTimersByTimeAsync(105_001);
  expect((await f.invoke('compact-timeout', { reconcileOnly: true })).status).toBe('unknown');
  expect(f.sockets[0].sent.filter(frame => frame.method === 'sessions.compact')).toHaveLength(1);
 });

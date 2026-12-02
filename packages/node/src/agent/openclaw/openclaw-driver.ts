@@ -489,7 +489,7 @@ export class OpenclawDriver implements RunDriver {
 					effect: { kind: 'model', providerId, modelId, effective: 'next_request' } };
 			}
 			if (input.capabilityId === 'session.compact') {
-				// Native owns interruption/compaction and may rotate S; K and the core generation stay bound.
+				// Keep the exact native RPC observable after the 15s public timeout; summarization may still be running.
 				const result = object(await this.readDiscovery('sessions.compact', { key: canonicalK }, input.signal, transport)); current();
 				const detail = object(result?.result);
 				if (!result || result.key !== canonicalK || typeof result.ok !== 'boolean' || typeof result.compacted !== 'boolean' ||
@@ -527,7 +527,7 @@ export class OpenclawDriver implements RunDriver {
 			const id = randomUUID();
 			const finish = (error?: Error, value?: unknown) => { clearTimeout(timer); signal.removeEventListener('abort', abort); if (this.ws === transport) this.pending.delete(id); error ? reject(error) : resolve(value); };
 			const abort = () => finish(new Error('discovery cancelled'));
-			const timer = setTimeout(() => finish(new Error('discovery timed out')), 15000);
+			const timer = setTimeout(() => finish(new Error('native request timed out')), method === 'sessions.compact' ? 120_000 : 15_000);
 			this.pending.set(id, { resolve: value => finish(undefined, value), reject: error => finish(error), expectFinal: false, timeout: timer });
 			signal.addEventListener('abort', abort, { once: true });
 			try { transport.send(JSON.stringify({ type: 'req', id, method, params })); } catch { finish(new Error('native unavailable')); }
