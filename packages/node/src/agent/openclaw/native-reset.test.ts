@@ -434,6 +434,90 @@ it('flushes a genuinely new queued input when a stale retry retires after anti-l
  expect(f.store.pendingRuns().map(run => run.generation)).toEqual([2]);
 });
 
+it.each(['refused-before-backoff', 'refused-after-backoff', 'completed', 'unknown', 'revoked'] as const)('resumes only unsubmitted anti-loop backoff after scoped refusal: %s', async outcome => {
+ const f = await fixture({ debounce: { waitMs: 100, maxWaitMs: 100 }, respondToAi: true });
+ const catalog = (await f.command('discover-reset-during-backoff')).catalog!;
+ vi.useFakeTimers();
+ f.hula.onSend = frame => {
+  if (frame.type === WSReqType.THINKING_START) queueMicrotask(() => f.handler.handle({ type: 'thinkingStart', data: {
+   fromUid: '1', roomId: '2', triggerMsgId: frame.data.triggerMsgId as string, clientRunId: frame.data.clientRunId as string, thinkingId: `backoff-${frame.data.triggerMsgId}`,
+  } }));
+ };
+ const input = (id: string) => f.handler.handle({ type: 'receiveMessage', data: {
+  fromUser: { uid: '8', name: 'peer', userType: 4 },
+  message: { id, roomId: '2', type: 1, roomType: 1, body: { content: id, atUidList: ['1'] } },
+ } });
+ const starts = () => f.hula.frames.filter(frame => frame.type === WSReqType.THINKING_START).map(frame => frame.data.triggerMsgId);
+ const calls = () => f.sockets[0].sent.filter(frame => frame.method === 'agent');
+ const finish = (index: number) => {
+  const request = calls()[index], runId = request.params.idempotencyKey;
+  f.sockets[0].emit('message', Buffer.from(JSON.stringify({ type: 'res', id: request.id, ok: true, payload: { status: 'accepted', runId } })));
+  f.sockets[0].emit('message', Buffer.from(JSON.stringify({ type: 'event', event: 'agent', payload: { runId, seq: 1, stream: 'lifecycle', ts: Date.now(), data: { phase: 'end' } } })));
+ };
+ for (let i = 0; i < 6; i++) {
+  input(`prime-backoff-${i}`);
+  await vi.advanceTimersByTimeAsync(100);
+  await waitFor(() => expect(calls()).toHaveLength(i + 1));
+  finish(i);
+  await waitFor(() => expect(f.store.pendingRuns()).toHaveLength(0));
+ }
+ input('unsubmitted-before-reset');
+ await vi.advanceTimersByTimeAsync(100);
+ expect(starts()).toHaveLength(6);
+ expect(calls()).toHaveLength(6);
+ expect(f.store.pendingRuns()).toHaveLength(0);
+ const gate = Promise.withResolvers<void>(), refused = outcome.startsWith('refused');
+ f.native.onReset = () => gate.promise;
+ f.native.denied = refused || outcome === 'revoked';
+ if (outcome === 'unknown') f.native.resetPayload = { ok: true, key: f.canonicalK };
+ const reset = f.command('reset-during-backoff', { operation: 'invoke', capabilityId: 'session.reset', catalogVersion: catalog.version });
+ try {
+  await waitFor(() => expect(f.sockets[0].sent.filter(frame => frame.method === 'sessions.reset')).toHaveLength(1));
+  if (outcome === 'revoked') await f.setEpoch('changed-during-backoff');
+  if (outcome !== 'refused-before-backoff') await vi.advanceTimersByTimeAsync(5_000);
+  expect(starts()).toHaveLength(6);
+  expect(calls()).toHaveLength(6);
+ } finally { gate.resolve(); }
+ expect((await reset).status).toBe(f.native.denied ? 'failed' : outcome);
+ await vi.advanceTimersByTimeAsync(5_100);
+ expect(starts().slice(6)).toEqual(refused ? ['unsubmitted-before-reset'] : []);
+ if (refused) {
+  await waitFor(() => expect(calls().slice(6).map(frame => frame.params.message)).toEqual(['[HuLa 群聊]\n[peer(8)]: unsubmitted-before-reset']));
+  finish(6);
+  await waitFor(() => expect(f.store.pendingRuns()).toHaveLength(0));
+ }
+ await vi.advanceTimersByTimeAsync(5_100);
+ expect(starts()).toHaveLength(refused ? 7 : 6);
+ expect(calls()).toHaveLength(refused ? 7 : 6);
+});
+
+it('does not replay an unacknowledged native write when reset is refused', async () => {
+ const f = await fixture(), catalog = (await f.command('discover-before-ambiguous-write')).catalog!;
+ vi.useFakeTimers();
+ f.hula.onSend = frame => {
+  if (frame.type === WSReqType.THINKING_START) queueMicrotask(() => f.handler.handle({ type: 'thinkingStart', data: {
+   fromUid: '1', roomId: '2', triggerMsgId: 'ambiguous-agent', clientRunId: frame.data.clientRunId as string, thinkingId: 'ambiguous-agent-thinking',
+  } }));
+ };
+ f.handler.handle({ type: 'receiveMessage', data: {
+  fromUser: { uid: '7', name: 'user', userType: 1 },
+  message: { id: 'ambiguous-agent', roomId: '2', type: 1, roomType: 1, body: { content: 'native acknowledgement lost', atUidList: ['1'] } },
+ } });
+ const calls = () => f.sockets.flatMap(socket => socket.sent.filter(frame => frame.method === 'agent'));
+ await waitFor(() => expect(calls()).toHaveLength(1));
+ const [oldRun] = f.store.pendingRuns();
+ f.native.denied = true;
+ expect(await f.command('refuse-reset-after-ambiguous-write', { operation: 'invoke', capabilityId: 'session.reset', catalogVersion: catalog.version })).toMatchObject({ status: 'failed' });
+ // The transport saw the write but the bridge received neither acceptance nor terminal evidence.
+ f.sockets[0].emit('close', 1006, Buffer.from('lost after write'));
+ await waitFor(() => expect(f.store.get('1', '2')?.state).toBe('stop_unconfirmed'));
+ await vi.advanceTimersByTimeAsync(10_000);
+ expect(f.sockets.length).toBeGreaterThan(1);
+ expect(f.hula.frames.filter(frame => frame.type === WSReqType.THINKING_START)).toHaveLength(1);
+ expect(calls()).toHaveLength(1);
+ expect(f.store.pendingRuns()).toMatchObject([{ runId: oldRun.runId, generation: 1 }]);
+});
+
 it.each(['before', 'after'])('fences real cached authorization changes %s native mutation', async when => {
  const f = await fixture(), catalog = (await f.command('discover-epoch')).catalog!;
  if (when === 'before') f.native.onResolve = () => f.setEpoch('revoked');

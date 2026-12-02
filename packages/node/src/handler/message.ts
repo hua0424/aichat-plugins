@@ -217,12 +217,11 @@ interface RoomChannel {
 	batchSawHuman: boolean;
 	batchAiFromUid: string;
 	/**
-	 * REQ-004 S8-7: 指数退避窗口标志。
-	 * 守卫判定 delay 时置 true，rescheduled 触发落地时置 false。
-	 * 为 true 期间，新到的 trigger-eligible 消息须入 pendingMessages（不另起触发），
-	 * 在 rescheduled 轮的思考结束后随 flush 处理——退避窗口内不丢消息。
+	 * REQ-004 S8-7: 指数退避窗口。期间新触发的消息入 pendingMessages，待退避轮结束后刷新。
+	 * OpenClaw reset fence may hold an elapsed timer until a definitive scoped refusal.
 	 */
-	antiLoopDelaying: boolean;
+	antiLoopBackoff?: { timer: ReturnType<typeof setTimeout>; resume?: () => void };
+	readonly antiLoopDelaying: boolean;
 	/**
 	 * #343: 当前暂停回合已通告过的暂停原因（suspensionReason 键）。
 	 * 同一原因只通告一次；房间重新可运行时复位，下一个暂停回合会再次通告。
@@ -673,7 +672,8 @@ export class MessageHandler {
 						if (scoped && this.openclawBufferIsCurrent(room, channel) &&
 							(!buffered?.group || this.nativeAdmissionMatches({ roomId: room, authorizationEpoch: buffered.epoch }))) {
 							channel.suspendNoticeKey = undefined;
-							if (!channel.antiLoopDelaying) this.flushPendingMessages(room);
+							if (channel.antiLoopBackoff) channel.antiLoopBackoff.resume?.();
+							else this.flushPendingMessages(room);
 						} else this.discardOpenclawBuffer(channel);
 					}
 				}
@@ -1003,6 +1003,8 @@ export class MessageHandler {
 	}
 
 	private discardOpenclawBuffer(channel: RoomChannel): void {
+		clearTimeout(channel.antiLoopBackoff?.timer);
+		channel.antiLoopBackoff = undefined;
 		channel.debouncer.cancel();
 		channel.pendingMessages = [];
 		channel.accumulatedMessages = [];
@@ -1070,7 +1072,7 @@ export class MessageHandler {
 				accumulatedMessages: [],
 				batchSawHuman: false,
 				batchAiFromUid: '',
-				antiLoopDelaying: false,
+				get antiLoopDelaying(): boolean { return this.antiLoopBackoff !== undefined; },
 			};
 			this.roomChannels.set(roomId, channel);
 		}
@@ -1362,23 +1364,27 @@ export class MessageHandler {
 
 			if (guardResult.action === 'delay') {
 				console.log(`[anti-loop] delay roomId=${roomId} delayMs=${guardResult.delayMs} aiRoundCount=${this.antiLoopGuard.getAiRoundCount(roomId)}`);
-				channel.antiLoopDelaying = true;
-				// 退避结束后**有意**重跑本次捕获的同一条 message：backoff 回答的就是触发它的那条消息。
-				// 退避窗口期间排队的消息不在此处合并，而是随 rescheduled 轮思考结束后的 flush 处理（下一轮），
-				// 不会丢失——这与 triggerAgentLoop 以 channel.lastCtx 为触发键的设计一致。
-				setTimeout(() => {
-					const ch = this.roomChannels.get(roomId);
-					if (ch) ch.antiLoopDelaying = false;
-					if (!inputCurrent()) {
-						// A stale retry must not drain or replace work queued under the new generation.
-						if (!this.destroyed) this.flushPendingMessages(roomId);
+				// This batch has not entered START or native preparation. Keep its already-checked
+				// backoff through a fence, unlike an in-progress attempt guarded by inputCurrent.
+				const resume = () => {
+					if (this.roomChannels.get(roomId) !== channel || channel.antiLoopBackoff !== backoff) return;
+					if (!this.openclawBufferIsCurrent(roomId, channel)) {
+						this.discardOpenclawBuffer(channel);
 						return;
 					}
-					// 退避窗口结束：rescheduled 触发不再重复评估守卫（skipGuard=true）
+					const current = this.driver.type === 'openclaw' ? this.getConversations?.().get(this.selfUid, roomId) : undefined;
+					if (current && hasUnconfirmedNativeReset(current)) {
+						backoff.resume = resume;
+						return;
+					}
+					channel.antiLoopBackoff = undefined;
+					// Do not count the same batch again in the anti-loop guard.
 					this.triggerAgentLoop(roomId, message, true).catch((err) => {
 						console.error(`[handler] triggerAgentLoop (anti-loop reschedule) unhandled error (room ${roomId}):`, err.message);
 					});
-				}, guardResult.delayMs);
+				};
+				const backoff: NonNullable<RoomChannel['antiLoopBackoff']> = { timer: setTimeout(resume, guardResult.delayMs) };
+				channel.antiLoopBackoff = backoff;
 				return;
 			}
 			// 'allow'：继续
@@ -2179,6 +2185,7 @@ export class MessageHandler {
 		// 清理所有房间的待处理队列与定时器；用 cancel 而非 flush，
 		// 避免 teardown 时 flush 重新触发 triggerAgentLoop 复活会话。
 		for (const channel of this.roomChannels.values()) {
+			clearTimeout(channel.antiLoopBackoff?.timer);
 			channel.debouncer.cancel();
 			channel.pendingMessages = [];
 		}
