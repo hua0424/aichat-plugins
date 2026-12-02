@@ -463,7 +463,10 @@ export class MessageHandler {
 	}
 
 	private async prepareCommand(request: AgentCommandRequest, workspace?: string, matchingInvocationPending?: true): Promise<{ execution: CapabilityExecution } | { receipt: AgentCapabilityResult } | undefined> {
-		if (!workspace || !request.context.authorizationEpoch) {
+		const openclaw = this.driver.type === 'openclaw';
+		// These controls authorize a core-bound Gateway session, not a node-local directory.
+		const gatewaySessionControl = openclaw && ['model.set', 'session.compact', 'session.reset'].includes(request.capabilityId ?? '');
+		if ((!workspace && !gatewaySessionControl) || !request.context.authorizationEpoch) {
 			if (request.reconcileOnly) return { receipt: { status: 'unknown', error: 'native_request_failed' } };
 			throw new Error('trusted execution context required');
 		}
@@ -474,7 +477,6 @@ export class MessageHandler {
 		const ccSkill = this.driver.type === 'cc' && request.capabilityId?.startsWith('skill:');
 		const ccScoped = ccSessionControl || ccSkill;
 		const connection = this.ws.openConnectionAttempt;
-		const openclaw = this.driver.type === 'openclaw';
 		const openclawScope = this.openclawCommandScope(request, connection);
 		if (openclaw && !this.openclawCommandAdmissionMatches(openclawScope, connection))
 			return { receipt: { status: request.reconcileOnly ? 'unknown' : 'failed', error: 'authorization_changed' } };
@@ -572,6 +574,7 @@ export class MessageHandler {
 				.catch(() => console.error('[command] control receipt publication failed; retained for explicit query')); }, undefined, ccScoped || openclaw ? assertCurrent : undefined,
 			openclawReset);
 		if (!ccScoped) return { execution };
+		if (!workspace) throw new Error('trusted Claude workspace required');
 		return { execution: { ...execution,
 			submitted: async () => { throw new Error('Scoped Claude commands cannot use generic native submission'); },
 			...(ccSessionControl ? { reserveCcCompact: (sessionId: string, inputId: string) => {
