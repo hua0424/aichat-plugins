@@ -6,8 +6,63 @@ import { ConversationStore } from '../capability/conversations.js';
 import { MessageHandler } from './message.js';
 import type { AgentDriver, AgentCapabilityInvocation, NativeTurnEvent } from '../agent/events.js';
 import type { HulaWSClient } from '../server/hula-ws.js';
-import type { HulaApiClient } from '../api/hula-api.js';
+import { HulaApiClient } from '../api/hula-api.js';
 const dirs: string[] = [];
+it('reports plugin delivery only for the fresh authorized mutation without waiting for its callback', async () => {
+ const home = mkdtempSync(join(tmpdir(), 'command-delivery-')); dirs.push(home);
+ const options = { home, serverNamespace: 'test', activeUids: new Set(['u']), activeProviders: new Map([['u', 'opencode' as const]]) };
+ const delivery = Promise.withResolvers<Response>();
+ const posted: Record<string, unknown>[] = [];
+ const http = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+  const body = JSON.parse(String(init?.body)); posted.push(body);
+  return body.phase === 'delivered' ? delivery.promise : Response.json({ success: true });
+ });
+ const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+ const executeCapability = vi.fn(async ({ execution }: AgentCapabilityInvocation) => {
+  if (execution) await execution.emit({ type: 'receipt', receipt: { status: 'accepted', phase: 'accepted' } });
+  return { status: 'noop' as const };
+ });
+ const driver = { type: 'opencode', discoverCapabilities: vi.fn(async () => ({})), executeCapability } as unknown as AgentDriver;
+ const create = (store: ConversationStore) => new MessageHandler({ send: vi.fn(), isConnected: true } as unknown as HulaWSClient,
+  driver, 'u', new HulaApiClient('https://im.example', 'agent-token'), undefined, () => {}, () => store, home);
+ const store = new ConversationStore(options), handler = create(store);
+ const request = { requestId: 'fresh', roomId: 'room', aiclawUid: 'u', operation: 'invoke', capabilityId: 'skill:probe', catalogVersion: 'v',
+  context: { roomType: 2, counterpartUid: 'owner', isOwner: true, authorizationEpoch: 'epoch' } };
+ const send = (target: MessageHandler, data: Record<string, unknown>) => target.handle({ type: 'agentCommand', data });
+ const received = { requestId: 'fresh', roomId: 'room', aiclawUid: 'u', operation: 'invoke', status: 'accepted', phase: 'delivered' };
+ let restarted: MessageHandler | undefined;
+ try {
+  send(handler, request);
+  send(handler, request); // In-flight duplicate.
+  await vi.waitFor(() => expect(posted).toContainEqual(expect.objectContaining({ phase: 'outcome', status: 'noop' })));
+  expect(posted[0]).toEqual(received);
+  expect(http).toHaveBeenNthCalledWith(1, 'https://im.example/api/im/aiclaw/commands/result', expect.objectContaining({
+   method: 'POST', headers: expect.objectContaining({ token: 'agent-token' }),
+  }));
+  expect(posted).toContainEqual(expect.objectContaining({ phase: 'accepted', status: 'accepted' }));
+  expect(store.getControl('u', 'room', 'fresh')?.receipt).toMatchObject({ phase: 'outcome', status: 'noop' });
+  delivery.reject(new Error('callback failed'));
+  await vi.waitFor(() => expect(warn).toHaveBeenCalled());
+
+  restarted = create(new ConversationStore(options));
+  send(restarted, request); // Durable replay after a restart.
+  send(restarted, { ...request, reconcileOnly: true });
+  send(restarted, { ...request, requestId: 'wrong-generation', context: { ...request.context, expectedGeneration: '9' } });
+  send(restarted, { ...request, requestId: 'wrong-identity', aiclawUid: 'other' });
+  send(restarted, { ...request, requestId: 'invalid', parameters: { arguments: null } });
+  send(restarted, { ...request, requestId: 'probe', operation: 'generation', generationProbe: true });
+  send(restarted, { ...request, requestId: 'discover', operation: 'discover', capabilityId: undefined });
+  send(restarted, { ...request, requestId: 'read-only', capabilityId: 'model.list' });
+  await vi.waitFor(() => {
+   expect(posted.filter(value => value.requestId === 'fresh' && value.phase === 'outcome')).toHaveLength(5);
+   expect(posted.map(value => value.requestId)).toEqual(expect.arrayContaining(['wrong-generation', 'wrong-identity', 'invalid', 'probe', 'discover', 'read-only']));
+  });
+  expect(posted.filter(value => value.phase === 'delivered')).toEqual([received]);
+  expect(executeCapability.mock.calls.filter(([input]) => input.execution)).toHaveLength(1);
+ } finally {
+  delivery.resolve(Response.json({ success: true })); restarted?.destroy(); handler.destroy(); http.mockRestore(); warn.mockRestore();
+ }
+});
 it('publishes and journals a Codex compact item receipt without inventing a summary', async () => {
  const home = mkdtempSync(join(tmpdir(), 'compact-item-')); dirs.push(home);
  const store = new ConversationStore({ home, serverNamespace: 'test', activeUids: new Set(['u']), activeProviders: new Map([['u', 'codex']]) });

@@ -55,7 +55,7 @@ describe('approval generation fence on the real conversation store', () => {
 
 	it('accepts the initial snapshot, rejects a reset during the wait, and dispatches only the frozen numeric generation', async () => {
 		const { handler, store, api, executeCapability, cleanup } = await fixture();
-		const reports = () => api.reportAgentCommandResult.mock.calls.map(([result]: [any]) => result);
+		const reports = () => api.reportAgentCommandResult.mock.calls.map(([result]: [any]) => result).filter(r => r.phase !== 'delivered');
 		try {
 			// 首次合法审批：批准时本机还没有会话记录（可信 0），执行时 prepareControl 原子创建代次 1。
 			handler.handle({ type: 'agentCommand', data: command('initial', '0') });

@@ -10,7 +10,7 @@ import { ConversationStore } from '../../capability/conversations.js';
 import { MessageHandler } from '../../handler/message.js';
 import type { HulaWSClient } from '../../server/hula-ws.js';
 import type { HulaApiClient } from '../../api/hula-api.js';
-import type { AgentCommandResponse } from '../../stream/protocol.js';
+import type { AgentCommandDelivery, AgentCommandResponse } from '../../stream/protocol.js';
 // Fake-child process startup/JSONL under a full Windows suite is not Vitest's 1s observation default.
 const waitFor = <T>(callback: () => T | Promise<T>) => vi.waitFor(callback, { timeout: 3000 });
 async function grantFiles(directory: string) {
@@ -58,7 +58,7 @@ async function fixture(mode = '', dm = false) {
  let handler!: MessageHandler, ack = true, currentEpoch = 'epoch';
  const frames: Array<{ type: number; data: Record<string, unknown> }> = [], receipts: AgentCommandResponse[] = [];
  const send = vi.fn((type: number, data: Record<string, unknown>) => { frames.push({ type, data }); if (type === 20 && mode === 'start-fail') throw new Error('START transport failed'); if (type === 20 && ack) queueMicrotask(() => handler.handle({ type: 'thinkingStart', data: { ...data, fromUid: 'u', thinkingId: 'thinking-' + data.clientRunId } })); });
- const report = vi.fn(async (value: AgentCommandResponse) => { receipts.push(value); });
+ const report = vi.fn(async (value: AgentCommandDelivery | AgentCommandResponse) => { if (value.phase !== 'delivered') receipts.push(value); });
  handler = new MessageHandler({ send, isConnected: true, openConnectionAttempt: 1 } as unknown as HulaWSClient, driver, 'u', { reportAgentCommandResult: report, sendMessage: async () => ({ id: 'notice' }), listSelfGroupConfigs: async () => dm ? [] : [{ roomId: 'room', approved: 1, authorizationEpoch: currentEpoch }] } as unknown as HulaApiClient,
   { waitMs: 1, maxWaitMs: 1 }, () => {}, () => store, home);
  await handler.prewarmGroupConfigs();

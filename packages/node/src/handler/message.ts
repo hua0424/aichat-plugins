@@ -368,6 +368,8 @@ export class MessageHandler {
 		this.agentCommands = new AgentCommandHandler(driver, selfUid, workspaceBase, {
 			prepare: (request, workspace, matchingInvocationPending) => this.prepareCommand(request, workspace, matchingInvocationPending),
 			generation: (request) => this.snapshotGeneration(request),
+			delivered: (receipt) => { void this.apiClient?.reportAgentCommandResult(receipt)
+				.catch(() => console.warn('[handler] agent command delivery callback unconfirmed')); },
 			...(['cc', 'openclaw'].includes(driver.type) ? { conversation: (request: AgentCommandRequest) => this.discoveryConversation(request) } : {}),
 		});
 		this.selfUid = selfUid;

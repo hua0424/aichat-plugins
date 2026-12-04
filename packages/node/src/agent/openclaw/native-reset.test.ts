@@ -11,7 +11,7 @@ import { CapabilityRegistry, sendMessageCapability } from '../../capability/regi
 import { MessageHandler } from '../../handler/message.js';
 import type { HulaWSClient } from '../../server/hula-ws.js';
 import type { HulaApiClient } from '../../api/hula-api.js';
-import { WSReqType, type AgentCommandResponse } from '../../stream/protocol.js';
+import { WSReqType, type AgentCommandDelivery, type AgentCommandResponse } from '../../stream/protocol.js';
 
 const waitFor = <T>(check: () => T | Promise<T>) => vi.waitFor(check, { timeout: 3000 });
 const cleanup: Array<() => Promise<void>> = [];
@@ -55,7 +55,7 @@ async function fixture(options: { scopes?: string[]; version?: string; debounce?
  const hula: { frames: Array<{ type: number; data: Record<string, unknown> }>; onSend?: (frame: { type: number; data: Record<string, unknown> }) => void } = { frames: [] };
  let currentEpoch = 'epoch';
  const notices: string[] = [];
- const handler = new MessageHandler({ send: (type: number, data: Record<string, unknown>) => { const frame = { type, data }; hula.frames.push(frame); hula.onSend?.(frame); }, isConnected: true, openConnectionAttempt: 1 } as unknown as HulaWSClient, driver, '1', { reportAgentCommandResult: async (receipt: AgentCommandResponse) => { receipts.push(receipt); }, sendMessage: async (_room: string, text: string) => { notices.push(text); return { msgId: 'notice' }; }, signDownload: options.signDownload, listSelfGroupConfigs: async () => [{ roomId: '2', approved: 1, authorizationEpoch: currentEpoch, respondToAi: options.respondToAi }] } as unknown as HulaApiClient, options.debounce ?? { waitMs: 1, maxWaitMs: 1 }, () => {}, () => store);
+ const handler = new MessageHandler({ send: (type: number, data: Record<string, unknown>) => { const frame = { type, data }; hula.frames.push(frame); hula.onSend?.(frame); }, isConnected: true, openConnectionAttempt: 1 } as unknown as HulaWSClient, driver, '1', { reportAgentCommandResult: async (receipt: AgentCommandDelivery | AgentCommandResponse) => { if (receipt.phase !== 'delivered') receipts.push(receipt); }, sendMessage: async (_room: string, text: string) => { notices.push(text); return { msgId: 'notice' }; }, signDownload: options.signDownload, listSelfGroupConfigs: async () => [{ roomId: '2', approved: 1, authorizationEpoch: currentEpoch, respondToAi: options.respondToAi }] } as unknown as HulaApiClient, options.debounce ?? { waitMs: 1, maxWaitMs: 1 }, () => {}, () => store);
  cleanup.push(async () => { handler.destroy(); await driver.disconnect(); store.close(); await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }); });
  await driver.connect(); await handler.prewarmGroupConfigs();
  const command = async (requestId: string, patch: Record<string, unknown> = {}) => {

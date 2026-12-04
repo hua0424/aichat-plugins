@@ -46,7 +46,8 @@ function setup(store: ConversationStore, executeCapability: AgentDriver['execute
 	const posted: Posted[] = [];
 	const notices: string[] = [];
 	const api = { sendMessage: async (_room: string, body: string) => { notices.push(body); return { msgId: 'notice' }; },
-		reportAgentCommandResult: vi.fn(async (value: Posted) => { posted.push({ ...value }); }),
+		// This fixture observes command results, not plugin delivery.
+		reportAgentCommandResult: vi.fn(async (value: Posted) => { if (value.phase !== 'delivered') posted.push({ ...value }); }),
 		listSelfGroupConfigs: async () => groupRows ? [{ roomId: '20', authorizationEpoch: 'epoch', approved: 1, mentionRequired: 1 }] : [],
 	} as unknown as HulaApiClient;
 	const driver = typeof provider === 'string' ? { type: provider, executeCapability } as unknown as AgentDriver : provider;

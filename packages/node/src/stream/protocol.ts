@@ -15,6 +15,13 @@ export interface AgentCommandRequest {
 	catalogVersion?: string;
 	context: { roomType: 1 | 2; counterpartUid?: string; isOwner?: boolean; workspaceDir?: string; account?: string; authorizationEpoch?: string; expectedGeneration?: string };
 }
+/** Transport receipt only; not part of the native capability result or journal. */
+export type AgentCommandDelivery = Pick<AgentCommandRequest, 'requestId' | 'roomId' | 'aiclawUid'> & {
+	operation: 'invoke';
+	status: 'accepted';
+	phase: 'delivered';
+};
+
 export interface AgentCommandResponse extends AgentCapabilityResult {
 	requestId: string;
 	roomId: string;

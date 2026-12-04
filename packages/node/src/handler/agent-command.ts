@@ -1,7 +1,7 @@
 import type { AgentDriver, AgentCapabilityResult, CapabilityExecution, AgentCapabilityContext } from '../agent/events.js';
 import { capabilityParameters, isMutation } from '../agent/capability-parameters.js';
 import { deriveWorkspaceDir } from '../agent/workspace.js';
-import type { AgentCommandRequest, AgentCommandResponse } from '../stream/protocol.js';
+import type { AgentCommandDelivery, AgentCommandRequest, AgentCommandResponse } from '../stream/protocol.js';
 
 const object = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 const id = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 256 && !/[\x00-\x1f\x7f]/.test(v);
@@ -10,6 +10,7 @@ export interface CommandPreparation {
 	/** Trusted local native generation snapshot for the approval fence probe; 0 means the conversation has no native record yet. */
 	generation?(request: AgentCommandRequest): number;
  prepare(request: AgentCommandRequest, workspace?: string, matchingInvocationPending?: true): Promise<{ execution: CapabilityExecution } | { receipt: AgentCapabilityResult } | undefined>;
+ delivered?(receipt: AgentCommandDelivery): void;
 }
 /** Independent native command lane; never acquires the ordinary chat queue/slot. */
 export class AgentCommandHandler {
@@ -107,6 +108,8 @@ export class AgentCommandHandler {
       ...(request.capabilityId ? { capabilityId: request.capabilityId, parameters: request.parameters } : {}) }) };
     }
     if (!this.driver.executeCapability) return { ...correlation, status: 'unsupported', error: 'execution_not_supported' };
+    // Only fresh, authorized mutations get execution handles. Delivery is not a native receipt.
+    if (execution) this.preparation?.delivered?.({ ...correlation, aiclawUid: this.selfUid, operation: request.operation, status: 'accepted', phase: 'delivered' });
     let result: AgentCapabilityResult;
     const ccScopedList = this.driver.type === 'cc' && request.capabilityId === 'model.list' &&
      /^cc-models:[a-f0-9]{64}:[a-f0-9]{64}(?::skills-[a-f0-9]{64})?$/.test(request.catalogVersion ?? '');
