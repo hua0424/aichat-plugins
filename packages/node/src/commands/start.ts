@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { platform } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, getServerUrl, detectClawConfig, AICHAT_HOME, type AichatConfig } from '../config.js';
 import { HulaWSClient } from '../server/hula-ws.js';
@@ -8,6 +9,7 @@ import { OpenclawDriver } from '../agent/openclaw/openclaw-driver.js';
 import { OpencodeDriver } from '../agent/opencode/opencode-driver.js';
 import { OpencodeServerManager, defaultServerManagerDeps } from '../agent/opencode/server-manager.js';
 import { CodexDriver } from '../agent/codex/codex-driver.js';
+import { CodexNativeDriver } from '../agent/codex/native-driver.js';
 import { Codex } from '@openai/codex-sdk';
 import { CcHeadlessDriver } from '../agent/cc/headless-driver.js';
 import { DshHeadlessDriver } from '../agent/dsh/dsh-driver.js';
@@ -35,6 +37,27 @@ import { installSkill } from '../capability/skill.js';
 import { ensureAichatOnPath } from '../util/path-inject.js';
 import { errMsg } from '../util/err.js';
 
+export function createCodexDriver(entry: AgentEntry, env: Record<string, string>, reply?: ConstructorParameters<typeof CodexNativeDriver>[0]['reply']): CodexDriver | CodexNativeDriver {
+	if (entry.codexNative === true) {
+		if (platform() === 'win32') throw new Error('codexNative: true is not supported on Windows; use the SDK adapter (omit codexNative or set it to false)');
+		return new CodexNativeDriver({ command: 'codex', env, reply, ...(entry.model !== undefined ? { model: entry.model } : {}) });
+	}
+	return new CodexDriver({
+		createCodex: (systemPrompt: string, runEnv?: Record<string, string>) => new Codex({ env: { ...env, ...runEnv },
+			config: { developer_instructions: systemPrompt } }),
+		...(entry.model !== undefined ? { model: entry.model } : {}),
+	});
+}
+
+// Keep runtime availability out of the shared registry (also used by management commands).
+export function selectStartAgents(registry: AgentEntry[]): AgentEntry[] {
+	return registry.filter((entry, i) => {
+		if (entry.codexNative !== true || platform() !== 'win32') return true;
+		console.warn(`[start] skipping agent entry #${i}: codexNative: true is not supported on Windows; use the SDK adapter (omit codexNative or set it to false)`);
+		return false;
+	});
+}
+
 /**
  * aichat start — 读取本地配置自动连接。
  * 单一构建路径：加载 registry；为空则打印带迁移示例的错误并非零退出，否则走多身份监督器路径。
@@ -48,7 +71,7 @@ export async function start(): Promise<void> {
 	if (pathBin) console.log(`[start] PATH += ${pathBin} (aichat launcher)`);
 
 	const config = loadConfig();
-	const registry = loadAgentRegistry(config);
+	const registry = selectStartAgents(loadAgentRegistry(config));
 
 	if (registry.length === 0) {
 		console.error(
@@ -156,11 +179,7 @@ async function startMultiIdentity(config: AichatConfig, registry: AgentEntry[]):
 		['codex', { contractVersion: DRIVER_CONTRACT_VERSION, type: 'codex', workspaceBase: codexWorkspaceBase,
 			context: nativeContext('codex'),
 			features: { cancel: 'best-effort', reset: 'supported', promptUpdate: 'new-session' },
-			create: (entry) => new CodexDriver({
-				createCodex: (systemPrompt: string, runEnv?: Record<string, string>) => new Codex({ env: { ...codexEnv, ...runEnv },
-					config: { developer_instructions: systemPrompt } }),
-				...(entry.model !== undefined ? { model: entry.model } : {}),
-			}) }],
+			create: (entry) => createCodexDriver(entry, codexEnv, (body, isActive) => endpoint.handle({ body }, isActive)) }],
 		['cc', { contractVersion: DRIVER_CONTRACT_VERSION, type: 'cc', workspaceBase: ccWorkspaceBase,
 			context: nativeContext('cc'),
 			features: { cancel: 'best-effort', reset: 'supported', promptUpdate: 'per-run' },
@@ -230,13 +249,15 @@ async function startMultiIdentity(config: AichatConfig, registry: AgentEntry[]):
 		if (!record) return undefined;
 		const agent = supervisor.agents.find((a) => a.uid === record.identityId && a.status !== 'offline');
 		return agent ? { aiclawUid: agent.uid, roomId: record.roomId, apiClient: agent.api,
-			conversationId: record.conversationId, generation: record.generation } : undefined;
+			conversationId: record.conversationId, generation: record.generation,
+			adapterInstanceId: record.adapterInstanceId, replyBindingRequired: record.replyBindingRequired } : undefined;
 	};
-	const endpoint = new CapabilityEndpoint({
+	const endpoint: CapabilityEndpoint = new CapabilityEndpoint({
 		registry: registry$,
 		resolve: (sessionKey) => bound(conversations?.resolveLegacy(sessionKey)),
 		resolveCandidate: (candidate: ContextCandidate) => bound(conversations?.resolveCandidate(candidate as
 			Parameters<ConversationStore['resolveCandidate']>[0])),
+		resolveReplyContext: (token, candidates) => bound(conversations?.resolveReplyContext(token, candidates)),
 		// #404: V3 run-binding verification against the same core store (fail closed when unwired).
 		resolveReplyBinding: (token) => {
 			const binding = conversations?.resolveReplyBinding(token);
@@ -244,7 +265,7 @@ async function startMultiIdentity(config: AichatConfig, registry: AgentEntry[]):
 			return binding?.thinkingId === undefined ? undefined : {
 				token: binding.token, runId: binding.runId, conversationId: binding.conversationId,
 				serverNamespace: binding.serverNamespace, generation: binding.generation,
-				thinkingId: binding.thinkingId,
+				thinkingId: binding.thinkingId, authorizationEpoch: binding.authorizationEpoch,
 			};
 		},
 		serverNamespace: restBaseUrl,
@@ -262,7 +283,7 @@ async function startMultiIdentity(config: AichatConfig, registry: AgentEntry[]):
 	});
 	let ccBroker: CcBroker | null = null;
 	try {
-		await endpoint.listen(capabilitySocketPath());
+		await endpoint.listen(capabilitySocketPath(), registry.some((entry) => entry.tool === 'cc') ? { armCcWriter: true } : undefined);
 		console.log(`[start] Capability endpoint listening: ${capabilitySocketPath()}`);
 		await supervisor.start(registry, false);
 		const activeProviders = new Map(supervisor.agents.map((a) => [a.uid, a.driver.type]));
@@ -295,12 +316,21 @@ async function startMultiIdentity(config: AichatConfig, registry: AgentEntry[]):
 		}
 		supervisor.connectInbound();
 	} catch (err) {
-		await supervisor.stop().catch(() => {});
+		await closeRuntime();
+		throw err;
+	}
+
+	async function closeRuntime(): Promise<void> {
+		// Stop every identity before closing shared servers or releasing the home writer lease.
+		const writersQuiesced = await supervisor.stop();
 		await ccBroker?.close().catch(() => {});
 		await opencodeServer.stop().catch(() => {});
 		conversations?.close();
-		await endpoint.close().catch(() => {});
-		throw err;
+		await endpoint.close(writersQuiesced ? { ccWritersStopped: true } : undefined);
+		if (!writersQuiesced) {
+			console.error('[start] CC cleanup unconfirmed; restart is locked until operator verifies native process exit');
+			process.exit(1);
+		}
 	}
 
 	let shuttingDown = false;
@@ -308,15 +338,11 @@ async function startMultiIdentity(config: AichatConfig, registry: AgentEntry[]):
 		if (shuttingDown) return;
 		shuttingDown = true;
 		console.log('\n[start] Shutting down...');
-		// Stop per-identity supervision first, THEN close the shared opencode server. The
-		// singleton server is owned by global shutdown (not by any OpencodeDriver, whose
-		// disconnect() is a no-op for isolation). stop() is a safe no-op if it never started.
-		// Quiesce every writer before releasing the home lease held by endpoint.close().
-		await supervisor.stop().catch(() => {});
-		await ccBroker?.close().catch(() => {});
-		await opencodeServer.stop().catch(() => {});
-		conversations?.close();
-		await endpoint.close().catch(() => {});
+		try { await closeRuntime(); }
+		catch (error) {
+			console.error('[start] shutdown failed:', errMsg(error));
+			process.exit(1);
+		}
 		// ConversationStore commits each binding synchronously before exposing it; no queued binding writes.
 		process.exit(0);
 	};

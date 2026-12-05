@@ -1,14 +1,26 @@
 import WebSocket from 'ws';
-import { randomUUID, createPrivateKey, sign, createPublicKey } from 'node:crypto';
+import { randomUUID, createPrivateKey, sign, createPublicKey, createHash } from 'node:crypto';
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { homedir } from 'node:os';
-import type { AgentEvent, AgentRun, PreparedRun, RunDriver } from '../events.js';
+import { DriverDisconnectIncompleteError, type AgentEvent, type AgentRun, type PreparedRun, type RunDriver, type AgentCapabilityCatalog, type AgentCapabilityContext, type AgentCapabilityInvocation, type AgentCapabilityResult } from '../events.js';
 import { syncAgentsMdFile } from '../agents-md.js';
 import {
 	defaultOpenclawRunBindDir, removeOpenclawRunBindFile, writeOpenclawRunBindFile,
 } from './run-bind.js';
 import { errMsg } from '../../util/err.js';
+import { capabilityParameters } from '../capability-parameters.js';
+
+const modelCapability: AgentCapabilityCatalog['capabilities'][number] = {
+	id: 'model.set', kind: 'model', name: 'Select model', source: 'model', supported: true, executable: true,
+	defaultVisibility: 'public', scope: 'conversation',
+	description: 'Requires an existing Native session. Browse the default-agent instance catalog; selection applies to subsequent requests, not the live stream.',
+	parameters: [{ name: 'providerId', type: 'string', required: true }, { name: 'modelId', type: 'string', required: true }],
+};
+
+const catalogDigest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const object = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+const gatewayKey = (value: unknown): value is string => typeof value === 'string' && !!value.trim() && value.length <= 4096 && !/[\x00-\x1f\x7f]/.test(value);
 
 /**
  * REQ (openclaw empty thinking): upstream openclaw's built-in agent contract emits the literal
@@ -83,6 +95,8 @@ export function parseHelloOk(payload: unknown): {
 	connId?: string;
 	version?: string;
 	tickIntervalMs?: number;
+	authRole?: string;
+	authScopes?: string[];
 } {
 	if (!payload || typeof payload !== 'object') return { ok: false };
 	const helloOk = payload as Record<string, unknown>;
@@ -94,6 +108,8 @@ export function parseHelloOk(payload: unknown): {
 		connId?: string;
 		version?: string;
 		tickIntervalMs?: number;
+		authRole?: string;
+		authScopes?: string[];
 	} = { ok: true };
 
 	if (Number.isInteger(helloOk.protocol)) {
@@ -108,6 +124,9 @@ export function parseHelloOk(payload: unknown): {
 		result.connId = server.connId;
 	}
 
+	const auth = helloOk.auth as Record<string, unknown> | undefined;
+	if (typeof auth?.role === 'string') result.authRole = auth.role;
+	if (Array.isArray(auth?.scopes) && auth.scopes.every(scope => typeof scope === 'string')) result.authScopes = [...auth.scopes];
 	const policy = helloOk.policy as Record<string, unknown> | undefined;
 	const tick = policy?.tickIntervalMs;
 	if (Number.isFinite(tick) && (tick as number) > 0) {
@@ -175,6 +194,12 @@ interface ResponseFrame {
 	error?: { code: string; message: string; details?: unknown };
 }
 
+class GatewayResponseError extends Error {
+	constructor(readonly code: string, message: string) {
+		super(`[${code}] ${message}`);
+	}
+}
+
 interface EventFrame {
 	type: 'event';
 	event: string;
@@ -198,6 +223,7 @@ interface PendingRequest {
 	resolve: (value: unknown) => void;
 	reject: (err: Error) => void;
 	expectFinal: boolean;
+	pinnedAgent?: { runId: string; finish: (frame: ResponseFrame) => void };
 	timeout: ReturnType<typeof setTimeout> | null;
 }
 
@@ -209,6 +235,7 @@ interface PendingRequest {
 interface ChatSink {
 	push: (ev: AgentEvent) => void;
 	finish: () => void;
+	confirmStopped?: (wasCancelled: boolean) => void;
 }
 
 /**
@@ -301,9 +328,11 @@ export class OpenclawDriver implements RunDriver {
 	 * names the native run — never before (the gateway assigns the id, so pre-submit
 	 * publish would be a guess), never keyed by room/session "current".
 	 */
-	private pendingRunBinds = new Map<string, { token: string; runId: string; conversationId: string; generation: number }>();
+	private pendingRunBinds = new Map<string, { token: string; runId: string; conversationId: string; generation: number; transport?: WebSocket; nativeRunId?: string }>();
+	private gatewayVersion?: string;
+	private controlConnection?: { ws: WebSocket; connectionId: string; admin: boolean };
 	/** #406: native runId → owning core runId, for runId-guarded withdrawal at cleanup. */
-	private runBindOwners = new Map<string, string>();
+	private runBindOwners = new Map<string, { runId: string; io: Promise<void>; retiring: boolean }>();
 	/** Early frames are keyed by real gateway runId, never assigned to an arbitrary pending request. */
 	private earlyEvents = new Map<string, GatewayAgentEvent[]>();
 	private earlyOverflow = new Set<string>();
@@ -334,6 +363,177 @@ export class OpenclawDriver implements RunDriver {
 		this.workspaceDir = workspaceDir ?? resolve(homedir(), '.openclaw', 'workspace');
 	}
 
+	private controlScope(input: AgentCapabilityContext, transport: WebSocket) {
+		const conversation = input.conversation, observer = this.controlConnection;
+		if (!conversation || input.signal.aborted || !this.connected || this.ws !== transport || observer?.ws !== transport ||
+			!observer.admin || this.negotiatedProtocol !== 4 || this.gatewayVersion !== '2026.6.5') throw new Error('native control context changed');
+		conversation.assertCurrent();
+		return catalogDigest([observer.connectionId, conversation.id, conversation.generation, input.workspace ?? this.workspaceDir,
+			this.negotiatedProtocol, this.gatewayVersion]);
+	}
+
+	async discoverCapabilities(input: AgentCapabilityContext): Promise<AgentCapabilityCatalog> {
+		const transport = this.ws;
+		// Model browse has its own inventory. Neither a live skill run nor models.list gates the other menu.
+		if (input.capabilityId === modelCapability.id) {
+			const unavailable: AgentCapabilityCatalog = { framework: 'openclaw', runtimeVersion: this.gatewayVersion ?? 'unknown',
+				version: 'unavailable', capabilities: [] };
+			if (!transport) return unavailable;
+			try {
+				const params = capabilityParameters('discover', input.capabilityId, input.parameters);
+				const scope = this.controlScope(input, transport);
+				const current = () => { if (this.controlScope(input, transport) !== scope) throw new Error('native control context changed'); };
+				if (!(await this.controlSession(input, transport, current)).previousSessionId) return unavailable;
+				const snapshot = await this.discoverModels(input, transport); current();
+				const query = String(params.query).toLowerCase(), offset = Number(params.offset);
+				const all = snapshot.models.filter(model => `${model.providerId} ${model.modelId} ${model.label}`.toLowerCase().includes(query));
+				return { ...unavailable, version: snapshot.version, capabilities: [modelCapability],
+					models: { items: all.slice(offset, offset + 100), total: all.length, offset, ...(offset + 100 < all.length ? { nextOffset: offset + 100 } : {}) } };
+			} catch { return unavailable; }
+		}
+		// Pinned 2026.6.5 does not expose the effective workspace with an exact owning run/session.
+		// Do not use a global inventory or guess an active run to turn it into a trusted skill menu.
+		const skills: AgentCapabilityCatalog = { framework: 'openclaw', runtimeVersion: this.gatewayVersion ?? 'unknown',
+			version: 'unavailable', capabilities: [], discovery: { source: 'native', coverage: 'unavailable', reason: 'context_unavailable' } };
+		if (!transport) return skills;
+		try {
+			const scope = this.controlScope(input, transport);
+			return { ...skills, version: `openclaw-menu:${scope}:${catalogDigest(skills.version)}`,
+				capabilities: [...skills.capabilities, ...['reset', 'compact'].map((name): AgentCapabilityCatalog['capabilities'][number] => ({
+					id: `session.${name}`, kind: 'command', name: name === 'reset' ? 'Reset session' : 'Compact session', supported: true, executable: true,
+					defaultVisibility: 'public', scope: 'conversation', parameters: [], source: 'session' })), modelCapability] };
+		} catch { return skills; }
+	}
+
+	private async discoverModels(input: AgentCapabilityContext, transport: WebSocket) {
+		const scope = this.controlScope(input, transport);
+		const payload: unknown = await this.readDiscovery('models.list', { view: 'default' }, input.signal, transport);
+		if (this.controlScope(input, transport) !== scope || !payload || typeof payload !== 'object' || !('models' in payload) || !Array.isArray(payload.models))
+			throw new Error('native model catalog unavailable');
+		const identifier = (value: unknown): value is string => typeof value === 'string' && !!value.trim() && value.length <= 256 && !/[\x00-\x1f\x7f]/.test(value);
+		const seen = new Set<string>();
+		const models = (payload.models as unknown[]).flatMap(entry => {
+			if (!entry || typeof entry !== 'object' || !('provider' in entry) || !identifier(entry.provider) || !('id' in entry) || !identifier(entry.id) ||
+				('name' in entry && typeof entry.name !== 'string') || ('available' in entry && typeof entry.available !== 'boolean')) return [];
+			const id = JSON.stringify([entry.provider, entry.id]);
+			if (seen.has(id)) return [];
+			seen.add(id);
+			const label = ('name' in entry ? String(entry.name) : '').replace(/[\x00-\x1f\x7f]/g, '').trim() || `${entry.provider}/${entry.id}`;
+			return [{ providerId: entry.provider, modelId: entry.id, label: label.slice(0, 256),
+				...('available' in entry ? { connected: entry.available === true } : {}) }];
+		}).sort((a, b) => a.providerId < b.providerId ? -1 : a.providerId > b.providerId ? 1 : a.modelId < b.modelId ? -1 : Number(a.modelId > b.modelId));
+		return { models, version: `openclaw-models:${scope}:${catalogDigest([modelCapability, models])}` };
+	}
+
+	private async controlSession(input: AgentCapabilityContext, transport: WebSocket, current: () => unknown) {
+		const previous = object(input.conversation?.nativeState?.value), rawK = previous?.nativeRef;
+		const token = previous?.token;
+		if (!previous || typeof token !== 'string' || !token || !gatewayKey(rawK) || !rawK.startsWith(`${token}:`))
+			throw new Error('native session binding unavailable');
+		const publicSession = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(value) && !value.includes(token);
+		const resolved = object(await this.readDiscovery('sessions.resolve', { key: rawK }, input.signal, transport)); current();
+		// Stock resolves the core-bound key itself or prefixes it with the configured agent id; a global/foreign alias has no room authority.
+		if (resolved?.ok !== true || !gatewayKey(resolved.key) || (resolved.key !== rawK &&
+			!(/^agent:[a-z0-9][a-z0-9_-]{0,63}:/.test(resolved.key) && resolved.key.split(':').slice(2).join(':') === rawK)))
+			throw new Error('native session alias unavailable');
+		const canonicalK = resolved.key;
+		const described = object(await this.readDiscovery('sessions.describe', { key: canonicalK }, input.signal, transport)); current();
+		const oldSession = object(described?.session);
+		if (!described || (described.session !== null && (!oldSession || oldSession.key !== canonicalK ||
+			!publicSession(oldSession.sessionId) || oldSession.sessionId === canonicalK))) throw new Error('native session unavailable');
+		return { previous, rawK, canonicalK, publicSession, previousSessionId: publicSession(oldSession?.sessionId) ? oldSession.sessionId : undefined };
+	}
+
+	async executeCapability(input: AgentCapabilityInvocation): Promise<AgentCapabilityResult> {
+		if (input.recovery) return input.recovery.receipt;
+		if (!['session.reset', 'session.compact', 'model.set'].includes(input.capabilityId)) return { status: 'unsupported', error: 'execution_not_connected' };
+		const execution = input.execution, transport = this.ws;
+		if (!execution || !transport) return { status: 'failed', error: 'native_request_failed' };
+		const generation = String(execution.conversation.generation);
+		const context = { ...input, conversation: execution.conversation };
+		const stale: AgentCapabilityResult = { status: 'failed', error: 'catalog_stale', generation };
+		const current = () => this.controlScope(context, transport);
+		let submitted = false;
+		let submittedRef: AgentCapabilityResult['nativeRef'];
+		try {
+			const scope = current();
+			const params = input.capabilityId === 'model.set' ? capabilityParameters('invoke', input.capabilityId, input.parameters) : {};
+			if (input.capabilityId === 'model.set') {
+				if (!input.catalogVersion.startsWith(`openclaw-models:${scope}:`)) return stale;
+				const snapshot = await this.discoverModels(context, transport); current();
+				if (snapshot.version !== input.catalogVersion) return stale;
+				if (!snapshot.models.some(model => model.providerId === params.providerId && model.modelId === params.modelId)) return { status: 'failed', error: 'invalid_parameters', generation };
+			} else {
+				if (input.parameters && Object.keys(input.parameters).length) return { status: 'failed', error: 'invalid_parameters', generation };
+				const catalog = await this.discoverCapabilities({ ...context, capabilityId: undefined, parameters: undefined }); current();
+				if (catalog.version !== input.catalogVersion || !catalog.capabilities.some(capability => capability.id === input.capabilityId && capability.executable)) return stale;
+			}
+			const { previous, rawK, canonicalK, publicSession, previousSessionId } = await this.controlSession(context, transport, current); current();
+			if (input.capabilityId === 'model.set' && !previousSessionId) return { status: 'failed', error: 'native_request_failed', generation };
+			const selectedModel = execution.getSelectedModel?.() ?? execution.selectedModel ?? null;
+			await execution.saveRecovery({ version: 1, value: { key: canonicalK, previousSessionId } }); current();
+			const nativeRef = previousSessionId ? { sessionId: previousSessionId } : undefined;
+			await execution.submitted(nativeRef);
+			submittedRef = nativeRef;
+			current();
+			submitted = true;
+			if (input.capabilityId === 'model.set') {
+				const providerId = String(params.providerId), modelId = String(params.modelId);
+				const result = object(await this.readDiscovery('sessions.patch', { key: canonicalK, model: `${providerId}/${modelId}` }, input.signal, transport)); current();
+				const entry = object(result?.entry), resolvedModel = object(result?.resolved);
+				if (result?.ok !== true || result.key !== canonicalK || entry?.sessionId !== previousSessionId ||
+					resolvedModel?.modelProvider !== providerId || resolvedModel.model !== modelId)
+					return { status: 'unknown', error: 'native_request_failed', generation };
+				// Native owns session selection. Reply order cannot establish a current core mirror.
+				return { status: 'completed', generation, nativeRef, text: 'This request selected a Native session model for subsequent requests; it does not establish the current/latest selection or actual model use.',
+					effect: { kind: 'model', providerId, modelId, effective: 'next_request' } };
+			}
+			if (input.capabilityId === 'session.compact') {
+				// Keep the exact native RPC observable after the 15s public timeout; summarization may still be running.
+				const result = object(await this.readDiscovery('sessions.compact', { key: canonicalK }, input.signal, transport)); current();
+				const detail = object(result?.result);
+				if (!result || result.key !== canonicalK || typeof result.ok !== 'boolean' || typeof result.compacted !== 'boolean' ||
+					(result.reason !== undefined && typeof result.reason !== 'string') ||
+					(result.result !== undefined && (!detail || typeof detail.summary !== 'string')))
+					return { status: 'unknown', error: 'native_request_failed', generation };
+				// The effect exposes only presence of a new summary, never its content or the raw native reason.
+				const evidence = { generation, nativeRef };
+				if (!result.ok) return { ...evidence, status: 'failed', error: 'native_request_failed' };
+				if (!result.compacted) return { ...evidence, status: 'noop' };
+				if (!nativeRef) return { status: 'unknown', generation, error: 'native_request_failed' };
+				const summary = typeof detail?.summary === 'string' ? detail.summary.trim() : '';
+				// The pinned Gateway can return a template even when it had no history to summarize.
+				return { ...evidence, status: 'completed', effect: { kind: 'compact', controlId: execution.requestId,
+					summary: !!summary && !summary.includes('The conversation is empty; no messages were provided to summarize.') } };
+			}
+			const result = object(await this.readDiscovery('sessions.reset', { key: canonicalK, reason: 'reset' }, input.signal, transport)); current();
+			const sessionId = object(result?.entry)?.sessionId;
+			if (result?.ok !== true || result.key !== canonicalK || !publicSession(sessionId) || sessionId === canonicalK || sessionId === previousSessionId)
+				return { status: 'unknown', error: 'native_request_failed', generation };
+			await execution.saveRecovery({ version: 1, value: { key: canonicalK, previousSessionId, sessionId } }); current();
+			const next = await execution.replaceSession(rawK, { version: 1, value: { ...previous, sessionId } }, selectedModel);
+			return { status: 'completed', generation, nativeRef, effect: { kind: 'reset', sessionId, generation: String(next) } };
+		} catch (error) {
+			const code = error instanceof GatewayResponseError ? error.code : undefined;
+			const refused = code === 'FORBIDDEN' || code === 'UNAUTHORIZED' || (input.capabilityId === 'model.set' && code === 'INVALID_REQUEST');
+			if (submitted && !refused) return { status: 'unknown', error: 'native_request_failed', generation };
+			return { status: 'failed', error: 'native_request_failed', generation, ...(submittedRef ? { nativeRef: submittedRef } : {}) };
+		}
+	}
+
+	private readDiscovery(method: string, params: Record<string, unknown>, signal: AbortSignal, transport = this.ws): Promise<unknown> {
+		return new Promise((resolve, reject) => {
+			if (!this.connected || !transport || this.ws !== transport || signal.aborted) { reject(new Error('native unavailable')); return; }
+			const id = randomUUID();
+			const finish = (error?: Error, value?: unknown) => { clearTimeout(timer); signal.removeEventListener('abort', abort); if (this.ws === transport) this.pending.delete(id); error ? reject(error) : resolve(value); };
+			const abort = () => finish(new Error('discovery cancelled'));
+			const timer = setTimeout(() => finish(new Error('native request timed out')), method === 'sessions.compact' ? 120_000 : 15_000);
+			this.pending.set(id, { resolve: value => finish(undefined, value), reject: error => finish(error), expectFinal: false, timeout: timer });
+			signal.addEventListener('abort', abort, { once: true });
+			try { transport.send(JSON.stringify({ type: 'req', id, method, params })); } catch { finish(new Error('native unavailable')); }
+		});
+	}
+
 	/** Core owns the native gateway key; the legacy binding store is not consulted by this path. */
 	createRun(input: PreparedRun): AgentRun {
 		if (!input.runId || !input.conversation || !input.signal || typeof input.message !== 'string' ||
@@ -344,7 +544,10 @@ export class OpenclawDriver implements RunDriver {
 			// submit native work whose sends would go out unassociated while claiming association.
 			!/^[0-9a-f]{64}$/.test(input.replyToken ?? ''))
 			throw new TypeError('Invalid OpenClaw prepared run');
-		let consumed = false, submitted = false, completed = false, cancelled = input.signal.aborted;
+		// No native frame exists until the exact core START receipt releases the stream.
+		const assertCurrent = () => input.conversation.assertCurrent();
+		let consumed = false, submitted = false, settled = false, cancelled = input.signal.aborted;
+		let nativeTerminal: 'cancelled' | 'ended' | undefined;
 		let session: OpenclawSession | undefined;
 		const workspace = process.platform === 'win32' ? resolve(this.workspaceDir).toLowerCase() : resolve(this.workspaceDir);
 		const onAbort = () => { void run.cancel('aborted'); };
@@ -356,20 +559,25 @@ export class OpenclawDriver implements RunDriver {
 				return execute();
 			} },
 			async cancel(reason) {
+				// Reset may rotate the session before evidence that the old native run has stopped.
+				if (reason === 'native reset settled' && submitted && !settled && nativeTerminal === undefined)
+					return { status: 'unconfirmed', reason: 'OpenClaw original native terminal not observed' };
+				if (nativeTerminal === 'cancelled') return { status: 'stopped' };
 				cancelled = true;
 				await session?.close(); // Local stream wake, NOT proof of gateway cancellation.
-				return completed || !submitted ? { status: 'stopped' } :
+				return settled || nativeTerminal !== undefined || !submitted ? { status: 'stopped' } :
 					{ status: 'unconfirmed', reason: `${reason}: OpenClaw gateway run stop not verified` };
 			},
 			async dispose() {
 				input.signal.removeEventListener('abort', onAbort);
-				if (!completed) await run.cancel('dispose');
+				if (!settled) await run.cancel('dispose');
 			},
 		};
 		const execute = async function* (this: OpenclawDriver): AsyncGenerator<AgentEvent> {
 			let held = false;
 			try {
 				if (cancelled || input.signal.aborted) { yield { type: 'cancelled', reason: 'Cancelled before submission' }; return; }
+				assertCurrent();
 				const previous = input.conversation.nativeState?.value;
 				if (previous !== undefined && (!previous || typeof previous !== 'object' ||
 					!('token' in previous) || typeof previous.token !== 'string' ||
@@ -389,17 +597,18 @@ export class OpenclawDriver implements RunDriver {
 				if (active && (active.owner !== identityId || active.prompt !== input.systemPrompt))
 					throw new Error('PROMPT_SCOPE_CONFLICT: active OpenClaw run uses another identity or prompt');
 				promptActive.set(workspace, { owner: identityId, prompt: input.systemPrompt, count: (active?.count ?? 0) + 1 }); held = true;
-				input.conversation.assertCurrent();
+				assertCurrent();
 				if (cancelled || input.signal.aborted) { yield { type: 'cancelled', reason: 'Cancelled before submission' }; return; }
 				if (!previous) {
 					if (!input.conversation.registerNative) throw new Error('OpenClaw atomic native registration unavailable');
 					await input.conversation.registerNative(token, { version: 1, value: { token, nativeRef } });
+					assertCurrent();
 				}
 				// Publish sticky ownership only after core actually owns a native history.
 				promptOwners.set(workspace, identityId);
 				await input.saveRecovery({ version: 1, value: { provider: 'openclaw', runId: input.runId,
 					nativeRef, stopProbe: 'unconfirmed' } });
-				input.conversation.assertCurrent();
+				assertCurrent();
 				if (cancelled || input.signal.aborted) { yield { type: 'cancelled', reason: 'Cancelled before submission' }; return; }
 				// A shared gateway workspace offers only a mutable AGENTS.md. Failure must block submission,
 				// not silently run under a previous identity's prompt.
@@ -410,14 +619,15 @@ export class OpenclawDriver implements RunDriver {
 					void writing.finally(() => { if (promptWrites.get(workspace) === writing) promptWrites.delete(workspace); }).catch(() => {});
 				}
 				await writing;
-				input.conversation.assertCurrent();
+				assertCurrent();
 				if (cancelled || input.signal.aborted) { yield { type: 'cancelled', reason: 'Cancelled before submission' }; return; }
-				session = new OpenclawSession((message, sink) => this.beginChat(message, nativeRef, sink, () => { submitted = true; },
+				session = new OpenclawSession((message, sink) => this.beginChat(message, nativeRef,
+					{ ...sink, confirmStopped: (wasCancelled) => { nativeTerminal = wasCancelled ? 'cancelled' : 'ended'; } }, () => { submitted = true; },
 					// #406: freeze this run's binding for the request; the accepted frame links it
 					// to the exact native runId (publish happens there — never a pre-submit guess).
 					{ token: input.replyToken!, runId: input.runId,
 						conversationId: input.conversation.id, generation: input.conversation.generation }),
-					() => input.conversation.assertCurrent());
+					assertCurrent);
 				const stream = session.send(input.message);
 				let terminal: AgentEvent | undefined;
 				for await (const event of stream) {
@@ -426,8 +636,10 @@ export class OpenclawDriver implements RunDriver {
 					else if (!terminal) yield event;
 				}
 				if (cancelled) yield { type: 'cancelled', reason: 'OpenClaw stop not confirmed' };
-				else if (terminal?.type === 'done') { completed = true; yield terminal; }
-				else yield terminal ?? { type: 'error', message: 'UNEXPECTED_EOF: OpenClaw gateway did not confirm completion' };
+				else {
+					settled = terminal?.type === 'done' || (terminal?.type === 'cancelled' && terminal.nativeTerminalConfirmed === true);
+					yield terminal ?? { type: 'error', message: 'UNEXPECTED_EOF: OpenClaw gateway did not confirm completion' };
+				}
 			} catch (error) {
 				yield { type: 'error', message: errMsg(error) };
 			} finally {
@@ -437,7 +649,7 @@ export class OpenclawDriver implements RunDriver {
 					if (active.count === 1) promptActive.delete(workspace);
 					else promptActive.set(workspace, { ...active, count: active.count - 1 });
 				}
-				if (!completed) void session?.close();
+				if (!settled) void session?.close();
 			}
 		}.bind(this);
 		return run;
@@ -466,6 +678,18 @@ export class OpenclawDriver implements RunDriver {
 		this.flushPendingErrors(new Error('driver disconnected'));
 		this.ws?.close();
 		this.ws = null;
+		if (!this.runBindOwners.size) return;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await Promise.race([
+				Promise.all([...this.runBindOwners.values()].map(({ io }) => io)),
+				new Promise<never>((_, reject) => {
+					timer = setTimeout(() => reject(new DriverDisconnectIncompleteError('OpenClaw run binding cleanup still pending')), 2_000);
+				}),
+			]);
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	get isConnected(): boolean {
@@ -479,7 +703,8 @@ export class OpenclawDriver implements RunDriver {
 	 */
 	private beginChat(message: string, sessionKey: string, sink: ChatSink, onSubmit?: () => void,
 		runBind?: { token: string; runId: string; conversationId: string; generation: number }): void {
-		if (!this.connected || !this.ws) {
+		const transport = this.ws;
+		if (!this.connected || !transport) {
 			sink.push({ type: 'error', message: 'openclaw gateway not connected' });
 			sink.finish();
 			return;
@@ -505,15 +730,36 @@ export class OpenclawDriver implements RunDriver {
 			params,
 		};
 
-		// 注册 pending request，expectFinal=true（先 accepted 再最终 response）
+		// Only the pinned gateway contract ties agent.runId to the caller's idempotency key.
+		const pinned = this.negotiatedProtocol === 4 && this.gatewayVersion === '2026.6.5';
+		const terminal = (res: ResponseFrame) => {
+			const chat = this.findChatByRequestId(requestId), payload = res.payload;
+			if (!chat || chat.done) return;
+			const own = payload?.runId === idempotencyKey;
+			const refused = res.ok === false && !this.requestToRunId.get(requestId) && !payload &&
+				res.error?.code === 'INVALID_REQUEST' && res.error.message === 'send blocked by session policy';
+			const cancelled = own && res.ok === true && payload?.status === 'timeout' && payload.summary === 'aborted';
+			const success = own && res.ok === true && payload?.status === 'ok' && payload.summary === 'completed';
+			const failed = own && res.ok === false && payload?.status === 'error' && res.error?.code === 'UNAVAILABLE';
+			if (!refused && !cancelled && !success && !failed) return; // still allow the exact lifecycle stream to settle it
+			chat.done = true;
+			sink.confirmStopped?.(cancelled);
+			sink.push(cancelled ? { type: 'cancelled', reason: 'OpenClaw run cancelled', nativeTerminalConfirmed: true }
+				: success ? { type: 'done', durationMs: Date.now() - chat.startTime }
+					: { type: 'error', message: 'OpenClaw native run failed' });
+			sink.finish();
+			this.cleanupChat(requestId);
+		};
+		// Legacy gateways without the pinned contract still settle via their lifecycle event.
 		this.pending.set(requestId, {
-			resolve: () => {},  // response frame 不驱动完成，由 lifecycle event 驱动
-			reject: (err) => {
-				// 只在连接断开等异常时触发
+			resolve: () => {},
+			...(pinned ? { pinnedAgent: { runId: idempotencyKey, finish: terminal } } : {}),
+			reject: () => {
+				// This request was already handed to the transport; a local loss is not a refusal.
 				const chat = this.findChatByRequestId(requestId);
 				if (chat && !chat.done) {
 					chat.done = true;
-					chat.sink.push({ type: 'error', message: errMsg(err) });
+					chat.sink.push({ type: 'error', message: 'NATIVE_OUTCOME_UNKNOWN: OpenClaw transport lost after submission' });
 					chat.sink.finish();
 					this.cleanupChat(requestId);
 				}
@@ -534,10 +780,10 @@ export class OpenclawDriver implements RunDriver {
 		// The frame may start native work synchronously. A local not-connected error above
 		// never marks submission; a send failure after this point has unknown delivery.
 		onSubmit?.();
-		try { this.ws.send(JSON.stringify(frame)); }
-		catch (error) {
+		try { transport.send(JSON.stringify(frame)); }
+		catch {
 			chat.done = true;
-			sink.push({ type: 'error', message: errMsg(error) });
+			sink.push({ type: 'error', message: 'NATIVE_OUTCOME_UNKNOWN: OpenClaw send did not confirm delivery' });
 			sink.finish();
 			this.cleanupChat(requestId);
 		}
@@ -552,6 +798,7 @@ export class OpenclawDriver implements RunDriver {
 		this.ws = ws;
 
 		ws.on('open', () => {
+			if (this.ws !== ws || this.closed) return;
 			console.log('[openclaw] WebSocket opened, waiting for connect challenge...');
 			this.connectNonce = null;
 			this.connectSent = false;
@@ -561,6 +808,7 @@ export class OpenclawDriver implements RunDriver {
 			this.connId = null;
 			// 设置 challenge 超时
 			this.connectTimer = setTimeout(() => {
+				if (this.ws !== ws || this.closed) return;
 				if (!this.connectSent) {
 					console.error('[openclaw] Connect challenge timeout');
 					ws.close(1008, 'connect challenge timeout');
@@ -569,10 +817,12 @@ export class OpenclawDriver implements RunDriver {
 		});
 
 		ws.on('message', (data) => {
+			if (this.ws !== ws || this.closed) return;
 			this.handleMessage(data.toString());
 		});
 
 		ws.on('close', (code, reason) => {
+			if (this.ws !== ws) return;
 			const reasonText = reason.toString();
 			console.log(`[openclaw] Disconnected: code=${code}, reason=${reasonText}`);
 			this.connected = false;
@@ -585,6 +835,7 @@ export class OpenclawDriver implements RunDriver {
 		});
 
 		ws.on('error', (err) => {
+			if (this.ws !== ws || this.closed) return;
 			console.error('[openclaw] WebSocket error:', err.message);
 			if (!this.connectSent && this.connectReject) {
 				this.connectReject(err instanceof Error ? err : new Error(String(err)));
@@ -653,6 +904,13 @@ export class OpenclawDriver implements RunDriver {
 
 		const payload = res.payload;
 		const status = payload?.status as string | undefined;
+		if (pending.pinnedAgent) {
+			if (res.ok === true && status === 'accepted') {
+				if (payload?.runId === pending.pinnedAgent.runId && !this.requestToRunId.get(res.id))
+					this.linkRunIdToRequest(res.id, pending.pinnedAgent.runId);
+			} else pending.pinnedAgent.finish(res);
+			return;
+		}
 
 		// accepted → agent 请求已接受，继续等待最终 response
 		if (pending.expectFinal && status === 'accepted') {
@@ -674,7 +932,8 @@ export class OpenclawDriver implements RunDriver {
 			pending.resolve(payload);
 		} else {
 			const errMsg = res.error?.message || 'unknown gateway error';
-			pending.reject(new Error(`[${res.error?.code || 'UNKNOWN'}] ${errMsg}`));
+			const code = typeof res.error?.code === 'string' && res.error.code ? res.error.code : 'UNKNOWN';
+			pending.reject(new GatewayResponseError(code, errMsg));
 		}
 	}
 
@@ -705,10 +964,14 @@ export class OpenclawDriver implements RunDriver {
 		// lifecycle 流 → thinking end (REQ-004)
 		if (evt.stream === 'lifecycle' && !chat.done) {
 			const phase = evt.data.phase as string | undefined;
+			const wasCancelled = phase === 'end' && evt.data.status === 'cancelled' && evt.data.aborted === true;
+			// Only the correlated native lifecycle proves stop; cleanup/local close never does.
+			if (phase === 'end' || phase === 'error') chat.sink.confirmStopped?.(wasCancelled);
 			if (phase === 'end') {
 				chat.done = true;
-				const durationMs = Date.now() - chat.startTime;
-				chat.sink.push({ type: 'done', durationMs });
+				chat.sink.push(wasCancelled
+					? { type: 'cancelled', reason: 'OpenClaw run cancelled', nativeTerminalConfirmed: true }
+					: { type: 'done', durationMs: Date.now() - chat.startTime });
 				chat.sink.finish();
 				// P1-2 假设：openclaw 在 lifecycle phase==='end' 之前已投递本 run 内所有 tool 流
 				// 事件（end 语义即"run 已完成"，按协议先于它的 tool result 都应已处理）。此处同步
@@ -718,7 +981,7 @@ export class OpenclawDriver implements RunDriver {
 				this.cleanupChatByRunId(evt.runId);
 			} else if (phase === 'error') {
 				chat.done = true;
-				chat.sink.push({ type: 'error', message: (evt.data.error as string) || 'agent run failed' });
+				chat.sink.push({ type: 'error', message: 'OpenClaw native run failed' });
 				chat.sink.finish();
 				this.cleanupChatByRunId(evt.runId);
 			}
@@ -729,6 +992,7 @@ export class OpenclawDriver implements RunDriver {
 
 	private sendConnect(): void {
 		if (this.connectSent || !this.ws || !this.connectNonce) return;
+		const ws = this.ws;
 		this.connectSent = true;
 
 		if (this.connectTimer) {
@@ -798,19 +1062,21 @@ export class OpenclawDriver implements RunDriver {
 			params,
 		};
 
-		this.ws.send(JSON.stringify(frame));
+		ws.send(JSON.stringify(frame));
 
 		// 等待 hello-ok response
 		const connectPromise = new Promise<void>((resolve, reject) => {
 			const timeout = setTimeout(() => {
-				this.pending.delete(requestId);
+				if (this.ws === ws) this.pending.delete(requestId);
 				reject(new Error('connect handshake timeout'));
 			}, 10000);
 
 			this.pending.set(requestId, {
 				resolve: (payload) => {
 					clearTimeout(timeout);
+					if (this.ws !== ws || this.closed) { reject(new Error('obsolete connect response')); return; }
 					const parsed = parseHelloOk(payload);
+					this.gatewayVersion = parsed.version;
 					if (parsed.ok) {
 						if (typeof parsed.protocol === 'number') {
 							this.negotiatedProtocol = parsed.protocol;
@@ -827,6 +1093,8 @@ export class OpenclawDriver implements RunDriver {
 						);
 					}
 					this.connected = true;
+					this.controlConnection = { ws, connectionId: requestId,
+						admin: parsed.authRole === 'operator' && parsed.authScopes?.includes('operator.admin') === true };
 					this.reconnectDelay = 1000;
 					this.lastTick = Date.now();
 					this.startTickWatch();
@@ -843,6 +1111,7 @@ export class OpenclawDriver implements RunDriver {
 
 		connectPromise
 			.then(() => {
+				if (this.ws !== ws || this.closed) return;
 				if (this.connectResolve) {
 					this.connectResolve();
 					this.connectResolve = null;
@@ -850,6 +1119,7 @@ export class OpenclawDriver implements RunDriver {
 				}
 			})
 			.catch((err) => {
+				if (this.ws !== ws || this.closed) return;
 				console.error('[openclaw] Connect handshake failed:', err.message);
 				if (this.connectReject) {
 					this.connectReject(err instanceof Error ? err : new Error(String(err)));
@@ -868,13 +1138,17 @@ export class OpenclawDriver implements RunDriver {
 		// binding now (first exact moment it exists). Publish failure fails this run loudly:
 		// a turn that cannot prove its binding must never run native work unassociated.
 		const bind = this.pendingRunBinds.get(requestId);
-		this.pendingRunBinds.delete(requestId);
-		if (bind) {
+		if (bind && !bind.nativeRunId) {
+			bind.nativeRunId = runId;
 			const dir = this.runBindDir ?? defaultOpenclawRunBindDir();
-			this.runBindOwners.set(runId, bind.runId);
-			writeOpenclawRunBindFile(dir, runId, { token: bind.token, runId: bind.runId,
-				conversationId: bind.conversationId, generation: bind.generation, createdAt: Date.now() })
-				.catch((error) => {
+			const prior = this.runBindOwners.get(runId)?.io ?? Promise.resolve();
+			const owner = { runId: bind.runId, io: prior, retiring: false };
+			owner.io = prior.then(() => {
+				if (this.runBindOwners.get(runId) !== owner || owner.retiring) return;
+				return writeOpenclawRunBindFile(dir, runId, { token: bind.token, runId: bind.runId,
+					conversationId: bind.conversationId, generation: bind.generation, createdAt: Date.now() });
+			}).catch((error) => {
+					if (this.runBindOwners.get(runId) !== owner || owner.retiring || this.pendingRunBinds.get(requestId) !== bind || (bind.transport && bind.transport !== this.ws)) return;
 					const chat = this.findChatByRequestId(requestId);
 					if (chat && !chat.done) {
 						chat.done = true;
@@ -883,6 +1157,7 @@ export class OpenclawDriver implements RunDriver {
 					}
 					this.cleanupChat(requestId);
 				});
+			this.runBindOwners.set(runId, owner);
 		}
 		const chat = this.activeChats.get(`req:${requestId}`);
 		if (chat) {
@@ -966,6 +1241,7 @@ export class OpenclawDriver implements RunDriver {
 				if (reqChat?.timeout) clearTimeout(reqChat.timeout);
 				this.activeChats.delete(`req:${reqId}`);
 				this.requestToRunId.delete(reqId);
+				this.pendingRunBinds.delete(reqId);
 				this.pending.delete(reqId);
 				break;
 			}
@@ -979,10 +1255,14 @@ export class OpenclawDriver implements RunDriver {
 	 */
 	private withdrawRunBind(nativeRunId: string): void {
 		const owner = this.runBindOwners.get(nativeRunId);
-		this.runBindOwners.delete(nativeRunId);
-		if (!nativeRunId) return;
+		if (!owner || owner.retiring) return;
+		owner.retiring = true;
 		const dir = this.runBindDir ?? defaultOpenclawRunBindDir();
-		void removeOpenclawRunBindFile(dir, nativeRunId, owner).catch(() => {});
+		// A terminal frame may beat the atomic rename. Withdraw only after this owner's publication settles.
+		owner.io = owner.io.then(() => removeOpenclawRunBindFile(dir, nativeRunId, owner.runId))
+			.catch(() => {}).then(() => {
+				if (this.runBindOwners.get(nativeRunId) === owner) this.runBindOwners.delete(nativeRunId);
+			});
 	}
 
 	// ─── Reconnect & heartbeat ───
@@ -1044,11 +1324,7 @@ export class OpenclawDriver implements RunDriver {
 		this.requestToRunId.clear();
 		// #406: disconnect/Error-shutdown also withdraws every published binding (guarded by
 		// owner, best-effort) — a leftover file only ever carries a verified-or-rejected token.
-		for (const [nativeRunId, owner] of this.runBindOwners) {
-			const dir = this.runBindDir ?? defaultOpenclawRunBindDir();
-			void removeOpenclawRunBindFile(dir, nativeRunId, owner).catch(() => {});
-		}
-		this.runBindOwners.clear();
+		for (const nativeRunId of this.runBindOwners.keys()) this.withdrawRunBind(nativeRunId);
 		this.pendingRunBinds.clear();
 		this.earlyEvents.clear();
 		this.earlyOverflow.clear();

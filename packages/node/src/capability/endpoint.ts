@@ -2,7 +2,7 @@ import { createServer, type Server } from 'node:http';
 import { createConnection } from 'node:net';
 import { createHash, randomUUID } from 'node:crypto';
 import { readJsonBody } from '../util/http-body.js';
-import { unlinkSync, existsSync, mkdirSync, chmodSync, openSync, writeSync, closeSync, readFileSync, lstatSync } from 'node:fs';
+import { unlinkSync, existsSync, mkdirSync, chmodSync, openSync, writeFileSync, closeSync, readFileSync, lstatSync, fstatSync, fsyncSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
 import { AICHAT_HOME } from '../config.js';
@@ -11,11 +11,12 @@ import { HulaApiRejectedError, type HulaApiClient } from '../api/hula-api.js';
 import { parseSessionKey } from './session-key.js';
 
 /** The resolve() result: the bound identity+room + the per-identity api client (REQ-029: opaque strings). */
-type Resolved = { aiclawUid: string; roomId: string; apiClient: HulaApiClient };
+type Resolved = { aiclawUid: string; roomId: string; apiClient: HulaApiClient; replyBindingRequired?: boolean;
+	adapterInstanceId?: string; conversationId?: string; generation?: number };
 export type ContextCandidate = { key: string } | { provider: string; nativeId: string; runtimeScope?: string };
 export type ResolvedCandidate = Resolved & { conversationId: string; generation: number };
 /** #404: core-verified single-round reply target; endpoint compares it against the resolved binding. */
-export type ResolvedReplyBinding = { token: string; runId: string; conversationId: string; serverNamespace: string; generation: number; thinkingId: string };
+export type ResolvedReplyBinding = { token: string; runId: string; conversationId: string; serverNamespace: string; generation: number; thinkingId: string; authorizationEpoch?: string };
 
 export interface CapabilityEndpointDeps {
 	registry: CapabilityRegistry;
@@ -25,6 +26,8 @@ export interface CapabilityEndpointDeps {
 	resolveCandidate?: (candidate: ContextCandidate) => ResolvedCandidate | undefined;
 	/** #404: core-owned reply-binding verification for V3 run-bound sends; absent verifier fails closed. */
 	resolveReplyBinding?: (token: string) => ResolvedReplyBinding | undefined;
+	/** Exact-token-only retired-generation settlement; never general alias resolution. */
+	resolveReplyContext?: (token: string, candidates: readonly ContextCandidate[]) => ResolvedCandidate | undefined;
 	/** All endpoints using the same AICHAT_HOME share one writer lock, even with different socket overrides. */
 	lockHome?: string;
 	/** Namespaces request IDs to this configured server, not another backend. */
@@ -60,6 +63,8 @@ export interface CapabilityResponse {
 
 /** Loopback addresses node:http reports for local connections. */
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const CC_WRITER_MARKER = 'cc-writer-armed.lock';
+type OwnedWriterFile = { path: string; token: string; dev: bigint; ino: bigint };
 
 /**
  * REQ-010 S1 — node-local capability endpoint (Flow2).
@@ -71,11 +76,14 @@ const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
  * Anti-spoofing: the room/identity are taken ONLY from `resolve(sessionKey)` — never from the
  * request args. The agent's CLI carries only its session id, never room/identity.
  */
+class InactiveReplyError extends CapabilityRejectedError {}
+
 export class CapabilityEndpoint {
 	private readonly registry: CapabilityRegistry;
 	private readonly resolve: (sessionKey: string) => Resolved | undefined;
 	private readonly resolveCandidate?: (candidate: ContextCandidate) => ResolvedCandidate | undefined;
 	private readonly resolveReplyBinding?: (token: string) => ResolvedReplyBinding | undefined;
+	private readonly resolveReplyContext?: CapabilityEndpointDeps['resolveReplyContext'];
 	/** In-flight writes remain registered until resolution, even when completed receipts reach the cap. */
 	private readonly inFlight = new Map<string, { fingerprint: string; result: Promise<CapabilityResponse> }>();
 	private readonly completed = new Map<string, { fingerprint: string; result: CapabilityResponse }>();
@@ -96,14 +104,15 @@ export class CapabilityEndpoint {
 	private server: Server | null = null;
 	private socketPath: string | null = null;
 	private socketIdentity: { dev: number; ino: number } | null = null;
-	private lockPath: string | null = null;
-	private lockToken: string | null = null;
+	private writerLock: OwnedWriterFile | null = null;
+	private ccWriterMarker: OwnedWriterFile | null = null;
 
 	constructor(deps: CapabilityEndpointDeps) {
 		this.registry = deps.registry;
 		this.resolve = deps.resolve;
 		this.resolveCandidate = deps.resolveCandidate;
 		this.resolveReplyBinding = deps.resolveReplyBinding;
+		this.resolveReplyContext = deps.resolveReplyContext;
 		this.serverNamespace = deps.serverNamespace ?? '';
 		this.lockHome = deps.lockHome;
 		this.maxWriteIds = deps.maxWriteIds ?? 100_000;
@@ -114,7 +123,7 @@ export class CapabilityEndpoint {
 		this.platform = deps.platform ?? process.platform;
 	}
 
-	async handle(req: { body: unknown; remoteAddress?: string }): Promise<CapabilityResponse> {
+	async handle(req: { body: unknown; remoteAddress?: string }, isHostReplyActive?: () => boolean): Promise<CapabilityResponse> {
 		// Non-local guard (defense-in-depth; a unix socket reports remoteAddress undefined → allowed).
 		if (req.remoteAddress !== undefined && !LOOPBACK.has(req.remoteAddress)) {
 			return { status: 403, json: { ok: false, code: 'FORBIDDEN', error: 'forbidden: non-local connection', retryable: false } };
@@ -146,7 +155,15 @@ export class CapabilityEndpoint {
 		}
 		let resolved: Resolved | undefined;
 		let generation: number | undefined;
-		if (parsed.contexts) {
+		let exactReply: ResolvedCandidate | undefined;
+		if (parsed.command === 'send-message' && parsed.runBinding && parsed.contexts) {
+			try { exactReply = this.resolveReplyContext?.(parsed.runBinding, parsed.contexts); } catch { /* fail closed below */ }
+		}
+		if (isHostReplyActive && (!exactReply || !isHostReplyActive()))
+			return { status: 403, json: { ok: false, code: 'FORBIDDEN', error: 'inactive host reply', retryable: false } };
+		if (exactReply) {
+			resolved = exactReply; generation = exactReply.generation;
+		} else if (parsed.contexts) {
 			let first: ResolvedCandidate | undefined;
 			for (const candidate of parsed.contexts) {
 				let current: ResolvedCandidate | undefined;
@@ -170,6 +187,14 @@ export class CapabilityEndpoint {
 			console.log(`[capability] ${sanitizeLogField(parsed.command, 64)} ${logKey} → (unresolved) err=unknown session`);
 			return { status: 404, json: { ok: false, code: parsed.sessionKey ? 'CONTEXT_REVOKED' : 'UNKNOWN_CONTEXT', error: 'unknown session', retryable: false } };
 		}
+		// Persistent Codex shells and OpenClaw after a native reset cannot downgrade
+		// to an unassociated V1/V2 send. The provider and sticky flag are core-owned.
+		// Fence an exact V3 reply even before the first reset: it may become detached during the receipt probe.
+		const openclawSend = parsed.command === 'send-message' && resolved.adapterInstanceId === 'openclaw';
+		const openclawReply = openclawSend && (exactReply !== undefined || resolved.replyBindingRequired === true);
+		const openclawUnbound = openclawSend && parsed.runBinding === undefined;
+		if (parsed.command === 'send-message' && resolved.replyBindingRequired && parsed.runBinding === undefined)
+			return { status: 403, json: { ok: false, code: 'RUN_BINDING_REQUIRED', error: 'exact native turn reply binding required', retryable: false } };
 		// #404: a run-bound (V3) send must present a live core-verified binding for the SAME
 		// conversation+generation the contexts resolved to. Anything else — unknown, forged,
 		// expired, stale-generation, unfixed, cross-namespace, or inconsistent with the resolved
@@ -177,6 +202,7 @@ export class CapabilityEndpoint {
 		// and never silently downgraded to an unassociated legacy send.
 		let replyThinkingId: string | undefined;
 		let replyRunId: string | undefined;
+		let replyEpoch: string | undefined;
 		if (parsed.runBinding !== undefined) {
 			if (!parsed.contexts) {
 				return { status: 400, json: { ok: false, code: 'INVALID_ARGUMENT', error: 'run binding requires version 3 contexts', retryable: false } };
@@ -188,6 +214,7 @@ export class CapabilityEndpoint {
 			try { verified = this.resolveReplyBinding(parsed.runBinding); } catch { /* broken index must fail closed */ }
 			const boundConversation = resolved as ResolvedCandidate;
 			if (!verified || !verified.thinkingId || !boundConversation.conversationId ||
+				(openclawReply && (!exactReply || verified.token !== parsed.runBinding)) ||
 				verified.conversationId !== boundConversation.conversationId ||
 				verified.generation !== generation || verified.serverNamespace !== this.serverNamespace) {
 				console.log(`[capability] ${sanitizeLogField(parsed.command, 64)} ${logKey} → (uid=${resolved.aiclawUid}, room=${resolved.roomId}) err=run binding rejected`);
@@ -195,6 +222,9 @@ export class CapabilityEndpoint {
 			}
 			replyThinkingId = verified.thinkingId;
 			replyRunId = verified.runId;
+			// Detached OpenClaw lookup already requires a frozen epoch. A current DM may
+			// legitimately have none; never substitute a caller-supplied or fresh epoch.
+			if (isHostReplyActive || openclawReply) replyEpoch = verified.authorizationEpoch;
 		}
 		if (parsed.command === 'send-message' && this.isPaused?.(resolved.aiclawUid, resolved.roomId)) {
 			return { status: 409, json: { ok: false, code: 'RUN_STOP_UNCONFIRMED', error: 'conversation execution paused pending stop confirmation', retryable: true } };
@@ -210,6 +240,9 @@ export class CapabilityEndpoint {
 		}
 
 		const roomKey = JSON.stringify([this.serverNamespace, resolved.aiclawUid, resolved.roomId]);
+		const sameTarget = (target: Resolved | undefined): target is Resolved => target !== undefined &&
+			target.conversationId === resolved.conversationId && target.generation === resolved.generation &&
+			target.apiClient === resolved.apiClient && target.roomId === resolved.roomId && target.aiclawUid === resolved.aiclawUid;
 		const ctx: CapabilityContext = {
 			aiclawUid: resolved.aiclawUid,
 			roomId: resolved.roomId,
@@ -218,6 +251,29 @@ export class CapabilityEndpoint {
 			...(parsed.command === 'send-message' ? { generation: generation ?? this.roomGeneration.get(roomKey) ?? 0 } : {}),
 			// #404: core-verified single-round target only; never populated from capability args.
 			...(parsed.command === 'send-message' && replyThinkingId !== undefined ? { replyThinkingId } : {}),
+			...(isHostReplyActive || openclawReply || openclawUnbound ? { replyAuthorizationEpoch: replyEpoch, assertReplyActive: (retry) => {
+				try {
+					if (openclawUnbound) {
+						// Native reset reuses the alias; a pre-reset V1/V2 send has no lease to settle on the old generation.
+						const unchanged = (target: Resolved | undefined) => sameTarget(target) && target.adapterInstanceId === 'openclaw' && !target.replyBindingRequired;
+						if (resolved.conversationId && resolved.generation && Number.isSafeInteger(resolved.generation) && resolved.generation > 0 &&
+							!this.isPaused?.(resolved.aiclawUid, resolved.roomId) && (parsed.contexts
+								? parsed.contexts.every((candidate) => unchanged(this.resolveCandidate?.(candidate)))
+								: unchanged(this.resolve(parsed.sessionKey!)))) return;
+					} else {
+						const current = this.resolveReplyBinding?.(parsed.runBinding!);
+						const target = this.resolveReplyContext?.(parsed.runBinding!, parsed.contexts!);
+						if ((!isHostReplyActive || isHostReplyActive()) && current?.runId === replyRunId && current?.thinkingId === replyThinkingId &&
+							current?.conversationId === exactReply?.conversationId && current?.generation === generation &&
+							current?.serverNamespace === this.serverNamespace && current?.authorizationEpoch === replyEpoch && sameTarget(target) &&
+							!this.isPaused?.(resolved.aiclawUid, resolved.roomId) &&
+							(!openclawReply || (current?.token === parsed.runBinding && target.adapterInstanceId === 'openclaw' &&
+								(!resolved.replyBindingRequired || target.replyBindingRequired)))) return;
+					}
+				} catch { /* failed lookups cannot permit a write */ }
+				if (openclawSend && (retry || oldUnknown)) throw new Error('reply became inactive after a possible write');
+				throw new InactiveReplyError('inactive reply target');
+			} } : {}),
 			...(parsed.command === 'reset-session' ? { resetBearer: JSON.stringify(parsed.sessionKey ?? parsed.contexts) } : {}),
 		};
 		const write = parsed.command === 'send-message' || parsed.command === 'reset-session';
@@ -235,6 +291,7 @@ export class CapabilityEndpoint {
 			typeof parsed.args.content === 'string' ? parsed.args.content : null,
 			...(parsed.command === 'send-message' && replyRunId !== undefined && replyThinkingId !== undefined
 				? [replyRunId, replyThinkingId] : []),
+			...(openclawReply && replyEpoch !== undefined ? [replyEpoch] : []),
 		])).digest('hex') : '';
 		const oldUnknown = this.unknown.get(key);
 		if (write) {
@@ -290,6 +347,7 @@ export class CapabilityEndpoint {
 				// An upstream error may contain a bearer. Log only the stable class, never its raw message.
 				const code = err instanceof HulaApiRejectedError ? err.code
 					: err instanceof ReceiptProbeError ? 'UPSTREAM_FAILED'
+					: err instanceof InactiveReplyError ? 'FORBIDDEN'
 					: err instanceof CapabilityRejectedError ? 'IDENTITY_UNAVAILABLE'
 					: err instanceof CapabilityPersistenceError ? 'PERSISTENCE_FAILED'
 					: write ? 'DELIVERY_UNKNOWN' : 'UPSTREAM_FAILED';
@@ -332,16 +390,19 @@ export class CapabilityEndpoint {
 	}
 
 	/** Wire node:http over a UNIX domain socket (or named pipe on win32) → handle(). */
-	async listen(socketPath: string): Promise<void> {
-		if (this.server || this.lockToken) throw new Error('capability endpoint already listening');
+	async listen(socketPath: string, options?: { armCcWriter: true }): Promise<void> {
+		if (this.server || this.writerLock) throw new Error('capability endpoint already listening');
+		const home = this.lockHome;
+		if (options?.armCcWriter && !home) throw new Error('CC writer interlock requires a state home');
 		prepareSocketPath(socketPath, this.platform);
 		// Exclusive creation serializes startup across node processes, including the stale-socket probe.
 		// An unambiguous dead owner can be reclaimed; unknown liveness fails closed.
-		if (this.lockHome) {
-			mkdirSync(this.lockHome, { recursive: true, mode: 0o700 });
-			if (this.platform !== 'win32') chmodSync(this.lockHome, 0o700);
+		if (home) {
+			assertNoCcWriterHold(home);
+			mkdirSync(home, { recursive: true, mode: 0o700 });
+			if (this.platform !== 'win32') chmodSync(home, 0o700);
 		}
-		const lockPath = this.lockHome ? join(this.lockHome, 'conversation-writer.lock') : this.platform === 'win32'
+		const lockPath = home ? join(home, 'conversation-writer.lock') : this.platform === 'win32'
 			? join(tmpdir(), `aichat-capability-${createHash('sha256').update(socketPath).digest('hex')}.lock`)
 			: `${socketPath}.lock`;
 		const token = `${process.pid}:${randomUUID()}`;
@@ -350,13 +411,13 @@ export class CapabilityEndpoint {
 			fd = openSync(lockPath, 'wx', 0o600);
 		} catch (err) {
 			if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-			await reclaimDeadLock(lockPath, socketPath);
+			await reclaimDeadLock(lockPath, socketPath, home);
 			fd = openSync(lockPath, 'wx', 0o600);
 		}
-		try { writeSync(fd, token); } finally { closeSync(fd); }
-		this.lockPath = lockPath;
-		this.lockToken = token;
+		this.writerLock = finishWriterFile(fd, lockPath, token, false);
 		try {
+			// A second check under the primary lease covers acquisition/reclaim races, regardless of socket or registry.
+			if (home) assertNoCcWriterHold(home);
 			if (this.platform !== 'win32' && existsSync(socketPath)) {
 				const old = lstatSync(socketPath);
 				if (!old.isSocket()) throw new Error('capability socket path is not a socket');
@@ -394,13 +455,27 @@ export class CapabilityEndpoint {
 				const stat = lstatSync(socketPath);
 				this.socketIdentity = { dev: stat.dev, ino: stat.ino };
 			}
+			// Socket setup awaited I/O; do not admit writers if either home guard changed in the meantime.
+			if (!ownsWriterFile(this.writerLock)) throw new Error('writer lease changed during startup');
+			if (home) assertNoCcWriterHold(home);
+			if (options?.armCcWriter && home) {
+				// Pre-arm before returning to the daemon. A PID lock alone cannot survive an unclean CC exit.
+				const markerPath = join(home, CC_WRITER_MARKER);
+				const marker = finishWriterFile(openSync(markerPath, 'wx', 0o600), markerPath, token, true);
+				if (this.platform !== 'win32') {
+					const dir = openSync(home, 'r');
+					try { fsyncSync(dir); } finally { closeSync(dir); }
+				}
+				if (!ownsWriterFile(marker) || !ownsWriterFile(this.writerLock)) throw new Error('writer lease changed during CC arming');
+				this.ccWriterMarker = marker;
+			}
 		} catch (err) {
 			await this.close();
 			throw err;
 		}
 	}
 
-	async close(): Promise<void> {
+	async close(options?: { ccWritersStopped: true }): Promise<void> {
 		const server = this.server;
 		this.server = null;
 		if (server?.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -412,17 +487,43 @@ export class CapabilityEndpoint {
 		}
 		this.socketPath = null;
 		this.socketIdentity = null;
-		if (this.lockPath && this.lockToken) {
-			try { if (readFileSync(this.lockPath, 'utf8') === this.lockToken) unlinkSync(this.lockPath); }
-			catch { /* ownership changed or already removed */ }
+		const marker = this.ccWriterMarker;
+		const lock = this.writerLock;
+		this.ccWriterMarker = null;
+		this.writerLock = null;
+		if (marker) {
+			if (!options?.ccWritersStopped) return; // No late write, PID inference or auto cleanup on uncertainty.
+			if (!ownsWriterFile(marker)) throw new Error('CC writer marker changed; refusing cleanup');
+			unlinkSync(marker.path);
 		}
-		this.lockPath = null;
-		this.lockToken = null;
+		try { if (lock && ownsWriterFile(lock)) unlinkSync(lock.path); }
+		catch { /* ownership changed or already removed */ }
 	}
 }
 
+/** Both daemon and offline writers fail closed on any marker in the state home, even stale or malformed. */
+export function assertNoCcWriterHold(home: string): void {
+	if (lstatSync(join(home, CC_WRITER_MARKER), { throwIfNoEntry: false })) {
+		throw new Error('CC cleanup unconfirmed; writer locked until operator verifies native process exit');
+	}
+}
+
+function finishWriterFile(fd: number, path: string, token: string, durable: boolean): OwnedWriterFile {
+	try {
+		const { dev, ino } = fstatSync(fd, { bigint: true });
+		writeFileSync(fd, token);
+		if (durable) fsyncSync(fd);
+		return { path, token, dev, ino };
+	} finally { closeSync(fd); }
+}
+
+function ownsWriterFile(file: OwnedWriterFile): boolean {
+	const stat = lstatSync(file.path, { bigint: true, throwIfNoEntry: false });
+	return !!stat?.isFile() && stat.dev === file.dev && stat.ino === file.ino && readFileSync(file.path, 'utf8') === file.token;
+}
+
 /** Never reclaim a live/unknown writer's lock. A dead PID plus a non-listening endpoint is required. */
-async function reclaimDeadLock(lockPath: string, socketPath: string): Promise<void> {
+async function reclaimDeadLock(lockPath: string, socketPath: string, home?: string): Promise<void> {
 	const old = lstatSync(lockPath);
 	const value = readFileSync(lockPath, 'utf8');
 	const match = /^(\d+):[0-9a-f-]+$/.exec(value);
@@ -442,6 +543,7 @@ async function reclaimDeadLock(lockPath: string, socketPath: string): Promise<vo
 	const current = lstatSync(lockPath);
 	if (old.dev !== current.dev || old.ino !== current.ino || readFileSync(lockPath, 'utf8') !== value)
 		throw new Error('capability lock changed during recovery');
+	if (home) assertNoCcWriterHold(home);
 	unlinkSync(lockPath);
 }
 
