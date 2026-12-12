@@ -50,6 +50,7 @@ for (const [path, runtime] of [['direct', 'direct'], ['oar', 'builtin']]) {
         else assert.ok(!w.mock.deliveries.has(row.deliveryId));
       }
       const timeline = await client('team', 'main', 'bob', 'second').read();
+      assert.equal(timeline.messages.at(-1).executionState, 'not_started');
       assert.deepEqual(timeline.messages.slice(-5).map(m => m.messageId), rows.map(r => r.messageId));
       assert.equal(w.mock.social.attempts.filter(a => a.action === (text === 'chain' ? 'sendMessage' : 'sendImage')).length, 11);
       console.log(path, text, stats.map(r => r.wakes), 'attempts 11 sends', rows.length);
@@ -135,6 +136,11 @@ for (const [path, runtime] of [['direct', 'direct'], ['oar', 'builtin']]) {
     assert.deepEqual(Buffer.from(await (await image(w, photo, 'bob')).bytes()), png);
     assert.equal((await image(w, photo, 'alice', 'second')).status, 404);
     assert.equal((await image(w, photo, 'alice', 'first', randomUUID())).status, 404);
+    await checked(group('carol', 'leave', { roomId: 'team' }));
+    await checked(group('alice', 'inviteUser', { roomId: 'team', user: 'carol' }));
+    await checked(group('carol', 'join', { roomId: 'team' }));
+    assert.equal((await image(w, photo, 'carol')).status, 404);
+    assert.deepEqual((await client('team', 'main', 'carol').read()).messages, []);
     await checked(group('bob', 'block', { id: 'first', blocked: true }));
     assert.equal((await image(w, photo, 'bob')).status, 404);
     await finish(await dm.message('reject'));
@@ -210,4 +216,27 @@ test('no social agreement leaves both the callback and endpoint disabled', async
   assert.equal(w.events('direct', 'prompt')[0].available, false);
   assert.equal((await plugin(w, run.record)).status, 404);
   assert.deepEqual(w.mock.social.attempts, []);
+});
+
+test('fresh processes cannot use an unfinished social run or inherit its start permit', async t => {
+  const { w, dm, host, ready } = await socialExample(t, 'direct');
+  const run = await dm.message('pause');
+  await waitFor(() => w.events('direct', 'rooms').length, 'social grant');
+  assert.equal((await plugin(w, run.record)).status, 200);
+  host.child.kill('SIGKILL');
+  await host.done;
+  await w.restartMock();
+  w.launch(['serve']);
+  const connection = await ready('first');
+  const record = w.mock.deliveries.get(run.deliveryId);
+  assert.ok(record.socialStarted && !record.final);
+  assert.equal((await plugin(w, record)).status, 404);
+  const permit = await fetch(w.mock.origin + '/api/v2/mock/plugin/groups/permit', { method: 'POST',
+    headers: { Authorization: 'Bearer ' + w.mock.tokenFor('first'), 'Content-Type': 'application/json',
+      'X-AIClaw-Groups': 'aiclaw.mock.groups.v1' },
+    body: JSON.stringify({ runId: record.runId, deliveryId: run.deliveryId, connectionEpoch: connection.epoch, stage: 'start' }) });
+  assert.equal(permit.status, 404);
+  assert.equal(w.events('direct', 'prompt').length, 1);
+  assert.equal(local(w, record).phase, 'recovering');
+  assert.equal(w.mock.social.messages().length, 0);
 });

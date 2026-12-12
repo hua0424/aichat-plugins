@@ -35,6 +35,9 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
   const tickets = new Map();
   const deliveries = new Map();
   const runs = new Map();
+  // Reconnecting WS can reuse the same login, but a replacement process must
+  // never acquire social authority from a durable, unfinished receipt.
+  const socialOwners = new WeakMap();
   const sockets = new Map();
   const counters = { acks: 0, receiptQueries: 0, grants: 0, resultPosts: 0, replies: 0,
     downloads: 0, connections: 0, logins: 0, profiles: 0, tickets: 0, auths: 0 };
@@ -253,7 +256,8 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       }
       if (channelService?.social && url.pathname === '/api/v2/mock/plugin/social') {
         const record = runs.get(req.headers['x-run-id']);
-        const allowed = () => token.social === socialProtocol && req.headersDistinct.authorization?.length === 1 && socialHeader(req) && record?.socialStarted &&
+        const allowed = () => token.social === socialProtocol && req.headersDistinct.authorization?.length === 1 &&
+          socialHeader(req) && socialOwners.get(record) === token &&
           !record.final && !record.stopped && imageAccess(record) && record.input.message.messageId === req.headers['x-source-message'] &&
           record.input.channel.generation === req.headers['x-generation'] &&
           !authorize(record, req.headers['x-connection-epoch']);
@@ -267,8 +271,11 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
         await faults.beforePermit?.(stage);
         if (!record?.audience || record.final || record.input.deliveryId !== deliveryId ||
             !['go', 'start'].includes(stage) || authorize(record, connectionEpoch)) return reply(404, 'RUN_NOT_FOUND');
-        if (token.social && stage === 'start' && sockets.get(instance.id)?.token === token)
+        if (token.social && stage === 'start') {
+          if (sockets.get(instance.id)?.token !== token || record.socialStarted) return reply(404, 'RUN_NOT_FOUND');
           store.commit(record, { socialStarted: true });
+          socialOwners.set(record, token);
+        }
         return reply(200, { protocol: groupProtocol, deliveryId, runId, connectionEpoch, stage });
       }
       function imageAccess(record) {

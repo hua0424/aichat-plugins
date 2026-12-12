@@ -158,7 +158,9 @@ export function socialApi({ db, auth, groups, images, users, instances, sockets,
   const project = row => ({ messageId: row.messageId, senderId: row.from, text: row.text,
     ...(row.image && { images: [row.image.attachmentId] }) });
   function timeline(id, roomId, channelId, actor) {
-    return messages().filter(r => r.roomId === roomId && r.channelId === channelId && visible(r, id, actor)).map(project);
+    return messages().filter(r => r.roomId === roomId && r.channelId === channelId && visible(r, id, actor))
+      .map(row => ({ ...project(row), ...(row.targetId && !deliveries.get(row.deliveryId)?.runId &&
+        { executionState: 'not_started', hint: '已发到频道，AIClaw 未读取' }) }));
   }
   async function download(req, res, url, reply) {
     const actor = users.get(req.headers.authorization);
@@ -171,7 +173,12 @@ export function socialApi({ db, auth, groups, images, users, instances, sockets,
   }
   function history(id, { roomId, channelId }) {
     const result = [];
+    const posts = messages().filter(r => r.roomId === roomId && r.channelId === channelId &&
+      [r.from, r.targetId].includes(id) && validRoute(r));
+    let position = 0, next = 0;
     for (const item of commands.values()) {
+      while (next < posts.length && posts[next].position <= position) result.push(project(posts[next++]));
+      position++;
       if (item.key !== key(id, roomId, channelId) || !item.record ||
           !(item.status === 202 || item.body === 'RUN_BUSY')) continue;
       const record = deliveries.get(item.operationId);
@@ -185,10 +192,7 @@ export function socialApi({ db, auth, groups, images, users, instances, sockets,
         senderId: id, text: record.final.text ?? '', ...(record.event?.type === 'IMAGE' &&
           { images: [record.event.attachment.attachmentId] }) });
     }
-    for (const row of messages()) {
-      if (row.roomId === roomId && row.channelId === channelId && [row.from, row.targetId].includes(id) && validRoute(row))
-        result.push(project(row));
-    }
+    for (; next < posts.length; next++) result.push(project(posts[next]));
     const recent = [];
     let budget = 960000;
     for (const message of result.reverse()) {
@@ -270,16 +274,16 @@ export function socialApi({ db, auth, groups, images, users, instances, sockets,
     let image;
     if (upload) {
       const stage = await images.stage(req, res, (status, value) => ({ status, value }),
-        () => authorized() && valid() && digest);
-      if (stage.status !== 201) return reply(stage.status, stage.value);
+        () => authorized() && valid() && !rows.has(receipt) && digest);
       if (!authorized() || !valid()) return respond(forbidden);
       if (rows.has(receipt)) return respond(prior());
+      if (stage.status !== 201) return reply(stage.status, stage.value);
       if (stage.value.sha256 !== req.headers['x-content-sha256']) return reply(422, 'INVALID_IMAGE');
       [image] = images.bind([stage.value.attachmentId], digest, deliveryId) ?? [];
       if (!image) return respond(forbidden);
     }
     const messageId = 'message-' + deliveryId;
-    const row = { key: receipt, digest, deliveryId, messageId, source: message.messageId, ...chain, from: id,
+    const row = { key: receipt, digest, deliveryId, messageId, position: commands.size, source: message.messageId, ...chain, from: id,
       targetGeneration: targetId && generation(targetId, roomId, channelId),
       roomId, channelId, targetId, access, text: call.text ?? '', image, audience: {}, result: { messageId } };
     for (const recipient of targetId ? [id, targetId] : [id])
