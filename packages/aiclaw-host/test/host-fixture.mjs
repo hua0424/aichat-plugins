@@ -120,17 +120,17 @@ async function world(t, limits, { streaming = false } = {}) {
                 let seq = 0;
                 const text = await streamingScript(input.text, config.cwd, {
                   text: text => emit({ seq: ++seq, kind: 'text_delta', messageId: 'echo', text }),
-                  summary: text => emit({ seq: ++seq, kind: 'thinking_summary', text }),
+                  summary: text => emit({ seq: ++seq, kind: 'thinking_summary', visibility: 'public', text }),
                   tool: (callId, phase) => emit({ seq: ++seq, kind: 'tool', callId, phase,
                     label: 'PRIVATE-TOOL-LABEL', input: 'PRIVATE-TOOL-INPUT', output: 'PRIVATE-TOOL-OUTPUT' }),
                   privateFields() {
                     emit({ seq: ++seq, kind: 'question', requestId: 'PRIVATE-REQUEST',
                       questions: [{ text: 'PRIVATE-QUESTION' }] });
-                    emit({ seq: ++seq, kind: 'reasoning', text: 'PRIVATE-RAW-REASONING' });
+                    emit({ seq: ++seq, kind: 'thinking_summary', visibility: 'internal', text: 'PRIVATE-RAW-REASONING' });
                   },
                 });
                 const result = await session.run(key, { ...input, text }, () => {});
-                setTimeout(() => emit({ seq: ++seq, kind: 'thinking_summary', text: 'PRIVATE-LATE-EVENT' }), 10);
+                setTimeout(() => emit({ seq: ++seq, kind: 'thinking_summary', visibility: 'public', text: 'PRIVATE-LATE-EVENT' }), 10);
                 return result;
               }
               while (input.text === 'hold' && !existsSync(join(config.cwd, 'release'))) await delay(20);

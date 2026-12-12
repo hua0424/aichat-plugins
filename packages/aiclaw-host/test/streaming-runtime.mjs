@@ -36,6 +36,7 @@ export const runtime = defineRuntime({
                   frame('fixture/reasoning', { credential: 'PRIVATE-RAW-CREDENTIAL' }, [{ kind: 'reasoning',
                     content: { kind: 'text', text: 'PRIVATE-RAW-REASONING' } }]);
                   frame('aiclaw/public-thinking-summary.v1', { visibility: 'internal', summary: 'PRIVATE-INTERNAL-SUMMARY' });
+                  frame('aiclaw/public-thinking-summary.v1', { visibility: 'public', summary: 'PRIVATE-UNATTRIBUTED' }, [], {});
                   frame('aiclaw/public-thinking-summary.v1', { visibility: 'public', summary: 'PRIVATE-OTHER-TURN' }, [], { spanId: 'different-turn' });
                   frame('aiclaw/public-thinking-summary.v1', { visibility: 'public', summary: 'PRIVATE-CHILD' }, [], { ...at, agentPath: ['child'] });
                 },

@@ -155,7 +155,10 @@ for (const adapter of ['echo', 'oar']) {
     assert.equal(replacement.apply(await run.snapshot(completePrefix)), true);
     assert.equal(replacement.apply(prefix), false);
     assert.equal(replacement.text, initial);
+    w.mock.faults.dropFence = true;
     w.release('normal');
+    await waitFor(() => w.mock.previews.stats.fences === 1, 'processed fence without ACK');
+    assert.equal(w.ledger().deliveries['#normal'].outbox.payload.result.body.text, initial + tail);
     assert.equal(replacement.apply(await run.terminal()), true);
     assert.equal(replacement.text, initial + tail);
     assert.equal(replacement.apply(prefix), false);

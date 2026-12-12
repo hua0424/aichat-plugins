@@ -67,7 +67,7 @@ export function observePreview(capabilities: readonly Capability[], send: (updat
       if (event.seq > previewLimits.events) return fallback();
       let value: SourceEvent | undefined;
       if ((event.kind === 'text_delta' && capabilities.includes('textDelta')) ||
-          (event.kind === 'thinking_summary' && capabilities.includes('thinkingSummary'))) {
+          (event.kind === 'thinking_summary' && event.visibility === 'public' && capabilities.includes('thinkingSummary'))) {
         if (typeof event.text !== 'string' || event.text.length > previewLimits.eventBytes) return fallback();
         if (event.kind === 'thinking_summary') value = { kind: event.kind, text: event.text };
         else if (typeof event.messageId === 'string' && event.messageId.length <= 512)

@@ -69,25 +69,28 @@ export function oarAdapter(extra: readonly Runtime[] = []): HostAdapter {
         async run(key, input, emit): Promise<End> {
           const ended: Extract<Event, { kind: 'turn_ended' }>[] = [];
           let seq = 0;
-          let turn: { span?: string } | undefined;
+          let span: string | undefined;
+          let lastRecord = -1;
           let finished = false;
           const publish = (event: PublicEventBody) => emit({ seq: ++seq, ...event });
           const offPreview = session.rawEvents(record => {
-            if (finished || seq > previewLimits.events || record.sessionId !== session.id || record.agentPath.length) return;
+            if (finished || seq > previewLimits.events || record.sessionId !== session.id || record.agentPath.length ||
+                record.seq <= lastRecord) return;
+            lastRecord = record.seq;
             if (record.kind === 'request' && record.direction === 'toRuntime' &&
-                record.body.kind === 'prompt' && record.body.inputId === key.attempt) {
-              turn = { span: record.spanId };
+                record.body.kind === 'prompt') {
+              span = record.body.inputId === key.attempt ? record.spanId : undefined;
             }
-            if (!turn || record.spanId !== turn.span || record.kind !== 'frame' || record.body.elided) return;
+            if (!span || record.spanId !== span || record.kind !== 'frame' || record.body.elided) return;
             const { type, native } = record.body;
             // OAR's generic reasoning text loses provenance and can contain raw reasoning.
             if (extra.includes(runtime) && type === 'aiclaw/public-thinking-summary.v1' && native && typeof native === 'object' &&
                 'visibility' in native && native.visibility === 'public' && 'summary' in native && typeof native.summary === 'string')
-              publish({ kind: 'thinking_summary', text: native.summary });
+              publish({ kind: 'thinking_summary', visibility: 'public', text: native.summary });
             for (const event of record.body.events) {
               if (event.kind === 'turn_ended') { finished = true; break; }
               if (seq > previewLimits.events) break;
-              if (event.kind === 'text_delta')
+              if (event.kind === 'text_delta' && (event.phase === undefined || event.phase === 'final_answer'))
                 publish({ kind: 'text_delta', messageId: event.messageId ?? 'root', text: event.text });
               else if (event.kind === 'tool_call_started')
                 publish({ kind: 'tool', callId: event.callId, label: '', phase: 'start' });

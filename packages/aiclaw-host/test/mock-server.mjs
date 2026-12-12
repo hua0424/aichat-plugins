@@ -340,7 +340,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
           const record = runs.get(value.runId);
           if (!authorized(record, connection.id) || record.final) return;
           if (type === 'mock.preview.update') previews.update(record, value);
-          else if (typeof requestId === 'string' && requestId.length <= 512 && previews.fence(record, value))
+          else if (typeof requestId === 'string' && requestId.length <= 512 && previews.fence(record, value) && !faults.dropFence)
             send(connection, 'mock.preview.fenced', { protocol: previewProtocol, runId: record.runId,
               connectionEpoch: connection.epoch }, requestId);
         };

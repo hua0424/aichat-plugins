@@ -36,7 +36,7 @@ export type Answer =
   | { kind: "declined" };
 export type PublicEventBody =
   | { kind: "text_delta"; messageId: string; text: string }
-  | { kind: "thinking_summary"; text: string }
+  | { kind: "thinking_summary"; visibility: "public"; text: string }
   | { kind: "tool"; callId: string; label: string; phase: "start" | "end" | "failed" }
   | { kind: "question"; requestId: string; questions: readonly Question[] }
   | { kind: "question_closed"; requestId: string };

@@ -439,7 +439,8 @@ export class Host {
       const { kind, text } = update.event;
       const secrets = [this.#identity.instanceSecret, this.#token].filter((value): value is string => Boolean(value));
       const candidate = stream.textTail[kind] + text;
-      if (secrets.some(secret => candidate.includes(secret)) || /(?:bearer\s+|sk-[a-z0-9_-]{8}|-----begin [a-z ]*private key)/i.test(candidate))
+      const credential = /bearer\s+|sk-[a-z0-9_-]{8}|-----begin [a-z ]*private key|(?:api[_-]?key|token|password|secret)["']?\s*[:=]/i;
+      if (secrets.some(secret => candidate.includes(secret)) || credential.test(candidate))
         update = { fallback: true };
       else stream.textTail[kind] = candidate.slice(-Math.max(64, ...secrets.map(secret => secret.length)));
     }
@@ -646,6 +647,7 @@ export class Host {
   async #flush(connection: Connection) {
     const now = performance.now();
     const delivery = Object.values(this.#ledger.deliveries).find(item => item.outbox && !item.outbox.status &&
+      !this.#previews.get(item.runId!)?.fence &&
       (this.#retry.get(item.outbox)?.at ?? 0) <= now);
     if (!delivery?.outbox) return;
     const outbox = delivery.outbox;
@@ -824,7 +826,6 @@ export class Host {
             throw Error('Unknown attempt');
           if (reply.idle && unit.matches(command)) this.#idle.set(room, unit);
           started = false;
-          if (live && !delivery.conflict) await this.#fencePreview(key.runId, live);
           const { end } = reply;
           if (end.kind === 'completed') {
             const text = markdown(end.text);
@@ -840,6 +841,8 @@ export class Host {
           } else if (end.kind === 'aborted') this.#settle(delivery, session, { state: 'CANCELLED' });
           else if (end.kind === 'no_reply') this.#settle(delivery, session, { state: 'NO_REPLY' });
           else this.#settle(delivery, session, { state: 'FAILED', failureCode: 'ADAPTER_FAILED' });
+          // Persist first. A lost preview acknowledgement must never lose the terminal outbox.
+          if (live && !delivery.conflict) await this.#fencePreview(key.runId, live).catch(() => {});
           return;
         } catch (error) {
           if (!(error instanceof ProfileVersionUnavailable)) throw error;
