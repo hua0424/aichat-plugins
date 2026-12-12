@@ -1,0 +1,11 @@
+{
+  "name": "@aiclaw/host-adapter-sdk",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "exports": "./dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "lint": "tsc --noEmit"
+  }
+}

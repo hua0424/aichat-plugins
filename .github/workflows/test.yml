@@ -20,4 +20,18 @@ jobs:
       - run: pnpm install --frozen-lockfile
       # The packaging tests need aichat-claw's emitted JavaScript entry.
       - run: pnpm --filter aichat-claw build --noCheck
-      - run: pnpm test:run
+      - run: pnpm --filter @aichat/node --filter aichat-claw test:run
+
+  aiclaw-host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @aiclaw/host... build
+      - run: pnpm --filter @aiclaw/host test:run
+      - run: python3 docs/validate-aiclaw-contract.py && python3 docs/validate-aiclaw-mock-markdown-result.py

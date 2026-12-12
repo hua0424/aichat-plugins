@@ -9,6 +9,7 @@ packages:
 allowBuilds:
   esbuild: false
   msgpackr-extract: false
+  protobufjs: false
 strictDepBuilds: false
 
 # BL-013 (aichatoverview#127): supply-chain publish cooldown — a newly published registry version
