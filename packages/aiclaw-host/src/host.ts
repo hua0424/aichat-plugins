@@ -50,6 +50,8 @@ interface Delivery extends QuestionLedger {
   outbox?: Outbox;
   retainedMarkdown?: string;
 }
+const revocable = (delivery: Delivery) => !!delivery.triggerDigest;
+
 export interface Ledger {
   deliveries: Record<string, Delivery>;
   sessions: Record<string, SessionLock>;
@@ -127,6 +129,8 @@ export class Host {
   #questionsEnabled = false;
   #cancelEnabled = false;
   readonly #questions = new Map<string, LiveQuestions>();
+  // Internal revocation is independent of public question/cancel negotiation.
+  readonly #interruptions = new Map<Delivery, LiveQuestions>();
   readonly #previews = new Map<string, LivePreview>();
 
   constructor(readonly configPath: string, readonly root: string, readonly selector?: string,
@@ -645,7 +649,7 @@ export class Host {
     const affected: Delivery[] = [];
     for (const id of ids) {
       const delivery = this.#ledger.deliveries[keyOf(id)];
-      if (!delivery?.triggerDigest) continue;
+      if (!delivery || !revocable(delivery)) continue;
       if (delivery.revoked) {
         this.#reportStopped(delivery);
         continue;
@@ -655,7 +659,7 @@ export class Host {
       if (!delivery.runId) delivery.notFound = true;
       else {
         invalidateQuestions(delivery);
-        this.#questions.get(delivery.runId)?.request({ action: 'revoke' });
+        this.#interruptions.get(delivery)?.request({ action: 'revoke' });
         if (delivery.outbox && !delivery.outbox.status) delivery.outbox.status = 'rejected';
       }
     }
@@ -1139,8 +1143,15 @@ export class Host {
           delivery.phase = waiting ? 'waiting_input' : 'running';
           this.#persist();
         }, message => unit.question(key, message));
+        const skipStart = () => delivery.key === key && delivery.phase === 'go_committed' &&
+          !delivery.conflict && !!(delivery.revoked || delivery.cancelRequested);
+        const detach = () => {
+          if (this.#questions.get(key.runId) === questions) this.#questions.delete(key.runId);
+          if (this.#interruptions.get(delivery) === questions) this.#interruptions.delete(delivery);
+        };
         try {
           const reply = await unit.run(command, 120_000, {
+            skipStart,
             permit: grouped || input.message.kind === 'IMAGES' ? async stage => {
               if (grouped) await this.#permit(delivery, stage);
               if (input.message.kind === 'IMAGES') {
@@ -1169,7 +1180,10 @@ export class Host {
               started = true;
             },
             opened: nativeRef => {
+              // A skipped open must not commit a new context or overwrite an existing binding.
+              if (skipStart()) return false;
               available();
+              if (revocable(delivery)) this.#interruptions.set(delivery, questions);
               if (this.#cancelEnabled || grouped || (command.questions && ready.questionMode === 'same_run'))
                 this.#questions.set(key.runId, questions);
               if (input.channel && nativeRef) {
@@ -1185,7 +1199,6 @@ export class Host {
               delivery.phase = 'running';
               this.#persist();
               const connection = this.#connection;
-              if (delivery.cancelRequested) return false;
               if (connection && this.#isReady(connection)) this.#heartbeat(connection, runId!, 'RUNNING');
               return true;
             },
@@ -1193,7 +1206,7 @@ export class Host {
             question: update => { if (!delivery.revoked && !delivery.cancelRequested) questions.update(update); },
             preview: live && (update => this.#sendPreview(delivery, live, update)),
           });
-          this.#questions.delete(key.runId);
+          detach();
           invalidateQuestions(delivery);
           if (reply?.type === 'unsupported') {
             started = false;
@@ -1232,7 +1245,7 @@ export class Host {
         } catch (error) {
           if (!(error instanceof ProfileVersionUnavailable)) throw error;
         } finally {
-          this.#questions.delete(key.runId);
+          detach();
           invalidateQuestions(delivery);
           if (live) this.#previews.delete(key.runId);
           if (!unit.matches(command)) {

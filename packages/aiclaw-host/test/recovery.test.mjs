@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fixtureRuntime, waitFor, world } from './host-fixture.mjs';
+import { questions } from '../examples/question-client.mjs';
 import { cancel, scenario } from '../examples/run-cancel.mjs';
 import { channelExample, selection } from '../examples/channels.mjs';
 
+const preload = fileURLToPath(new URL('./execution-barrier.mjs', import.meta.url));
 const confirmed = entry => entry.outbox?.status === 'confirmed';
 const paths = [['direct', 'standalone'], ['oar', 'questions']];
 
@@ -70,7 +73,10 @@ for (const [path, runtime] of paths) {
     const { answer, send } = await card(record);
     for (const blocked of [true, false]) await checked(group('server', 'blockUser', { id: 'first', user: 'alice', blocked }));
     assert.equal((await send(answer)).status, 404);
-    const entry = await waitFor(() => record.stopped && w.ledger('first').deliveries['#' + deliveryId], 'private stop evidence');
+    const entry = await waitFor(() => {
+      const value = w.ledger('first').deliveries['#' + deliveryId];
+      return record.stopped && value.phase === 'settled' && value;
+    }, 'private stop evidence');
     assert.equal(entry.interactions[answer.interactionId], 'closed');
     assert.equal(entry.phase, 'settled');
     assert.equal(w.events(path, 'cancel').length, 1);
@@ -180,8 +186,17 @@ for (const [path, runtime] of paths) {
     await progress();
     writeFileSync(w.ledgerPath('first'), original);
     assert.equal((await check(true, '--stop')).evidence, 'stop_requested');
-    assert.deepEqual(await check(true), { phase: 'recovering', held: true, evidence: 'unknown' });
-    await check(false, '--stop');
+    const deadline = performance.now() + 12_000;
+    for (;;) {
+      const snapshot = await check(true);
+      assert.ok(performance.now() < deadline, 'stop evidence timeout');
+      if (snapshot.evidence === 'unknown') {
+        assert.deepEqual(snapshot, { phase: 'recovering', held: true, evidence: 'unknown' });
+        break;
+      }
+      assert.deepEqual(snapshot, { phase: 'recovering', held: true, evidence: 'live', members: 1 });
+      await delay(50);
+    }
     assert.deepEqual(entry().key, key);
     assert.equal(entry().outbox, undefined);
     assert.equal(w.events(path, 'prompt').length, 1);
@@ -300,39 +315,21 @@ for (const [path] of paths) {
   test(path + ' initiator cancels before GO and between open and prompt', async t => {
     const w = await basic(t, path);
     const { mock } = w;
-    const preload = join(w.root, 'opened.mjs');
-    writeFileSync(preload, `
-      import cp from 'node:child_process';
-      import { existsSync, writeFileSync } from 'node:fs';
-      import { syncBuiltinESMExports } from 'node:module';
-      const fork = cp.fork;
-      cp.fork = (...args) => {
-        const child = fork(...args);
-        const emit = child.emit.bind(child);
-        child.emit = (event, ...args) => {
-          if (event !== 'message' || args[0]?.type !== 'opened') return emit(event, ...args);
-          writeFileSync(process.env.HOME + '/opened', '');
-          const timer = setInterval(() => {
-            if (!existsSync(process.env.HOME + '/go-on')) return;
-            clearInterval(timer);
-            emit(event, ...args);
-          }, 20);
-          return true;
-        };
-        return child;
-      };
-      syncBuiltinESMExports();
-    `);
+    writeFileSync(join(w.root, 'hold-opened'), '');
     await w.start({ preload }).ready();
     for (const queued of [true, false]) {
       const deliveryId = queued ? 'queued' : 'opening';
       const record = mock.trigger({ deliveryId, configVersion: queued ? '99' : '1' });
       await w.waitDelivery(deliveryId, entry => queued ? entry.phase === 'queued' : existsSync(join(w.root, 'opened')));
       assert.equal((await cancel(mock.origin, record.runId, mock.interactions.reader(record))).status, 202);
-      if (!queued) writeFileSync(join(w.root, 'go-on'), '');
+      if (!queued) unlinkSync(join(w.root, 'hold-opened'));
       const done = await w.waitDelivery(deliveryId, confirmed);
       assert.equal(done.outbox.payload.state, 'CANCELLED');
       assert.equal(!!done.key, !queued);
+      if (!queued) {
+        assertAborted(w, done, true);
+        assert.equal(w.ledger().sessions['#room'].opened, undefined);
+      }
       assert.equal(w.audit('prompt').length, 0);
     }
     assert.equal(w.audit('open').length, 1);
@@ -374,3 +371,276 @@ for (const [path] of paths) {
     assert.equal(w.audit('prompt').length, 2);
   });
 }
+
+function assertAborted(w, { key, executor }, skip) {
+  const ref = JSON.stringify([key.executionId, key.attempt]);
+  assert.deepEqual(w.events('ipc').filter(item => item.key.runId === key.runId), [
+    { event: 'start', skip, key },
+    ...(skip ? [] : [{ event: 'interrupt', key }]),
+    { event: 'ended', key, kind: 'aborted', ref, idle: false },
+    { event: 'exit', code: 0, signal: null, key, pid: executor.pid },
+  ]);
+  assert.throws(() => process.kill(-executor.group, 0), { code: 'ESRCH' });
+}
+
+for (const [path, runtime] of paths) {
+  test(path + ' same-tick double abort and natural completion consume exactly one turn each', async t => {
+    const w = await world(t);
+    const cwd = w.root;
+    const ends = [];
+    let prompt, abort, close;
+    if (path === 'oar') {
+      const { runtime } = await import('./question-runtime.mjs');
+      const session = await runtime.session(await runtime.installation(), { cwd, userQuestions: 'host' });
+      session.events(event => {
+        if (event.kind === 'turn_ended') ends.push([event.inputId, event.outcome.kind]);
+      });
+      prompt = inputId => session.prompt('race', { inputId });
+      abort = () => session.abort();
+      close = () => session.dispose();
+    } else {
+      const { adapter } = await import('./question-direct.mjs');
+      const session = await adapter.open({ cwd }, adapter.frameworks[0], { kind: 'create' });
+      let key;
+      prompt = inputId => {
+        key = { executionId: inputId, attempt: inputId };
+        return session.run(key, { text: 'race' }).then(end => ends.push([inputId, end.kind]));
+      };
+      abort = () => session.cancel(key);
+      close = () => session.close();
+    }
+    try {
+      const early = crypto.randomUUID(), natural = crypto.randomUUID();
+      const first = prompt(early);
+      assert.equal(w.events(path, 'prompt').length, 1);
+      await Promise.all([abort(), abort(), first]);
+      await waitFor(() => ends.length === 1, 'early abort');
+      await prompt(natural);
+      await waitFor(() => ends.length === 2, 'natural end');
+      await abort();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(ends, [[early, 'aborted'], [natural, 'completed']]);
+      assert.deepEqual(w.events(path, 'turn_ended').map(e => e.kind), ['aborted', 'completed']);
+      assert.equal(w.events(path, 'cancel').length, 1);
+    } finally { await close(); }
+  });
+
+  test(path + ' accepted twice while the aborted turn is still live posts exactly one CANCELLED', async t => {
+    const { w, dm, finish } = await scenario(t, runtime);
+    const gate = join(w.root, 'hold-end');
+    writeFileSync(gate, '');
+    const run = await dm.message('running');
+    const { mock } = w;
+    await waitFor(() => w.events(path, 'prompt').length, 'live prompt');
+    try {
+      for (let i = 0; i < 2; i++)
+        assert.equal((await cancel(mock.origin, run.record.runId, mock.interactions.reader(run.record))).status, 202);
+      await waitFor(() => w.events(path, 'cancel').length, 'accepted');
+      assert.equal(w.events(path, 'turn_ended').length, 0);
+      assert.equal(mock.resultAttempts.length, 0);
+      assert.equal(Object.values(w.ledger('first').sessions)[0].slot, run.record.runId);
+    } finally { unlinkSync(gate); }
+    assert.equal((await finish(run)).pointer.state, 'CANCELLED');
+    await waitFor(() => confirmed(w.ledger('first').deliveries['#' + run.deliveryId]), 'confirmed');
+    assert.deepEqual(w.events(path, 'turn_ended').map(e => e.kind), ['aborted']);
+    assert.equal(w.events(path, 'prompt').length, 1);
+    assert.equal(w.events(path, 'cancel').length, 1);
+    assert.equal(mock.counters.resultPosts, 1);
+    assert.equal(mock.counters.replies, 0);
+  });
+}
+
+for (const [path] of paths) {
+  test(path + ' mixed groups-only revocation interrupts a next_message DM, never a later turn', async t => {
+    const { w, client, create, group, checked, finish } = await channelExample(t, {
+      social: true, images: true, preload,
+      prepare(w, settings, catalog) {
+        settings.mockHost.images = true;
+        settings.mockHost.oarRuntimes[1] += '?mode=next_message';
+        catalog.runtime.direct = { adapterId: 'example.questions', frameworkId: 'next_message' };
+      },
+    });
+    const { token, epoch } = await create('first', selection());
+    assert.ok(token.groups && !token.social && !token.runCancel);
+    const { mock } = w;
+    const dm = client();
+    await dm.configure(path === 'direct' ? 'direct' : 'questions');
+    const permits = [];
+    mock.faults.beforePermit = stage => { permits.push(stage); };
+    const gate = join(w.root, 'hold-end');
+    writeFileSync(gate, '');
+    const { record, deliveryId } = await dm.message('running');
+    const entry = () => w.ledger('first').deliveries['#' + deliveryId];
+    const session = () => Object.values(w.ledger('first').sessions)[0];
+    const repeat = () => mock.send('first', 'mock.groups.revoked', { protocol: token.groups, aiclawId: 'first',
+      connectionEpoch: epoch, deliveries: [deliveryId, deliveryId] });
+    try {
+      await waitFor(() => w.events(path, 'prompt').length, 'private prompt');
+      assert.equal(session().ready.questionMode, 'next_message');
+      const reader = mock.interactions.reader(record);
+      assert.equal((await cancel(mock.origin, record.runId, reader)).status, 409);
+      assert.equal((await questions(mock.origin, record.runId, reader)).status, 409);
+      for (const blocked of [true, false])
+        await checked(group('server', 'blockUser', { id: 'first', user: 'alice', blocked }));
+      repeat();
+      await waitFor(() => entry().revoked && w.events(path, 'cancel').length, 'interrupt');
+      assert.equal((await dm.call('reset', await dm.stamp())).value.error.code, 'RUN_BUSY');
+      assert.equal(entry().phase, 'running');
+      assert.equal(session().slot, record.runId);
+      assert.equal(record.stopped, undefined);
+      assert.equal(w.events('ipc', 'ended').length, 0);
+    } finally { unlinkSync(gate); }
+    await waitFor(() => record.stopped && entry().phase === 'settled', 'confirmed stopped');
+    assertAborted(w, entry(), false);
+    assert.equal(session().slot, undefined);
+    assert.equal(w.events(path, 'prompt').length, 1);
+    assert.equal(w.events(path, 'cancel').length, 1);
+    assert.deepEqual(w.events(path, 'turn_ended').map(e => e.kind), ['aborted']);
+    assert.equal(mock.counters.replies, 0);
+    assert.equal(mock.resultAttempts.length, 0);
+    assert.deepEqual(permits, []);
+    writeFileSync(gate, '');
+    const next = await dm.message('race');
+    try {
+      await waitFor(() => w.events(path, 'prompt').length === 2, 'later prompt');
+      repeat();
+      await dm.read();
+      assert.equal(session().slot, next.record.runId);
+    } finally { unlinkSync(gate); }
+    assert.equal((await finish(next)).pointer.state, 'COMPLETED');
+    assert.equal(w.events('ipc', 'exit').length, 2);
+    assert.deepEqual(w.events('ipc', 'interrupt').map(e => e.key), [entry().key]);
+    assert.equal(w.events(path, 'cancel').length, 1);
+    assert.equal(mock.resultAttempts.length, 1);
+    assert.equal(mock.resultAttempts[0].runId, next.record.runId);
+  });
+}
+
+for (const [path, runtime] of paths) {
+  test(path + ' revocation between durable GO and opened skips the first start and allows fresh work', async t => {
+    const { w, create, client, group, checked, finish } = await channelExample(t, { preload });
+    await create('first', selection());
+    const c = client('team');
+    await c.configure(runtime);
+    const gate = join(w.root, 'hold-go');
+    writeFileSync(gate, '');
+    const { record, deliveryId } = await c.message('plain');
+    const entry = () => w.ledger('first').deliveries['#' + deliveryId];
+    const session = () => Object.values(w.ledger('first').sessions)[0];
+    try {
+      await waitFor(() => existsSync(join(w.root, 'go')), 'durable GO');
+      assert.equal(entry().phase, 'go_committed');
+      assert.equal(w.events(path, 'open').length, 0);
+      for (const rooms of [[], ['team']]) await checked(group('owner', 'preset', { id: 'first', rooms }));
+      await waitFor(() => entry().revoked, 'revoked before open');
+      assert.equal(session().slot, record.runId);
+      assert.equal(record.stopped, undefined);
+    } finally { unlinkSync(gate); }
+    await waitFor(() => record.stopped && entry().phase === 'settled', 'stopped after skip');
+    assertAborted(w, entry(), true);
+    assert.equal(session().slot, undefined);
+    assert.equal(session().opened, undefined);
+    assert.equal(session().nativeRef, undefined);
+    assert.equal(w.events(path, 'prompt').length, 0);
+    assert.equal(w.mock.resultAttempts.length, 0);
+    assert.equal((await finish(await c.message('coast'))).pointer.state, 'COMPLETED');
+    assert.deepEqual(w.events(path, 'open').map(e => e.target), ['create', 'create']);
+    assert.equal(w.events(path, 'prompt').length, 1);
+  });
+
+  test(path + ' start permit in flight skips accepted cancellation on success or error, ordinary error holds', async t => {
+    const { w, create, client, finish } = await channelExample(t, { preload,
+      prepare(w, settings) { settings.mockHost.runCancel = true; } });
+    await create('first', selection());
+    const c = client('team');
+    await c.configure(runtime);
+    const { mock } = w;
+    for (const result of ['permit', 'error', 'ordinary']) {
+      const gate = Promise.withResolvers();
+      let waiting = false;
+      mock.faults.beforePermit = async stage => {
+        if (stage !== 'start') return;
+        waiting = true;
+        await gate.promise;
+        if (result !== 'permit') throw Error('permit failed');
+      };
+      const run = await c.message('plain');
+      const entry = () => w.ledger('first').deliveries['#' + run.deliveryId];
+      const session = () => Object.values(w.ledger('first').sessions)[0];
+      try {
+        await waitFor(() => waiting, 'start permit requested');
+        if (result !== 'ordinary') {
+          const response = await cancel(mock.origin, run.record.runId, mock.interactions.reader(run.record));
+          assert.equal(response.status, 202);
+          assert.equal(entry().cancelRequested, true);
+        }
+        assert.equal(entry().phase, 'go_committed');
+        assert.equal(session().slot, run.record.runId);
+        assert.equal(run.record.final, undefined);
+      } finally { gate.resolve(); }
+      if (result === 'ordinary') {
+        await waitFor(() => entry().phase === 'recovering', 'no independent stop evidence');
+        assert.equal(session().slot, run.record.runId);
+        assert.equal(run.record.stopped, undefined);
+        assert.equal(entry().outbox, undefined);
+      } else {
+        assert.equal((await finish(run)).pointer.state, 'CANCELLED');
+        assertAborted(w, entry(), true);
+        assert.equal(session().slot, undefined);
+        assert.equal(session().opened, undefined);
+      }
+    }
+    assert.equal(w.events(path, 'prompt').length, 0);
+    assert.equal(mock.counters.resultPosts, 2);
+    assert.equal(mock.counters.replies, 0);
+  });
+}
+
+test('first skipped open on a non-resumable adapter does not poison the next delivery', async t => {
+  const w = await basic(t, 'direct');
+  const file = join(w.root, 'node_modules/fixture.direct/index.js');
+  writeFileSync(file, readFileSync(file, 'utf8').replaceAll("['resume']", '[]').replace('return { nativeRef,', 'return {'));
+  writeFileSync(join(w.root, 'hold-opened'), '');
+  await w.start({ preload }).ready();
+  const run = w.mock.trigger({ deliveryId: 'skipped' });
+  await waitFor(() => existsSync(join(w.root, 'opened')), 'first open');
+  assert.equal((await cancel(w.mock.origin, run.runId, w.mock.interactions.reader(run))).status, 202);
+  unlinkSync(join(w.root, 'hold-opened'));
+  const entry = await w.waitDelivery('skipped', confirmed);
+  assertAborted(w, entry, true);
+  assert.equal(entry.outbox.payload.state, 'CANCELLED');
+  assert.equal(w.audit('prompt').length, 0);
+  assert.equal(w.ledger().sessions['#room'].opened, undefined);
+  assert.deepEqual(w.ledger().sessions['#room'].ready.capabilities, []);
+  w.mock.trigger({ deliveryId: 'fresh' });
+  assert.equal((await w.waitDelivery('fresh', confirmed)).outbox.payload.state, 'COMPLETED');
+  w.mock.trigger({ deliveryId: 'lost' });
+  assert.equal((await w.waitDelivery('lost', confirmed)).outbox.payload.failureCode, 'LOCAL_EXECUTION_UNAVAILABLE');
+  assert.deepEqual(w.audit('open').map(e => e.target), ['create', 'create']);
+  assert.equal(w.audit('prompt').length, 1);
+});
+
+test('clean exit with a foreign end after revoked open cannot prove stopped', async t => {
+  const { w, create, client, checked, group } = await channelExample(t, { preload });
+  await create('first', selection());
+  const c = client('team');
+  await c.configure('standalone');
+  const gate = join(w.root, 'hold-opened');
+  writeFileSync(gate, '');
+  writeFileSync(join(w.root, 'foreign-end'), '');
+  const { record, deliveryId } = await c.message('plain');
+  const entry = () => w.ledger('first').deliveries['#' + deliveryId];
+  try {
+    await waitFor(() => existsSync(join(w.root, 'opened')), 'opened');
+    for (const rooms of [[], ['team']]) await checked(group('owner', 'preset', { id: 'first', rooms }));
+    await waitFor(() => entry().revoked, 'explicit revoke');
+  } finally { unlinkSync(gate); }
+  await waitFor(() => entry().phase === 'recovering', 'foreign end discarded');
+  assert.equal(Object.values(w.ledger('first').sessions)[0].slot, record.runId);
+  assert.equal((await c.call('reset', await c.stamp())).value.error.code, 'RUN_BUSY');
+  assert.equal(record.stopped, undefined);
+  assert.equal(w.mock.resultAttempts.length, 0);
+  assert.equal(w.events('direct', 'prompt').length, 0);
+  assert.equal(w.events('ipc', 'exit')[0].code, 0);
+  assert.equal(w.events('ipc', 'start')[0].skip, true);
+});

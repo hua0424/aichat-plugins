@@ -1,5 +1,6 @@
 import { appendFileSync, existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
 import { defineRuntime } from '@botiverse/oar';
 import { createSessionKernel, sealSession } from '@botiverse/oar/kernel';
@@ -24,20 +25,27 @@ export const runtime = defineRuntime({
       prompt(input, opts) {
         const at = { spanId: opts.inputId };
         const frame = (type, events) => kernel.frame({ type, native: {}, events }, at);
-        const end = kind => frame('end', [{ kind: 'turn_ended', inputId: opts.inputId, outcome: { kind } }]);
+        const turn = { at, input, resolve: () => end('aborted') };
+        const end = async kind => {
+          if (pending !== turn) return;
+          pending = undefined;
+          while (existsSync(join(options.cwd, 'hold-end'))) await delay(10);
+          log('turn_ended', { ...at, kind });
+          frame('end', [{ kind: 'turn_ended', inputId: opts.inputId, outcome: { kind } }]);
+        };
         const complete = text => {
           frame('text', [{ kind: 'text_delta', text }]);
           end('completed');
         };
         return kernel.control({ kind: 'prompt', input, ...opts }, () => {
+          pending = turn;
           log('prompt', at);
           setImmediate(async () => {
+            if (pending !== turn) return;
+            if (input === 'race') return complete('natural');
             if (input === 'orphan') return (await import('./orphan.mjs')).leaveWorker(options.cwd);
             if (input === 'silent') return end('completed');
-            if (input === 'running') {
-              pending = { at, input, resolve: () => end('aborted') };
-              return;
-            }
+            if (input === 'running') return;
             if (input === 'plain') return complete('去哪里？');
             if (input === 'next') {
               frame('aiclaw/next-message.v1', []);
@@ -64,7 +72,7 @@ export const runtime = defineRuntime({
             if (input !== 'approval') issue({ spanId: 'unrelated' });
             const answer = Promise.withResolvers();
             const id = randomUUID();
-            pending = { at, id, input, resolve: answer.resolve };
+            Object.assign(turn, { id, resolve: answer.resolve });
             log('ask', { requestId: id, ...at });
             // Observers may synchronously abort as soon as the request is issued.
             issue({ ...at, id });
@@ -72,11 +80,11 @@ export const runtime = defineRuntime({
               if (!existsSync(join(options.cwd, 'interrupt'))) return;
               if (input === 'lost') process.exit(1);
               frame('withdraw', [{ kind: 'app_request_cancelled', requestId: id }]);
-              pending = undefined;
               answer.resolve(null);
             }, 25);
             const result = await answer.promise;
             clearInterval(watch);
+            if (pending !== turn) return;
             if (!result) return end('aborted');
             log('consumed', { requestId: id, ...at });
             const text = result.route.selected?.[0] === '园林' ? '园林行程' : '海岸行程';
@@ -92,16 +100,17 @@ export const runtime = defineRuntime({
         if (input === 'write-lost') process.exit(1);
         if (input === 'uncertain') throw Error('unknown write');
         const response = kernel.respond(id, { kind: 'answered', native: {} }, at);
-        pending = undefined;
+        delete pending.id;
         resolve(answer.answers);
         return { kind: 'answered', requestId: id, response, seq: response.seq };
       },
       abort() {
         return kernel.control({ kind: 'abort' }, () => {
-          log('cancel');
-          if (pending?.input === 'slow-cancel') return { kind: 'accepted' };
-          pending?.resolve(null);
-          pending = undefined;
+          if (pending && !pending.cancelled) {
+            pending.cancelled = true;
+            log('cancel', pending.at);
+            if (pending.input !== 'slow-cancel') pending.resolve(null);
+          }
           return { kind: 'accepted' };
         });
       },

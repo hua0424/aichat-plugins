@@ -17,6 +17,7 @@ export type ProcessIdentity = { pid: number; parent: number; group: number; sess
 export type ExecutorIdentity = ProcessIdentity & { bootId: string; attempt?: string; executionId?: string };
 type Hooks = {
   social?: Social;
+  skipStart?: () => boolean;
   permit?: (stage: 'go' | 'start') => Promise<void>;
   prepared?: (identity: ExecutorIdentity) => void; opened?: (nativeRef?: string) => boolean;
   question?: (update: QuestionUpdate) => void;
@@ -154,7 +155,7 @@ export class ManagedExecutor {
     const child = this.#child;
     let reply: Reply | undefined;
     let opened = false;
-    let started = false;
+    let started: boolean | undefined;
     let timedOut = false;
     let finish: (value: Reply | undefined) => void;
     const finished = new Promise<Reply | undefined>(resolve => { finish = resolve; });
@@ -177,10 +178,14 @@ export class ManagedExecutor {
       if (message.type === 'opened' && !opened) {
         opened = true;
         try {
-          if (hooks.permit) {
-            await hooks.permit('start');
-            if (!this.available) return;
+          if (hooks.permit && !hooks.skipStart?.()) {
+            try { await hooks.permit('start'); }
+            catch (error) {
+              // Only an independently confirmed pre-start interruption allows a skip.
+              if (!hooks.skipStart?.()) throw error;
+            }
           }
+          if (!this.available) return;
           started = hooks.opened?.(message.nativeRef) !== false;
           this.#send({ type: 'start', key: command.key, skip: !started });
         } catch { void this.close(); }
@@ -189,12 +194,13 @@ export class ManagedExecutor {
         const result = await hooks.social(message.request).catch(() => ({ error: 'UNAVAILABLE' }));
         if (!reply && this.available) this.#send({ type: 'social', key: command.key, seq: message.seq, result });
       }
-      if (message.type === 'question' && opened) {
+      if (message.type === 'question' && started) {
         try { hooks.question?.(message.update); }
         catch { void this.close(); }
       }
-      if (message.type === 'preview' && opened && command.preview) hooks.preview?.(message.update);
-      if (message.type === 'ended' && opened) {
+      if (message.type === 'preview' && started && command.preview) hooks.preview?.(message.update);
+      if (message.type === 'ended' && started !== undefined) {
+        if (!started && (message.idle || message.end.kind !== 'aborted')) return;
         reply = message;
         if (message.idle && reusableEcho(command) && message.end.kind !== 'unknown' &&
             message.end.evidence.ref === endRef(command.key)) {

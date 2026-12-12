@@ -62,7 +62,7 @@ export async function example(t, options = {}) {
       return entry?.outbox?.status && entry;
     }, 'result');
   };
-  const host = w.launch(['serve']);
+  const host = w.launch(['serve'], { preload: options.preload });
   for (let i = 0; i < 80; i++) {
     const result = await request(base + 'commands', auth.owner, { action: 'bind', id: auth.hostId,
       pairCode: auth.pairCode, commandId: 'bind' });

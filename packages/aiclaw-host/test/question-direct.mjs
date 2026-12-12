@@ -1,5 +1,6 @@
 // A standalone SPI package for the mock. Only Node built-ins are required.
 import { appendFileSync, existsSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -29,18 +30,26 @@ export const adapter = {
         const scenario = input.text;
         let seq = 0;
         const publish = event => emit({ seq: ++seq, ...event });
+        if (scenario === 'running' || scenario === 'race') {
+          const turn = Promise.withResolvers();
+          const current = waiting = { key, scenario, resolve: turn.resolve };
+          log('prompt', { key });
+          if (scenario === 'race') setImmediate(() => {
+            if (waiting === current) current.resolve('natural');
+          });
+          const text = await turn.promise;
+          if (waiting === current) waiting = undefined;
+          while (existsSync(join(config.cwd, 'hold-end'))) await delay(10);
+          const kind = text ? 'completed' : 'aborted';
+          log('turn_ended', { key, kind });
+          return text ? { kind, text, evidence } : { kind, evidence };
+        }
         log('prompt', { key });
         if (scenario === 'orphan') {
           (await import('./orphan.mjs')).leaveWorker(config.cwd);
           await new Promise(() => {});
         }
         if (scenario === 'silent') return { kind: 'no_reply', evidence };
-        if (scenario === 'running') {
-          const turn = Promise.withResolvers();
-          waiting = { key, scenario, resolve: turn.resolve };
-          await turn.promise;
-          return { kind: 'aborted', evidence };
-        }
         if (scenario === 'plain') return { kind: 'completed', text: '去哪里？', evidence };
         if (scenario === 'next') return { kind: 'completed', text: '请选择路线。', requiresNewMessage: true, evidence };
         if (scenario === 'coast') return { kind: 'completed', text: '海岸行程', evidence };

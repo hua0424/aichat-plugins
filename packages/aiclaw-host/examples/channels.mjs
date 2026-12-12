@@ -23,9 +23,9 @@ export function selection() {
   result.allowed.directory.push('private');
   return result;
 }
-export async function channelExample(t, { preset = true, images = false, social = false, prepare } = {}) {
+export async function channelExample(t, { preset = true, images = false, social = false, preload, prepare } = {}) {
   const setup = await example(t, {
-    channels: { users, rooms, server, images, social },
+    preload, channels: { users, rooms, server, images, social },
     prepare(w, settings, catalog) {
       mkdirSync(join(w.root, 'private'));
       const dir = join(w.root, 'node_modules', 'fixture-questions');

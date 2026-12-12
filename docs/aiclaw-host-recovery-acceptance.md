@@ -4,7 +4,7 @@
 
 ## 如何复验
 
-基线是 #152 合并点 `1a6a20541edab765dac0d5fd5686c83db439d8c2`。代码与用例固定为 `61bba3caf263540d00bc3489db2daaef16dd8345`。Linux 7.0.0-38-generic，Node 24.14.0，pnpm 11.9.0，Python 3.12.3，util-linux script。使用已缓存依赖。以下每轮从插件仓根目录开始，另建临时目录。运行结束后只删除这次导出的目录。
+基线是 #152 合并点 `1a6a20541edab765dac0d5fd5686c83db439d8c2`。R2 使用 PR 正文指定的完整 SHA。执行前检出该提交并确认 `git rev-parse HEAD` 一致。Linux 7.0.0-38-generic，Node 24.14.0，pnpm 11.9.0，Python 3.12.3，util-linux script。使用已缓存依赖。以下每轮从插件仓根目录开始，另建临时目录。运行结束后只删除这次导出的目录。
 
 ```bash
 base=1a6a20541edab765dac0d5fd5686c83db439d8c2
@@ -12,7 +12,11 @@ git diff --check "$base" HEAD
 root=$(mktemp -d)
 git archive HEAD | tar xf - -C "$root"
 cd "$root"
+test "$(id -u)" != 0
 uptime
+cat /proc/pressure/{cpu,memory,io}
+python3 -c 'import os,signal; fd=os.pidfd_open(os.getpid()); signal.pidfd_send_signal(fd,0); os.close(fd)'
+script -qec 'test -t 0 && test -t 1' /dev/null
 node -v
 pnpm -v
 python3 --version
@@ -20,7 +24,7 @@ export pnpm_config_workspace_concurrency=1
 pnpm install --offline --frozen-lockfile --ignore-scripts
 pnpm build
 pnpm lint
-for f in packages/node/dist/cli.js packages/claw/dist/index.js packages/aiclaw-host/dist/cli.js packages/aiclaw-host/examples/*.mjs
+for f in packages/node/dist/cli.js packages/claw/dist/index.js packages/aiclaw-host/dist/cli.js packages/aiclaw-host/examples/*.mjs packages/aiclaw-host/test/*.mjs
 do
   node --check "$f"
 done
@@ -32,11 +36,14 @@ do
 done
 node --test --test-concurrency=1 packages/aiclaw-host/test/recovery.test.mjs
 node packages/aiclaw-host/examples/run-cancel.mjs
+node packages/aiclaw-host/examples/social.mjs
 node --test --test-concurrency=1 packages/aiclaw-host/test/*.test.mjs
 pnpm --filter @aichat/node test:run --no-file-parallelism
 pnpm --filter aichat-claw test:run --no-file-parallelism
 uptime
 ```
+
+每套单独留存完整标准输出、错误输出、版本、命令、退出码、起止时间、负载、内存及 PSI。可设置 `TMPDIR=$(mktemp -d /dev/shm/562.XXXXXX)` 并导出，供合成 HOME 与回环夹具使用。干净源码与依赖仍在磁盘。Host 全套逐条包含 recovery、social 和 images，可从同一轮核对。失败时保留该轮，排查后在相同 SHA 重新跑受影响的完整套件。定向结果单列。
 
 #152 的独立补跑使用另一份导出。检查 native-driver 竞态时可另跑单文件，再执行整套，分别保留日志。
 
@@ -52,6 +59,19 @@ node packages/aiclaw-host/examples/social.mjs
 pnpm --filter @aichat/node test:run --no-file-parallelism
 uptime
 ```
+
+## R2 撤权与启动边界
+
+在两条路径上执行以下定向复现。用例使用[仅载入测试 Host 的屏障](../packages/aiclaw-host/test/execution-barrier.mjs)拦截自建子进程的 GO 或 opened，另由回环 mock 暂停 start 许可响应。执行器不继承预载脚本。
+
+```bash
+node --test --test-concurrency=1 --test-name-pattern='mixed groups-only|durable GO|start permit in flight|non-resumable|foreign end|same-tick|accepted twice|rechecks before GO|initiator cancels before' packages/aiclaw-host/test/{groups,recovery}.test.mjs
+```
+
+- 私聊启用 groups，关闭 social 和 runCancel，适配器为 next_message。未协商的主动取消、问答读取均拒绝，群组许可请求为零。屏蔽用户后立即恢复并重复撤权，等待原生中断时仍占槽，无 stopped。仅在原 key 的 aborted、证据引用、非空闲执行器正常退出及进程组消失均核对后，才检查 settled 和 stopped。新一轮运行中重发旧撤权，后续投递正常完成。
+- GO 已持久化但未发送、许可在途、首次打开但未发 start 分别注入撤权或取消。显式中断使该轮发出一次 skip，零 prompt，零适配器取消。许可成功与错误响应都覆盖。撤权不发结果，普通取消各发一次 CANCELLED。独立许可错误或把已跳过回合的终止事件替换成其他 executionId 仍为 recovering 且保槽。旧绑定保留，下一次 resume 仍是原 nativeRef。首次跳过不写 opened。直连另测无 resume 包，后续首次执行可进入，执行后上下文丢失仍拒绝重开。
+- OAR 在 prompt 可见前登记本轮，延后任务核对同一轮。直连、OAR 均在同一拍发起两次中断，再让下一轮先自然完成，核对各轮只有一次结束。另经真实 Host 暂扣 aborted，验证两次 202 期间同一槽未释放，放行后每路径一次 prompt、一次原生取消、一次 aborted、一次 CANCELLED、零回复。原待答慢取消仍需单独的终止证据。
+- 本机处置成功的停止请求仅一次，后续在 12 秒内只读查询，允许短暂 live。最终须为 unknown，始终 recovering 且 held。活跃写者、伪造进程时间及强解锁请求均拒绝。
 
 ## 边界与故障证据
 
@@ -90,7 +110,9 @@ node packages/aiclaw-host/dist/cli.js reconcile --instance first --run run-1 --s
 
 显式 --stop 先取得同一 SQLite 写锁，校验 recovering、槽、run、会话代次、attempt、executionId、boot ID、PID、创建时间、会话与进程组。仅向仍可证明身份的成员单独发信号。使用本机 /usr/bin/python3 和 Linux pidfd，在取得句柄后再次核验身份，失败时不会退化成按数字 PID 或进程组强杀。拒绝伪造启动时间、活跃写者和 --force。stop_requested 只代表发出停止请求。再次查询可见 unknown，缺失原生终止证据时继续保槽。没有远程 reconcile 或强制解锁。漏采、脱离原会话的后代、外部 daemon、旧账本缺字段及跨 boot 的归属不推断。探测仍有独立的有界清理。
 
-## 本机运行记录
+## R1 本机运行记录（历史）
+
+以下代码与用例为 `61bba3caf263540d00bc3489db2daaef16dd8345`。R2 固定头实测见 PR 正文。
 
 以下使用一分钟负载均值。机器为 16 个逻辑核，观察期间多次超过 500，峰值采样 979.48。多次命令会话中断。重跑结果分轮记录。
 
@@ -108,7 +130,7 @@ node --test --test-concurrency=1 --test-name-pattern='oar only the initiator|dir
 
 同一干净导出再次完整执行 recovery.test.mjs，负载从 152.17 到 227.37，用时 351.15 秒，14/17。首次失败的两项本轮通过。本轮普通末段通知成功例、OAR 的 GO 替换用例、直连早期取消用例都在等待 Host ready 时超时。两轮均未取得单轮 17/17，未放宽测试时限或五秒配置预算。
 
-### 尚未完成的回归
+### R1 尚未完成的回归
 
 上述定向测试结束后，串行验证脚本在等候窗口内未获得低负载。16 核机器上，本次选择在一分钟负载低于 40 且 memory full avg10 低于 1% 时才启动下一套长回归。2026-12-13 01:48:40（上海）结束等候时负载 384.07，命令会话恢复时 02:01:23 仍为 456.34。未启动 #152 基线单轮 social.test.mjs、social.mjs 示例及旧 Node 全套，也未启动本分支 Host 183 项整套或旧 Node 全套。不能以开发定向结果、前序验收或不同轮次的并集判为通过。
 
