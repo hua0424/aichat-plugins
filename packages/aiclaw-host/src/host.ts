@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, mkdirSync, mkdtempSync, openAsBlob, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { Address, Input, RunKey } from '@aiclaw/host-adapter-sdk';
+import type { Input, RunKey } from '@aiclaw/host-adapter-sdk';
 import { candidate, readConfig, type SessionLock, type Settings } from './config.js';
 import { ManagedExecutor, type ExecutorIdentity } from './managed.js';
 import { endRef, type Go } from './execution.js';
@@ -14,12 +14,14 @@ import { previewLimits, previewOffered, previewProtocol, type PreviewUpdate } fr
 import { questionProtocol } from './questions.js';
 import { invalidateQuestions, LiveQuestions, type QuestionLedger } from './live-questions.js';
 import { save, saveBytes } from './storage.js';
+import { historyPage, historyState } from './history.js';
+import { managementProtocol, resolveAgent, validChoice, type Choice } from './resources.js';
 
 type Phase = 'queued' | 'go_committed' | 'running' | 'waiting_input' | 'recovering' | 'settled';
 type Outbox = { digest: string; status?: 'confirmed' | 'rejected'; reason?: string } &
   ({ payload: Result; markdown?: never } | { markdown: MarkdownFile; payload?: never });
 interface Delivery extends QuestionLedger {
-  input: Trigger;
+  input: Trigger & { resources?: Partial<Choice> };
   copies: number;
   conflict?: boolean;
   notFound?: boolean;
@@ -54,7 +56,7 @@ interface LivePreview {
   textTail: { text_delta: string; thinking_summary: string };
   fence?: { connection: Connection; requestId: string; resolve: () => void };
 }
-type Stage = 'login' | 'profile' | 'ticket' | 'ws.auth' | 'ws.ready' | 'ws' | 'result' | 'markdown' | 'attachment' | 'ledger';
+type Stage = 'management' | 'login' | 'profile' | 'ticket' | 'ws.auth' | 'ws.ready' | 'ws' | 'result' | 'markdown' | 'attachment' | 'ledger';
 export class ProtocolError extends Error {
   constructor(readonly stage: Stage, reason: string) { super(reason); }
 }
@@ -69,7 +71,7 @@ const profileBudget = 5_000;
 const pendingLimit = 1024;
 const recoveryLimit = 64;
 
-async function parseJson(response: Response, stage: Stage) {
+export async function parseJson(response: Response, stage: Stage) {
   if (!response.body) throw new ProtocolError(stage, 'Missing JSON response');
   const chunks: Uint8Array[] = [];
   let bytes = 0;
@@ -107,7 +109,8 @@ export class Host {
   readonly #previews = new Map<string, LivePreview>();
 
   constructor(readonly configPath: string, readonly root: string, readonly selector?: string,
-    identity: Settings['aiclawV2'] = readConfig(configPath, selector).aiclawV2) {
+    identity: Settings['aiclawV2'] = readConfig(configPath, selector).aiclawV2,
+    private readonly settingsForRun = () => readConfig(configPath, selector)) {
     this.#identity = identity;
     this.#file = join(root, 'ledger.json');
     let ledger: Ledger;
@@ -258,6 +261,10 @@ export class Host {
       const offer = previewOffered(this.#identity.origin, this.#identity.mockRunPreview);
       const questions = previewOffered(this.#identity.origin, this.#identity.mockQuestions);
       const headers: Record<string, string> = {};
+      if (this.#identity.managed) {
+        if (!previewOffered(this.#identity.origin, true)) throw new ProtocolError('login', 'Loopback host required');
+        headers['X-AIClaw-Management'] = managementProtocol;
+      }
       if (offer) headers['X-AIClaw-Run-Preview'] = previewProtocol;
       if (questions) headers['X-AIClaw-Questions'] = questionProtocol;
       const reply = await parseJson(await this.#request('login', '/api/v2/plugin/session',
@@ -266,6 +273,8 @@ export class Host {
       if (!opaque(reply.accessToken) || !utc(reply.expiresAt) ||
           !Number.isSafeInteger(reply.capabilities?.maxTextBytes) || reply.capabilities.maxTextBytes < 1)
         throw new ProtocolError('login', 'Invalid plugin login');
+      if (this.#identity.managed && reply.capabilities.management?.protocol !== managementProtocol)
+        throw new ProtocolError('login', 'Management protocol unavailable');
       this.#token = reply.accessToken;
       this.#maxText = Math.min(inlineLimit, reply.capabilities.maxTextBytes);
       this.#maxMarkdown = markdownCapability(this.#identity.origin, this.#identity.mockMarkdownResult,
@@ -531,8 +540,12 @@ export class Host {
       return;
     }
     if (type === 'aiclaw.trigger') {
-      const input = trigger(payload);
+      const input: Delivery['input'] | undefined = trigger(payload);
       if (!input || input.targetAiclawId !== this.#identity.aiclawId || input.connectionEpoch !== connection.epoch) return;
+      if (this.#identity.managed) {
+        if (payload.protocol !== managementProtocol || !validChoice(payload.resources, this.#identity.managed.policy)) return;
+        input.resources = payload.resources;
+      }
       const key = keyOf(input.deliveryId);
       const original = this.#ledger.deliveries[key];
       if (original) {
@@ -596,9 +609,13 @@ export class Host {
     const records = type === 'history.records.query';
     const items = records ? Object.values(this.#ledger.deliveries)
       .filter(delivery => session && this.#ledger.sessions[keyOf(delivery.input.roomId)] === session && delivery.runId)
-      .map(delivery => ({ runId: delivery.runId, state: delivery.outbox?.payload?.state ??
-        (delivery.phase === 'waiting_input' ? 'running' : delivery.phase) }))
+      .map(delivery => ({ runId: delivery.runId, state: historyState(delivery) }))
       : sessions.map(item => ({ sessionRef: item.ref, frameworkId: item.config.address.frameworkId }));
+    if (this.#identity.managed) {
+      const response = historyPage(this.#identity, connection.epoch!, type, requestId, payload, items, !records || !!session);
+      this.#send(connection, type.replace('.query', '.result'), response, requestId);
+      return;
+    }
     const tag = sha(JSON.stringify([this.#identity.aiclawId, type, payload.sessionRef ?? null])).slice(0, 24);
     const cursor = typeof payload.cursor === 'string' ? payload.cursor : '';
     const match = /^(\w{24})\.(\d{1,9})$/.exec(cursor);
@@ -764,26 +781,23 @@ export class Host {
         const profile = await this.#awaitProfile(input, deadline);
         delivery.profileVersion = profile.configVersion;
         delivery.persona = profile.persona ?? undefined;
-        const settings = readConfig(this.configPath, this.selector);
-        const { agent, origin, aiclawId } = settings.aiclawV2;
+        const settings = this.settingsForRun();
+        const { origin, aiclawId } = settings.aiclawV2;
         if (origin !== this.#identity.origin || aiclawId !== this.#identity.aiclawId)
           throw Error('Instance configuration changed');
-        const address: Address | undefined = session?.config.address ?? (agent.adapterId !== undefined
-          ? { adapterId: agent.adapterId, frameworkId: agent.frameworkId }
-          : Object.hasOwn(settings.agentDefaults ?? {}, agent.frameworkId) ? settings.agentDefaults?.[agent.frameworkId] : undefined);
-        if (!address || (!session && address.frameworkId !== agent.frameworkId)) throw Error('Adapter selection required');
-        if (session) settings.aiclawV2.agent = { ...session.config, ...address };
+        const { address, choice } = resolveAgent(settings, session, input.resources);
         const selection = await candidate(settings, this.configPath, address, delivery.persona).catch(error => {
           if (this.#meetsFloor(profile.configVersion, input)) throw error;
         });
         if (this.#closed) return;
         if (!selection || !this.#meetsFloor(profile.configVersion, input)) continue;
         const { config, ready, source } = selection;
-        if (session && (session.version !== source.pin.version || session.config.cwd !== config.cwd ||
+        if (session && (session.version !== source.pin.version ||
+            (session.packageName !== undefined && session.packageName !== source.pin.package) || session.config.cwd !== config.cwd ||
             session.ready.nativeVersion !== ready.nativeVersion || session.ready.installationId !== ready.installationId))
           throw Error('Locked session unavailable');
         session ??= this.#ledger.sessions[room] = { config: { ...config, persona: undefined }, ready, version: source.pin.version,
-          generation: '1', ref: randomUUID() };
+          choice, packageName: source.pin.package, generation: '1', ref: randomUUID() };
         session.slot = runId;
         this.#persist();
         if (input.message.kind === 'TEXT') agentInput = { text: input.message.body.text, images: [] };

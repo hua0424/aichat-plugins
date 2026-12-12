@@ -4,8 +4,10 @@ import type { Address, Config, Ready } from '@aiclaw/host-adapter-sdk';
 import type { AdapterSource, PackagePin } from './execution.js';
 import { managed } from './managed.js';
 import { save } from './storage.js';
+import type { Catalog, Choice, Policy } from './resources.js';
 
 interface InstanceSettings {
+  managed?: { catalog: Catalog; policy: Policy };
   origin: string;
   aiclawId: string;
   instanceSecret: string;
@@ -16,6 +18,7 @@ interface InstanceSettings {
   oarRuntimes?: string[];
 }
 interface LocalSettings {
+  mockHost?: { origin: string; hostId: string; hostKey: string; catalogs: Record<string, Catalog>; oarRuntimes?: string[] };
   enabledAdapters?: PackagePin[];
   agentDefaults?: Record<string, Address>;
   aiclawV2?: InstanceSettings;
@@ -24,7 +27,7 @@ interface LocalSettings {
 export type Settings = LocalSettings & { aiclawV2: InstanceSettings };
 const id = /^[a-z][a-z0-9._-]{0,127}$/;
 
-function readLocal(path: string): LocalSettings {
+export function readLocal(path: string): LocalSettings {
   return JSON.parse(readFileSync(path, 'utf8').replace(/^\s*\/\/.*$/gm, ''));
 }
 
@@ -33,7 +36,7 @@ export function readConfig(path: string, selector?: string): Settings {
   const instances = settings.aiclawV2Instances ?? {};
   const instance = selector === undefined ? settings.aiclawV2 :
     Object.hasOwn(instances, selector) ? instances[selector] : undefined;
-  if (!instance || (selector !== undefined && instance.aiclawId !== selector)) throw Error('Unknown configured instance');
+  if (!instance || instance.managed || (selector !== undefined && instance.aiclawId !== selector)) throw Error('Unknown configured instance');
   return { ...settings, aiclawV2: instance };
 }
 export function sources(settings: Settings, from: string): AdapterSource[] {
@@ -75,6 +78,8 @@ export function saveDefault(path: string, address: Address) {
   save(path, { ...settings, agentDefaults: { ...settings.agentDefaults, [address.frameworkId]: address } });
 }
 export interface SessionLock {
+  choice?: Choice;
+  packageName?: string;
   config: Config;
   ready: Ready;
   version: string;

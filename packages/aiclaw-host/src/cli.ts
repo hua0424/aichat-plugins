@@ -1,13 +1,12 @@
 #!/usr/bin/env node
-import { chmodSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { stdin, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
-import { DatabaseSync } from 'node:sqlite';
+import { startInstance, supervise } from './supervisor.js';
 import { candidate, discover, readConfig, saveDefault } from './config.js';
-import { Host, ProtocolError } from './host.js';
-import { opaque, sha } from './protocol.js';
+import { ProtocolError } from './host.js';
+import { opaque } from './protocol.js';
 
 async function main() {
   const [command, ...args] = process.argv.slice(2);
@@ -17,6 +16,14 @@ async function main() {
   const instanceArg = args.indexOf('--instance');
   if (instanceArg >= 0 && !opaque(args[instanceArg + 1])) throw Error('Instance ID required');
   const selector = instanceArg < 0 ? undefined : args[instanceArg + 1];
+  const home = resolve(process.env.AICHAT_HOME ?? join(homedir(), '.aichat'));
+  if (command === 'serve' && process.platform === 'linux') {
+    process.umask(0o077);
+    const shutdown = new AbortController();
+    process.once('SIGTERM', () => shutdown.abort());
+    process.once('SIGINT', () => shutdown.abort());
+    return supervise(home, configPath, shutdown.signal);
+  }
   const settings = readConfig(configPath, selector);
   const { aiclawId, instanceSecret, agent } = settings.aiclawV2;
   if (command === 'discover') {
@@ -54,23 +61,14 @@ async function main() {
       (origin.protocol !== 'https:' && !(origin.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(origin.hostname))) ||
       !opaque(aiclawId) || !opaque(instanceSecret)) throw Error('Invalid instance config');
   process.umask(0o077);
-  const home = resolve(process.env.AICHAT_HOME ?? join(homedir(), '.aichat'));
-  const root = join(home, 'v2', sha(JSON.stringify([origin.origin, aiclawId])));
-  mkdirSync(root, { recursive: true, mode: 0o700 });
-  chmodSync(root, 0o700);
-  const lock = new DatabaseSync(join(root, 'host.lock'), { timeout: 0 });
-  try {
-    lock.exec('BEGIN IMMEDIATE');
-    const host = new Host(configPath, root, selector, settings.aiclawV2);
-    const stop = () => host.stop();
-    process.once('SIGTERM', stop);
-    process.once('SIGINT', stop);
-    try { await host.run(); }
-    finally {
-      process.off('SIGTERM', stop);
-      process.off('SIGINT', stop);
-    }
-  } finally { lock.close(); }
+  const host = startInstance(home, configPath, settings, selector);
+  process.once('SIGTERM', host.stop);
+  process.once('SIGINT', host.stop);
+  try { await host.done; }
+  finally {
+    process.off('SIGTERM', host.stop);
+    process.off('SIGINT', host.stop);
+  }
 }
 
 try { await main(); }
