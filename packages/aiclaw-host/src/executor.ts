@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { AdapterSession, End, HostAdapter, RunKey } from '@aiclaw/host-adapter-sdk';
 
 import { endRef, reusableEcho, runKey, sessionIdentity, type AdapterSource, type Command } from './execution.js';
+import { validOutput } from './images.js';
 import { questionControl } from './question-control.js';
 import type { QuestionCommand } from './questions.js';
 import { observePreview } from './run-preview.js';
@@ -132,7 +133,13 @@ async function execute(command: Command) {
     if (nativeRef && (!ready.capabilities.includes('resume') ||
         !session.capabilities.includes('resume') || session.nativeRef !== nativeRef)) throw Error('Resume mismatch');
     if (command.input.images.length && (!ready.capabilities.includes('images') ||
-        !session.capabilities.includes('images'))) throw Error('Images unavailable');
+        !session.capabilities.includes('images'))) {
+      if (!command.images) throw Error('Images unavailable');
+      await session.close();
+      active = undefined;
+      await send({ type: 'unsupported', key });
+      process.exit(0);
+    }
     const attempt = active;
     const started = new Promise<void>(resolve => { attempt.start = resolve; });
     await send({ type: 'opened', key,
@@ -151,6 +158,9 @@ async function execute(command: Command) {
       });
       delete attempt.control;
       end = await control.finish(result);
+      if (end.kind === 'completed' && end.image !== undefined &&
+          (!command.images || !ready.capabilities.includes('images') || !session.capabilities.includes('images') ||
+            !validOutput(end.image, key.attempt))) end = { kind: 'failed', evidence: end.evidence };
     } finally { preview.close(); }
     if (reusableEcho(command) && session.nativeRef === undefined &&
         session.capabilities.length === 1 && session.capabilities[0] === 'textDelta' &&

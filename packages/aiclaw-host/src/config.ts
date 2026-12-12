@@ -11,6 +11,7 @@ interface InstanceSettings {
   origin: string;
   aiclawId: string;
   instanceSecret: string;
+  mockImages?: boolean;
   mockMarkdownResult?: boolean;
   mockRunPreview?: boolean;
   mockQuestions?: boolean;
@@ -18,7 +19,7 @@ interface InstanceSettings {
   oarRuntimes?: string[];
 }
 interface LocalSettings {
-  mockHost?: { groups?: boolean; channels?: boolean; origin: string; hostId: string; hostKey: string; catalogs: Record<string, Catalog>; oarRuntimes?: string[] };
+  mockHost?: { images?: boolean; groups?: boolean; channels?: boolean; origin: string; hostId: string; hostKey: string; catalogs: Record<string, Catalog>; oarRuntimes?: string[] };
   enabledAdapters?: PackagePin[];
   agentDefaults?: Record<string, Address>;
   aiclawV2?: InstanceSettings;

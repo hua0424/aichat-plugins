@@ -23,9 +23,9 @@ export function selection() {
   result.allowed.directory.push('private');
   return result;
 }
-export async function channelExample(t, { preset = true } = {}) {
+export async function channelExample(t, { preset = true, images = false, prepare } = {}) {
   const setup = await example(t, {
-    channels: { users, rooms, server },
+    channels: { users, rooms, server, images },
     prepare(w, settings, catalog) {
       mkdirSync(join(w.root, 'private'));
       const dir = join(w.root, 'node_modules', 'fixture-questions');
@@ -35,6 +35,7 @@ export async function channelExample(t, { preset = true } = {}) {
       copyFileSync(new URL('../test/question-direct.mjs', import.meta.url), join(dir, 'index.js'));
       settings.enabledAdapters.push(w.installEcho(),
         { id: 'example.questions', package: 'fixture-questions', version: '1.0.0' });
+      prepare?.(w, settings, catalog);
       settings.mockHost.channels = true;
       settings.mockHost.groups = true;
       catalog.model.echo = 'echo';
@@ -63,7 +64,8 @@ export async function channelExample(t, { preset = true } = {}) {
     const call = async (action, data = {}, commandId = 'op-' + randomUUID(), version = protocol) => {
       const response = await fetch(w.mock.origin + '/api/v2/mock/channels/' + id, {
         method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (users[actor] ?? actor),
-          'X-AIClaw-Channels': version, 'X-AIClaw-Groups': groupProtocol },
+          'X-AIClaw-Channels': version, 'X-AIClaw-Groups': groupProtocol,
+          ...(images && { 'X-AIClaw-Images': 'aiclaw.mock.images.v1' }) },
         body: JSON.stringify({ roomId, channelId, action, ...(action !== 'read' && { commandId }), ...data }),
       });
       return { status: response.status, value: await response.json() };

@@ -4,6 +4,7 @@ import { closeSync, createReadStream, fsyncSync, mkdirSync, mkdtempSync, openSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { imageProtocol, imageType, framed } from './images.mjs';
 import { pipeline } from 'node:stream/promises';
 
 export const protocol = 'aiclaw.mock.markdown-result.v1';
@@ -30,7 +31,7 @@ export function markdownStore({ root, now, limits, runs, faults }) {
   let active = 0;
   const readers = new Map();
   const humanTokens = new Map();
-  const path = file => join(dir, file.attachmentId + '.md');
+  const path = file => join(dir, file.attachmentId + (file.mime ? '.image' : '.md'));
   const expires = record => Date.parse(record.event?.attachment.expiresAt ?? record.file.stagedExpiresAt);
   const expired = record => now() >= expires(record);
 
@@ -55,7 +56,7 @@ export function markdownStore({ root, now, limits, runs, faults }) {
   }
   const live = new Set(Array.from(runs.values()).filter(r => r.file && !r.cleaned).map(r => path(r.file)));
   for (const name of readdirSync(dir)) {
-    if (/^[a-f0-9-]{36}\.(tmp|md)$/.test(name) && !live.has(join(dir, name))) rmSync(join(dir, name));
+    if (/^[a-f0-9-]{36}\.(tmp|md|image)$/.test(name) && !live.has(join(dir, name))) rmSync(join(dir, name));
   }
   collect();
 
@@ -72,18 +73,19 @@ export function markdownStore({ root, now, limits, runs, faults }) {
     catch { return false; }
   }
 
-  function check(record, byteSize, hash) {
+  function check(record, byteSize, hash, mime) {
     collect();
     if (record.final && !record.event) return [409, 'RUN_RESULT_CONFLICT'];
     if (record.file) {
       if (expired(record) || record.cleaned) return [410, 'ATTACHMENT_EXPIRED'];
-      if (record.file.byteSize !== byteSize || record.file.contentSha256 !== hash) return [409, 'ATTACHMENT_CONFLICT'];
+      if (record.file.mime !== mime || record.file.byteSize !== byteSize || record.file.contentSha256 !== hash) return [409, 'ATTACHMENT_CONFLICT'];
       if (!available(record.file)) return unavailable;
     } else if (used(record.input.targetAiclawId) + byteSize > config.maxInstanceBytes ||
         used() + byteSize > config.maxTotalBytes) return capacity;
   }
 
-  async function upload(req, res, record, authorize, reply) {
+  async function upload(req, res, record, authorize, reply, image = false) {
+    const mime = image ? req.headers['content-type'] : undefined;
     const headers = req.headers;
     const attempt = { runId: record?.runId, epoch: headers['x-connection-epoch'], bytes: 0, at: performance.now() };
     attempts.push(attempt);
@@ -96,16 +98,17 @@ export function markdownStore({ root, now, limits, runs, faults }) {
       return finish(405, 'METHOD_NOT_ALLOWED');
     }
     if (required.some(key => req.headersDistinct[key]?.length !== 1) || forbidden.some(key => key in headers) ||
-        headers['x-aiclaw-protocol'] !== protocol || headers['content-type'] !== contentType ||
+        headers['x-aiclaw-protocol'] !== (image ? imageProtocol : protocol) ||
+        (image ? !imageType(mime) : headers['content-type'] !== contentType) ||
         !/^[1-9]\d*$/.test(headers['content-length']) || !/^[a-f0-9]{64}$/.test(headers['x-content-sha256']))
       return finish(400, 'INVALID_ARGUMENT');
     const denied = authorize();
     if (denied) return finish(...denied);
     const byteSize = Number(headers['content-length']);
     const contentSha256 = headers['x-content-sha256'];
-    if (byteSize < 262145) return finish(400, 'INVALID_ARGUMENT');
+    if (!image && byteSize < 262145) return finish(400, 'INVALID_ARGUMENT');
     if (byteSize > config.maxAttachmentBytes) return finish(413, 'RESULT_ATTACHMENT_TOO_LARGE');
-    const rejection = check(record, byteSize, contentSha256);
+    const rejection = check(record, byteSize, contentSha256, mime);
     if (rejection) return finish(...rejection);
     if (active >= config.maxConcurrentUploads) return finish(...capacity);
     active++;
@@ -128,7 +131,7 @@ export function markdownStore({ root, now, limits, runs, faults }) {
     }, config.uploadTimeoutSeconds * 1000);
     res.once('close', release);
     try {
-      fd = openSync(temp, 'wx', 0o600);
+      fd = openSync(temp, 'wx+', 0o600);
       const hash = createHash('sha256');
       const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
       let first = true;
@@ -138,7 +141,7 @@ export function markdownStore({ root, now, limits, runs, faults }) {
         if (attempt.bytes > byteSize) return finish(...mismatch);
         if (faults.interruptUpload > 0) { faults.interruptUpload--; return res.destroy(); }
         if (attempt.status || res.destroyed) return;
-        try {
+        if (!image) try {
           const text = decoder.decode(chunk, { stream: true });
           if (text.includes('\r') || (first && text.startsWith('\uFEFF'))) invalid = true;
           if (text.length) first = false;
@@ -146,17 +149,18 @@ export function markdownStore({ root, now, limits, runs, faults }) {
         hash.update(chunk);
         writeFileSync(fd, chunk);
       }
-      try { decoder.decode(); } catch { invalid = true; }
+      if (image) invalid = !framed(fd, mime, attempt.bytes);
+      else try { decoder.decode(); } catch { invalid = true; }
       if (invalid || attempt.bytes !== byteSize || hash.digest('hex') !== contentSha256) return finish(...mismatch);
       fsyncSync(fd);
       await faults.beforeRegister?.(attempt);
       if (attempt.status) return;
       if (performance.now() >= deadline) return finish(408, 'UPLOAD_TIMEOUT');
-      const error = authorize() ?? check(record, byteSize, contentSha256);
+      const error = authorize() ?? check(record, byteSize, contentSha256, mime);
       if (error) return finish(...error);
       if (res.destroyed) return;
       if (!record.file) {
-        const file = { attachmentId, byteSize, contentSha256,
+        const file = { attachmentId, byteSize, contentSha256, ...(image && { mime, runId: record.runId }),
           stagedExpiresAt: new Date(now() + config.stagedTtlSeconds * 1000).toISOString() };
         renameSync(temp, path(file));
         try {
@@ -201,11 +205,13 @@ export function markdownStore({ root, now, limits, runs, faults }) {
     }
     const human = humanTokens.get(req.headers.authorization?.replace(/^Bearer /, ''));
     if (!human || !req.headers.authorization.startsWith('Bearer ')) return reply(401, 'UNAUTHORIZED');
-    if (req.headers['x-aiclaw-protocol'] !== protocol || req.headersDistinct.authorization.length !== 1)
+    if (![protocol, imageProtocol].includes(req.headers['x-aiclaw-protocol']) ||
+        req.headersDistinct['x-aiclaw-protocol']?.length !== 1 || req.headersDistinct.authorization.length !== 1)
       return reply(400, 'INVALID_ARGUMENT');
     collect();
     const record = Array.from(runs.values()).find(r => r.event?.messageId === messageId);
-    if (!record || !inScope(human, record) || record.file.attachmentId !== attachmentId || human.roomId !== record.input.roomId ||
+    if (!record || (record.file.mime ? imageProtocol : protocol) !== req.headers['x-aiclaw-protocol'] ||
+        !inScope(human, record) || record.file.attachmentId !== attachmentId || human.roomId !== record.input.roomId ||
         human.memberEpoch !== record.memberEpoch || !visible(record)) return reply(404, 'ATTACHMENT_NOT_FOUND');
     if (expired(record) || record.cleaned) return reply(410, 'ATTACHMENT_EXPIRED');
     readers.set(record, (readers.get(record) ?? 0) + 1);
@@ -214,7 +220,7 @@ export function markdownStore({ root, now, limits, runs, faults }) {
       if (!available(file)) return reply(...unavailable);
       await faults.readAdmitted?.();
       res.writeHead(200, { 'Content-Length': file.byteSize, 'X-Content-SHA256': file.contentSha256,
-        'Content-Type': contentType, 'Content-Disposition': 'attachment; filename="result.md"',
+        'Content-Type': file.mime ?? contentType, 'Content-Disposition': 'attachment; filename="' + record.event.attachment.fileName + '"',
         'Cache-Control': 'private, no-store' });
       if (faults.truncateDownload) { res.write('x'); return setImmediate(() => res.destroy()); }
       await pipeline(createReadStream(path(file)), res);
@@ -231,8 +237,10 @@ export function markdownStore({ root, now, limits, runs, faults }) {
   function event(record, pointer) {
     const { attachmentId, byteSize, contentSha256 } = record.file;
     const { roomId, inReplyTo, replyMessageId: messageId, replySeq: seq } = pointer;
-    return { messageId, roomId, inReplyTo, seq, type: 'FILE',
-      attachment: { attachmentId, fileName: 'result.md', contentType, byteSize, contentSha256,
+    const { mime } = record.file;
+    const fileName = mime === 'image/png' ? 'result.png' : mime === 'image/jpeg' ? 'result.jpg' : 'result.md';
+    return { messageId, roomId, inReplyTo, seq, type: mime ? 'IMAGE' : 'FILE',
+      attachment: { attachmentId, fileName, contentType: mime ?? contentType, byteSize, contentSha256,
         expiresAt: new Date(now() + config.publishedTtlSeconds * 1000).toISOString() } };
   }
   return { config, dir, inScope, attempts, used, commit, upload, reader, readerIdentity, download, collect, expired, available, event,

@@ -48,8 +48,14 @@ export type StopEvidence = Readonly<{
   ref: string;
   nativeTurnRef?: string;
 }>;
+/** Current attempt only. No filesystem references or remote URLs. */
+export type OutputImage = Readonly<{
+  attempt: string;
+  mime: "image/png" | "image/jpeg";
+  bytes: Uint8Array;
+}>;
 export type End =
-  | { kind: "completed"; text: string; requiresNewMessage?: boolean; evidence: StopEvidence }
+  | { kind: "completed"; text: string; image?: OutputImage; requiresNewMessage?: boolean; evidence: StopEvidence }
   | { kind: "no_reply" | "aborted" | "failed"; evidence: StopEvidence }
   | { kind: "unknown" };
 export interface AdapterSession {

@@ -1,9 +1,10 @@
 import { appRequestKind, userQuestionOf, createRuntimeRegistry, defaultRuntimes, promptAndWait } from '@botiverse/oar';
 import type { Runtime, Event, AvailableInstallation } from '@botiverse/oar';
-import type { Capability, Config, End, HostAdapter, PublicEventBody, Question, QuestionMode, RunKey } from '@aiclaw/host-adapter-sdk';
+import type { Capability, Config, End, OutputImage, HostAdapter, PublicEventBody, Question, QuestionMode, RunKey } from '@aiclaw/host-adapter-sdk';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { realpath } from 'node:fs/promises';
+import { validOutput } from './images.js';
 import { runKey } from './execution.js';
 import { previewLimits } from './run-preview.js';
 
@@ -109,6 +110,8 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
           const ended: Extract<Event, { kind: 'turn_ended' }>[] = [];
           active = key;
           let requiresNewMessage = false;
+          let output: OutputImage | undefined;
+          let invalidImage = false;
           let seq = 0;
           let span: string | undefined;
           let lastRecord = -1;
@@ -152,6 +155,10 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
             }
             if (!span || record.spanId !== span || record.body.elided) return;
             const { type, native } = record.body;
+            if (extra.includes(runtime) && type === 'aiclaw/output-image.v1') {
+              if (output || !validOutput(native, key.attempt)) invalidImage = true;
+              else output = native;
+            }
             if (questionMode === 'next_message' && type === 'aiclaw/next-message.v1') requiresNewMessage = true;
             // OAR's generic reasoning text loses provenance and can contain raw reasoning.
             if (seq <= previewLimits.events && extra.includes(runtime) && type === 'aiclaw/public-thinking-summary.v1' && native && typeof native === 'object' &&
@@ -184,6 +191,9 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
             if (!observed || observed.outcome.kind !== outcome.outcome.kind) return { kind: 'unknown' };
             const evidence = { ref: JSON.stringify([key.executionId, key.attempt]), nativeTurnRef: observed.spanId };
             if (outcome.outcome.kind === 'completed') {
+              if (invalidImage || (output && (observed.spanId !== span || observed.inputId !== key.attempt)))
+                return { kind: 'failed', evidence };
+              if (output) return { kind: 'completed', text: outcome.text ?? '', image: output, evidence };
               if (!outcome.text) return { kind: 'no_reply', evidence };
               return { kind: 'completed', text: outcome.text, evidence, requiresNewMessage };
             }

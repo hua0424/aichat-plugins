@@ -1,15 +1,17 @@
 import WebSocket from 'ws';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, mkdirSync, mkdtempSync, openAsBlob, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, mkdirSync, mkdtempSync, openAsBlob, readdirSync, rmSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Input, RunKey } from '@aiclaw/host-adapter-sdk';
 import { candidate, readConfig, type SessionLock, type Settings } from './config.js';
 import { ManagedExecutor, type ExecutorIdentity } from './managed.js';
 import { endRef, type Go } from './execution.js';
-import { frame, inlineLimit, markdown, markdownContentType, markdownProtocol, markdownResultDigest, opaque,
+import { attachmentLimit, imageProtocol, imageResultDigest, type ImageResult, type Attachment, frame, inlineLimit,
+  markdown, markdownContentType, markdownProtocol, markdownResultDigest, opaque,
   resultDigest, sha, trigger, utc, version, type MarkdownResult, type Result, type Trigger } from './protocol.js';
-import { markdownCapability, markdownFilename, verifiedMarkdownPath, type MarkdownFile } from './markdown-result.js';
+import { markdownCapability, markdownFilename, verifiedFile, type ResultFile } from './markdown-result.js';
+import { downloadImage, imageFilename, validOutput, type ImageFile } from './images.js';
 import { previewLimits, previewOffered, previewProtocol, type PreviewUpdate } from './run-preview.js';
 import { fields, questionProtocol } from './questions.js';
 import { invalidateQuestions, LiveQuestions, type QuestionLedger } from './live-questions.js';
@@ -22,7 +24,9 @@ import { alias, managementProtocol, resolveAgent, validChoice, type Choice } fro
 
 type Phase = 'queued' | 'go_committed' | 'running' | 'waiting_input' | 'recovering' | 'settled';
 type Outbox = { digest: string; status?: 'confirmed' | 'rejected'; reason?: string } &
-  ({ payload: Result; markdown?: never } | { markdown: MarkdownFile; payload?: never });
+  ({ payload: Result; markdown?: never; image?: never } |
+   { markdown: ResultFile; image?: never; payload?: never } |
+   { image: ImageFile; markdown?: never; payload?: never });
 interface Delivery extends QuestionLedger {
   input: Trigger & { resources?: Partial<Choice>; channel?: ChannelVersion };
   triggerDigest?: string;
@@ -64,7 +68,7 @@ interface LivePreview {
   textTail: { text_delta: string; thinking_summary: string };
   fence?: { connection: Connection; requestId: string; resolve: () => void };
 }
-type Stage = 'management' | 'login' | 'profile' | 'ticket' | 'ws.auth' | 'ws.ready' | 'ws' | 'result' | 'markdown' | 'attachment' | 'ledger';
+type Stage = 'management' | 'login' | 'profile' | 'ticket' | 'ws.auth' | 'ws.ready' | 'ws' | 'result' | 'upload' | 'attachment' | 'ledger';
 export class ProtocolError extends Error {
   constructor(readonly stage: Stage, reason: string) { super(reason); }
 }
@@ -73,7 +77,8 @@ class HttpError extends Error {
     readonly retryAfter?: string | null) { super(`HTTP ${status}`); }
 }
 class ProfileVersionUnavailable extends Error {}
-class MarkdownDeliveryError extends Error {}
+class ImageUnsupported extends Error {}
+class FileDeliveryError extends Error {}
 const keyOf = (id: string) => '#' + id;
 const profileBudget = 5_000;
 const pendingLimit = 1024;
@@ -111,6 +116,7 @@ export class Host {
   #profileFloor = 0n;
   #maxText = inlineLimit;
   #maxMarkdown?: number;
+  #imagesEnabled = false;
   #previewEnabled = false;
   #questionsEnabled = false;
   readonly #questions = new Map<string, LiveQuestions>();
@@ -133,6 +139,8 @@ export class Host {
       throw Error('Channel mode requires a separate instance');
     if (!identity.managed?.groups && Object.values(ledger.deliveries).some(d => d.triggerDigest))
       throw Error('Group ledger requires group negotiation');
+    if (!identity.mockImages && Object.values(ledger.deliveries).some(d => d.input.message.kind === 'IMAGES' || d.outbox?.image))
+      throw Error('Image ledger requires image negotiation');
     this.#ledger = ledger;
     this.#profileFloor = BigInt(ledger.profileFloor ?? '0');
     for (const delivery of Object.values(ledger.deliveries)) {
@@ -146,10 +154,11 @@ export class Host {
       }
     }
     mkdirSync(root, { recursive: true, mode: 0o700 });
-    const committed = new Set(Object.values(ledger.deliveries).filter(item => item.outbox?.markdown && item.runId)
-      .map(item => markdownFilename(item.input.deliveryId, item.runId!)));
+    const committed = new Set(Object.values(ledger.deliveries).filter(item => (item.outbox?.markdown || item.outbox?.image) && item.runId)
+      .map(item => (item.outbox?.image ? imageFilename : markdownFilename)(item.input.deliveryId, item.runId!)));
     for (const file of readdirSync(root)) {
-      if (/^result-[a-f0-9]{64}\.md(?:\.[a-f0-9-]{36}\.tmp)?$/.test(file) && !committed.has(file))
+      if (/^input-[a-zA-Z0-9]{6}$/.test(file)) rmSync(join(root, file), { recursive: true, force: true });
+      if (/^result-[a-f0-9]{64}\.(?:md|image)(?:\.[a-f0-9-]{36}\.tmp)?$/.test(file) && !committed.has(file))
         rmSync(join(root, file), { force: true });
     }
     this.#persist();
@@ -167,26 +176,27 @@ export class Host {
       connection.ws.send(frame(type, payload, requestId));
   }
 
-  async #request(stage: Stage, path: string, { body, range, timeout = 8_000, upload, headers: extra }:
-    { body?: object; range?: string; timeout?: number; upload?: Blob; headers?: Record<string, string> } = {}) {
+  async #request(stage: Stage, path: string, { body, range, head, timeout = 8_000, upload, headers: extra }:
+    { body?: object; head?: boolean; range?: string; timeout?: number; upload?: Blob; headers?: Record<string, string> } = {}) {
     const headers = new Headers(extra);
     const token = stage === 'login' ? undefined : this.#token;
     if (token) headers.set('Authorization', `Bearer ${token}`);
     if (body) headers.set('Content-Type', 'application/json');
     if (range) headers.set('Range', range);
     const signals = [this.#shutdown.signal, AbortSignal.timeout(timeout)];
-    if ((stage === 'result' || stage === 'markdown') && this.#connection) signals.push(this.#connection.requests.signal);
+    if (this.#connection && (stage === 'result' || stage === 'upload' || (stage === 'attachment' && this.#imagesEnabled)))
+      signals.push(this.#connection.requests.signal);
     const response = await fetch(this.#identity.origin + path, {
-      method: upload ? 'PUT' : body ? 'POST' : 'GET', headers, body: upload ?? (body && JSON.stringify(body)),
+      method: head ? 'HEAD' : upload ? 'PUT' : body ? 'POST' : 'GET', headers, body: upload ?? (body && JSON.stringify(body)),
       redirect: 'error', signal: AbortSignal.any(signals),
     });
     if (!response.ok) {
       await response.body?.cancel();
       throw new HttpError(response.status, stage, token, response.headers.get('Retry-After'));
     }
-    if ((stage === 'markdown' || extra?.['X-AIClaw-Protocol']) && response.status !== 200) {
+    if ((stage === 'upload' || extra?.['X-AIClaw-Protocol']) && response.status !== 200) {
       await response.body?.cancel();
-      throw new MarkdownDeliveryError('RESULT_ATTACHMENT_ACK_MISMATCH');
+      throw new FileDeliveryError('RESULT_ATTACHMENT_ACK_MISMATCH');
     }
     return response;
   }
@@ -278,6 +288,7 @@ export class Host {
       if (this.#identity.managed) {
         if (!previewOffered(this.#identity.origin, true)) throw new ProtocolError('login', 'Loopback host required');
         headers['X-AIClaw-Management'] = managementProtocol;
+        if (this.#identity.mockImages) headers['X-AIClaw-Images'] = imageProtocol;
         if (this.#identity.managed.groups) headers['X-AIClaw-Groups'] = groupProtocol;
         if (this.#identity.managed.channels) headers['X-AIClaw-Channels'] = channelProtocol;
       }
@@ -295,6 +306,9 @@ export class Host {
         throw new ProtocolError('login', 'Channels protocol unavailable');
       if (this.#identity.managed?.groups && reply.capabilities.groups?.protocol !== groupProtocol)
         throw new ProtocolError('login', 'Groups protocol unavailable');
+      this.#imagesEnabled = this.#identity.managed?.groups === true && this.#identity.mockImages === true &&
+        reply.capabilities.images?.protocol === imageProtocol && reply.capabilities.images.maxAttachmentBytes === attachmentLimit;
+      if (this.#identity.managed && this.#identity.mockImages && !this.#imagesEnabled) throw new ProtocolError('login', 'Images protocol unavailable');
       this.#token = reply.accessToken;
       this.#maxText = Math.min(inlineLimit, reply.capabilities.maxTextBytes);
       this.#maxMarkdown = markdownCapability(this.#identity.origin, this.#identity.mockMarkdownResult,
@@ -562,14 +576,14 @@ export class Host {
       const state = ledger.states[scope] = configure(current, resources);
       return finish({ state });
     }
-    const input = trigger(payload.trigger);
+    const input = trigger(payload.trigger, this.#imagesEnabled);
     const nested = (payload.trigger as { channel?: unknown })?.channel;
     if (!validChannel(nested) || nested.channelId !== channel.channelId || !sameVersion(channel, nested) ||
         action !== 'message' || !input || input.roomId !== roomId || input.targetAiclawId !== aiclawId ||
         input.connectionEpoch !== connection.epoch || input.deliveryId !== operationId ||
         (input.message.mentions.length && (!managed.groups || input.message.mentions.length !== 1 ||
           input.message.mentions[0] !== aiclawId)) ||
-        this.#ledger.deliveries[keyOf(operationId)] || input.message.kind !== 'TEXT')
+        this.#ledger.deliveries[keyOf(operationId)] || (input.message.kind !== 'TEXT' && input.message.kind !== 'IMAGES'))
       return finish({ error: 'INVALID_ARGUMENT' });
     if (!completeChoice(current.resources, managed.policy) || !current.sessionRef)
       return finish({ error: 'CONFIGURATION_REQUIRED' });
@@ -738,7 +752,7 @@ export class Host {
     }
     if (type === 'run.query' && opaque(requestId) && opaque(payload.runId)) {
       const delivery = this.#findRun(payload.runId);
-      const terminal = delivery?.outbox?.payload ?? (delivery && this.#markdownSnapshot(delivery));
+      const terminal = delivery?.outbox?.payload ?? (delivery && this.#fileSnapshot(delivery));
       this.#send(connection, 'run.snapshot', terminal ? { runId: payload.runId, ...terminal, terminal: true } : {
         runId: payload.runId, state: delivery?.phase === 'queued' || delivery?.phase === 'go_committed' ? 'QUEUED' :
           delivery?.phase === 'running' || delivery?.phase === 'waiting_input' ? 'RUNNING' : 'UNKNOWN_AFTER_RESTART', terminal: false,
@@ -784,49 +798,67 @@ export class Host {
 
   #retry = new WeakMap<Outbox, { delay: number; at: number }>();
 
-  #markdownSnapshot(delivery: Delivery): MarkdownResult | undefined {
+  #fileSnapshot(delivery: Delivery): MarkdownResult | ImageResult | undefined {
     const outbox = delivery.outbox;
-    if (!outbox?.markdown?.reference || outbox.status === 'rejected' || !this.#maxMarkdown ||
-        outbox.markdown.byteSize > this.#maxMarkdown || !this.#verifiedMarkdown(delivery, outbox.markdown)) return;
-    return this.#markdownPayload(outbox.markdown.reference.attachmentId);
+    const file = outbox?.image ?? outbox?.markdown;
+    if (!file?.reference || outbox?.status === 'rejected' || delivery.revoked) return;
+    const fd = this.#verifiedResult(delivery, file);
+    if (fd === undefined) return;
+    closeSync(fd);
+    return this.#filePayload(file);
   }
 
-  #markdownPayload(attachmentId: string): MarkdownResult {
-    return { state: 'COMPLETED', result: { kind: 'MARKDOWN_ATTACHMENT', body: { attachmentId } } };
+  #filePayload(file: ResultFile | ImageFile): MarkdownResult | ImageResult {
+    const body = { attachmentId: file.reference!.attachmentId };
+    return 'mime' in file ? { state: 'COMPLETED', result: { kind: 'IMAGE', body } } :
+      { state: 'COMPLETED', result: { kind: 'MARKDOWN_ATTACHMENT', body } };
   }
 
-  #verifiedMarkdown(delivery: Delivery, file: MarkdownFile) {
+  #verifiedResult(delivery: Delivery, file: ResultFile | ImageFile) {
     if (file.reference && (!opaque(file.reference.attachmentId) || !utc(file.reference.stagedExpiresAt))) return;
-    if (file.byteSize > inlineLimit && delivery.outbox?.digest === markdownResultDigest(file.byteSize, file.contentSha256))
-      return verifiedMarkdownPath(this.root, delivery.input.deliveryId, delivery.runId!, file);
+    const image = 'mime' in file;
+    if (image ? !this.#imagesEnabled || !delivery.outbox?.image :
+      !this.#maxMarkdown || file.byteSize <= inlineLimit || file.byteSize > this.#maxMarkdown) return;
+    const digest = image ? imageResultDigest(file.mime, file.byteSize, file.contentSha256) :
+      markdownResultDigest(file.byteSize, file.contentSha256);
+    if (delivery.outbox?.digest !== digest) return;
+    const name = (image ? imageFilename : markdownFilename)(delivery.input.deliveryId, delivery.runId!);
+    return verifiedFile(join(this.root, name), file);
   }
 
-  async #prepareMarkdown(connection: Connection, delivery: Delivery, file: MarkdownFile, owns: () => boolean) {
-    if (!this.#maxMarkdown) throw new MarkdownDeliveryError('RESULT_ATTACHMENT_UNSUPPORTED');
-    if (file.byteSize > this.#maxMarkdown) throw new MarkdownDeliveryError('RESULT_ATTACHMENT_TOO_LARGE');
-    const path = this.#verifiedMarkdown(delivery, file);
-    if (!path) throw new MarkdownDeliveryError('RESULT_ATTACHMENT_LOCAL_INTEGRITY');
-    if (!file.reference) {
-      const upload = await openAsBlob(path).catch(() => {
-        throw new MarkdownDeliveryError('RESULT_ATTACHMENT_LOCAL_INTEGRITY');
+  async #prepareFile(connection: Connection, delivery: Delivery, file: ResultFile | ImageFile, owns: () => boolean) {
+    const image = 'mime' in file;
+    const limit = image ? this.#imagesEnabled && attachmentLimit : this.#maxMarkdown;
+    if (!limit) throw new FileDeliveryError('RESULT_ATTACHMENT_UNSUPPORTED');
+    if (file.byteSize > limit) throw new FileDeliveryError('RESULT_ATTACHMENT_TOO_LARGE');
+    const fd = this.#verifiedResult(delivery, file);
+    if (fd === undefined) throw new FileDeliveryError('RESULT_ATTACHMENT_LOCAL_INTEGRITY');
+    try {
+      if (file.reference) return this.#filePayload(file);
+      const upload = await openAsBlob('/proc/self/fd/' + fd).catch(() => {
+        throw new FileDeliveryError('RESULT_ATTACHMENT_LOCAL_INTEGRITY');
       });
       if (!owns()) return;
-      if (upload.size !== file.byteSize) throw new MarkdownDeliveryError('RESULT_ATTACHMENT_LOCAL_INTEGRITY');
-      const reply = await parseJson(await this.#request('markdown',
-        `/api/v2/mock/plugin/runs/${encodeURIComponent(delivery.runId!)}/markdown-result`, {
-          upload, timeout: 65_000, headers: { 'X-AIClaw-Protocol': markdownProtocol,
-            'X-Connection-Epoch': connection.epoch!, 'Content-Type': markdownContentType,
-            'X-Content-SHA256': file.contentSha256 },
-        }), 'markdown');
+      if (upload.size !== file.byteSize) throw new FileDeliveryError('RESULT_ATTACHMENT_LOCAL_INTEGRITY');
+      const route = image ? 'image-result' : 'markdown-result';
+      const reply = await parseJson(await this.#request('upload',
+        '/api/v2/mock/plugin/runs/' + encodeURIComponent(delivery.runId!) + '/' + route, {
+          upload, timeout: 65_000, headers: { 'X-AIClaw-Protocol': image ? imageProtocol : markdownProtocol,
+            'X-Connection-Epoch': connection.epoch!, 'Content-Type': image ? file.mime : markdownContentType,
+            ...(image && { 'X-Trigger-Digest': delivery.triggerDigest! }), 'X-Content-SHA256': file.contentSha256 },
+        }), 'upload');
       if (!owns()) return;
       if (!opaque(reply?.attachmentId) || reply.byteSize !== file.byteSize ||
+          (image && (reply.mime !== file.mime || reply.runId !== delivery.runId)) ||
           reply.contentSha256 !== file.contentSha256 || !utc(reply.stagedExpiresAt))
-        throw new MarkdownDeliveryError('RESULT_ATTACHMENT_ACK_MISMATCH');
-      if (!this.#verifiedMarkdown(delivery, file)) throw new MarkdownDeliveryError('RESULT_ATTACHMENT_LOCAL_INTEGRITY');
+        throw new FileDeliveryError('RESULT_ATTACHMENT_ACK_MISMATCH');
+      const checked = this.#verifiedResult(delivery, file);
+      if (checked === undefined) throw new FileDeliveryError('RESULT_ATTACHMENT_LOCAL_INTEGRITY');
+      closeSync(checked);
       file.reference = { attachmentId: reply.attachmentId, stagedExpiresAt: reply.stagedExpiresAt };
       this.#persist();
-    }
-    return this.#markdownPayload(file.reference.attachmentId);
+      return this.#filePayload(file);
+    } finally { closeSync(fd); }
   }
 
   async #flush(connection: Connection) {
@@ -840,9 +872,12 @@ export class Host {
     connection.sending = outbox;
     const owns = () => !delivery.revoked && this.#isReady(connection) && connection.sending === outbox && delivery.outbox === outbox;
     try {
-      const payload = outbox.markdown ? await this.#prepareMarkdown(connection, delivery, outbox.markdown, owns) : outbox.payload;
+      const file = outbox.image ?? outbox.markdown;
+      const payload = file ? await this.#prepareFile(connection, delivery, file, owns) : outbox.payload;
       if (!payload || !owns()) return;
-      const headers = outbox.markdown ? { 'X-AIClaw-Protocol': markdownProtocol } : undefined;
+      const headers: Record<string, string> | undefined = outbox.image ?
+        { 'X-AIClaw-Protocol': imageProtocol, 'X-Trigger-Digest': delivery.triggerDigest! } :
+        outbox.markdown ? { 'X-AIClaw-Protocol': markdownProtocol } : undefined;
       const reply = await parseJson(await this.#request('result',
         `/api/v2/plugin/runs/${encodeURIComponent(delivery.runId!)}/result`,
         { headers, body: { connectionEpoch: connection.epoch, ...payload } }), 'result');
@@ -858,11 +893,11 @@ export class Host {
     } catch (error) {
       if (!owns()) return;
       const rejectedHttp = error instanceof HttpError && [400, 403, 404, 405, 409, 410, 413, 422].includes(error.status);
-      if (error instanceof MarkdownDeliveryError || rejectedHttp || (outbox.markdown && error instanceof ProtocolError)) {
+      if (error instanceof FileDeliveryError || rejectedHttp || ((outbox.markdown || outbox.image) && error instanceof ProtocolError)) {
         outbox.status = 'rejected';
-        if (outbox.markdown) {
-          if (error instanceof MarkdownDeliveryError) outbox.reason = error.message;
-          else if (rejectedHttp) outbox.reason = (error.stage === 'markdown' ? 'UPLOAD_HTTP_' : 'RESULT_HTTP_') + error.status;
+        if (outbox.markdown || outbox.image) {
+          if (error instanceof FileDeliveryError) outbox.reason = error.message;
+          else if (rejectedHttp) outbox.reason = (error.stage === 'upload' ? 'UPLOAD_HTTP_' : 'RESULT_HTTP_') + error.status;
           else outbox.reason = 'RESULT_ATTACHMENT_ACK_MISMATCH';
         }
         this.#persist();
@@ -893,18 +928,18 @@ export class Host {
     this.#reportStopped(delivery);
   }
 
-  #recordMarkdown(delivery: Delivery, session: SessionLock, text: string) {
-    const bytes = Buffer.from(text);
+  #recordFile(delivery: Delivery, session: SessionLock, bytes: Uint8Array, mime?: ImageFile['mime']) {
     const { length: byteSize } = bytes;
     const contentSha256 = sha(bytes);
-    const path = join(this.root, markdownFilename(delivery.input.deliveryId, delivery.runId!));
+    const path = join(this.root, (mime ? imageFilename : markdownFilename)(delivery.input.deliveryId, delivery.runId!));
     try { saveBytes(path, bytes, 0o400); }
     catch {
-      const error = new ProtocolError('ledger', 'Markdown file write failed');
+      const error = new ProtocolError('ledger', 'Result file write failed');
       this.#fatal(error);
       throw error;
     }
-    delivery.outbox = { markdown: { byteSize, contentSha256 }, digest: markdownResultDigest(byteSize, contentSha256) };
+    delivery.outbox = mime ? { image: { mime, byteSize, contentSha256 }, digest: imageResultDigest(mime, byteSize, contentSha256) } :
+      { markdown: { byteSize, contentSha256 }, digest: markdownResultDigest(byteSize, contentSha256) };
     delivery.phase = 'settled';
     if (session.slot === delivery.runId) delete session.slot;
     this.#persist();
@@ -949,11 +984,22 @@ export class Host {
         this.#persist();
         if (input.message.kind === 'TEXT') agentInput = { text: input.message.body.text, images: [] };
         else {
-          if (input.message.kind !== 'IMAGE' || !ready.capabilities.includes('images'))
+          if (input.message.kind === 'FILE') throw Error('Unsupported file');
+          if (!ready.capabilities.includes('images')) {
+            if (this.#imagesEnabled) throw new ImageUnsupported();
             throw Error('Unsupported input');
+          }
           if (!agentInput) {
             materials = mkdtempSync(join(this.root, 'input-'));
-            agentInput = await this.#attachment(input, materials);
+            const message = input.message;
+            const mixed = message.kind === 'IMAGES';
+            const images = [];
+            const attachments = mixed ? message.body.images : [message.body];
+            for (const meta of attachments) {
+              images.push(await downloadImage(meta, materials, images.length, mixed,
+                offset => this.#attachment(delivery, meta, offset)));
+            }
+            agentInput = { text: mixed ? message.body.text : '', images };
           }
         }
         if (!this.#meetsFloor(profile.configVersion, input)) continue;
@@ -985,6 +1031,7 @@ export class Host {
           this.#previews.set(key.runId, live);
         }
         command.questions = this.#questionsEnabled;
+        command.images = this.#imagesEnabled;
         const grouped = input.channel && input.message.mentions.length === 1;
         const questions = new LiveQuestions(delivery, waiting => {
           delivery.phase = waiting ? 'waiting_input' : 'running';
@@ -992,7 +1039,22 @@ export class Host {
         }, message => unit.question(key, message));
         try {
           const reply = await unit.run(command, 120_000, {
-            permit: grouped ? stage => this.#permit(delivery, stage) : undefined,
+            permit: grouped || input.message.kind === 'IMAGES' ? async stage => {
+              if (grouped) await this.#permit(delivery, stage);
+              if (input.message.kind === 'IMAGES') {
+                const connection = this.#connection;
+                for (const [i, meta] of input.message.body.images.entries()) {
+                  await this.#attachment(delivery, meta);
+                  if (stage === 'start') {
+                    const fd = verifiedFile(command.input.images[i].path, { byteSize: meta.byteSize, contentSha256: meta.sha256 });
+                    if (fd === undefined) throw Error('Local image changed');
+                    closeSync(fd);
+                  }
+                }
+                if (connection !== this.#connection || input.message.body.images.some(meta => Date.parse(meta.expiresAt) <= Date.now()))
+                  throw Error('Image permission expired');
+              }
+            } : undefined,
             prepared: executor => {
               available();
               if (!this.#meetsFloor(profile.configVersion, input)) throw new ProfileVersionUnavailable();
@@ -1026,6 +1088,10 @@ export class Host {
           });
           this.#questions.delete(key.runId);
           invalidateQuestions(delivery);
+          if (reply?.type === 'unsupported') {
+            started = false;
+            throw new ImageUnsupported();
+          }
           if (reply?.type !== 'ended' || reply.end.kind === 'unknown' || reply.end.evidence.ref !== endRef(key))
             throw Error('Unknown attempt');
           if (reply.idle && unit.matches(command)) this.#idle.set(room, unit);
@@ -1035,11 +1101,15 @@ export class Host {
             this.#settle(delivery, session, { state: 'CANCELLED' });
           } else if (delivery.questionFailure) {
             this.#settle(delivery, session, { state: 'FAILED', failureCode: delivery.questionFailure });
+          } else if (end.kind === 'completed' && end.image !== undefined) {
+            if (!command.images || !ready.capabilities.includes('images') || !validOutput(end.image, key.attempt) || end.text !== '')
+              this.#settle(delivery, session, { state: 'FAILED', failureCode: 'INVALID_IMAGE_RESULT' });
+            else this.#recordFile(delivery, session, end.image.bytes, end.image.mime);
           } else if (end.kind === 'completed') {
             const text = markdown(end.text);
             const byteSize = Buffer.byteLength(text);
             if (byteSize > inlineLimit) {
-              this.#recordMarkdown(delivery, session, text);
+              this.#recordFile(delivery, session, Buffer.from(text));
             } else if (byteSize > this.#maxText) {
               delivery.retainedMarkdown = text;
               delivery.phase = 'settled';
@@ -1072,48 +1142,37 @@ export class Host {
         delivery.phase = 'recovering';
         this.#persist();
       } else {
-        const failureCode = error instanceof ProfileVersionUnavailable ? 'PROFILE_VERSION_UNAVAILABLE' : 'LOCAL_EXECUTION_UNAVAILABLE';
+        const failureCode = error instanceof ImageUnsupported ? 'IMAGES_UNSUPPORTED' :
+          error instanceof ProfileVersionUnavailable ? 'PROFILE_VERSION_UNAVAILABLE' : 'LOCAL_EXECUTION_UNAVAILABLE';
         this.#settle(delivery, session, { state: 'FAILED', failureCode });
       }
     } finally {
-      if (materials && !started) rmSync(materials, { recursive: true, force: true });
+      if (materials) rmSync(materials, { recursive: true, force: true });
       this.#busy.delete(room);
     }
   }
 
-  async #attachment(input: Trigger, root: string): Promise<Input> {
-    if (input.message.kind !== 'IMAGE') throw Error('Unsupported input');
-    const meta = input.message.body;
-    if (meta.contentType !== 'image/png' && meta.contentType !== 'image/jpeg') throw Error('Unsupported media');
-    const route = `/api/v2/plugin/deliveries/${encodeURIComponent(input.deliveryId)}/attachments/${encodeURIComponent(meta.attachmentId)}/content`;
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (let attempt = 0; attempt < 3 && total < meta.byteSize; attempt++) {
-      const offset = total;
-      const response = await this.#request('attachment', route, { range: offset ? `bytes=${offset}-` : undefined });
-      const expectedRange = offset ? `bytes ${offset}-${meta.byteSize - 1}/${meta.byteSize}` : null;
-      if (response.status !== (offset ? 206 : 200) || response.headers.get('content-type') !== meta.contentType ||
-          response.headers.get('content-range') !== expectedRange ||
-          Number(response.headers.get('content-length')) !== meta.byteSize - offset || !response.body) {
-        await response.body?.cancel();
-        throw Error('Attachment metadata mismatch');
-      }
-      try {
-        for await (const chunk of response.body) {
-          total += chunk.byteLength;
-          if (total > meta.byteSize) throw Error('Attachment too long');
-          chunks.push(chunk);
-        }
-      } catch (error) {
-        if (total >= meta.byteSize || attempt === 2) throw error;
-      }
+  async #attachment(delivery: Delivery, meta: Attachment, offset?: number) {
+    const { input } = delivery;
+    const strict = input.message.kind === 'IMAGES';
+    const connection = this.#connection;
+    if (strict && (!this.#isReady(connection) || delivery.revoked || !this.#imagesEnabled ||
+        Date.parse(meta.expiresAt) <= Date.now())) throw Error('Image unavailable');
+    const route = '/api/v2/plugin/deliveries/' + encodeURIComponent(input.deliveryId) +
+      '/attachments/' + encodeURIComponent(meta.attachmentId) + '/content';
+    const response = await this.#request('attachment', route, {
+      range: offset ? 'bytes=' + offset + '-' : undefined, head: offset === undefined,
+      timeout: strict && offset !== undefined ? 65_000 : 8_000,
+      headers: strict ? { 'X-AIClaw-Images': imageProtocol, 'X-Connection-Epoch': connection!.epoch!,
+        'X-Run-Id': delivery.runId!, 'X-Trigger-Digest': delivery.triggerDigest! } : undefined,
+    });
+    if (strict && (!this.#isReady(connection) || delivery.revoked || Date.parse(meta.expiresAt) <= Date.now() ||
+        response.headers.get('x-image-state') !== 'READY' ||
+        response.headers.get('x-content-sha256') !== meta.sha256 || response.headers.get('content-type') !== meta.contentType ||
+        (offset === undefined && (response.status !== 200 || response.headers.get('content-length') !== String(meta.byteSize))))) {
+      await response.body?.cancel();
+      throw Error('Image unavailable');
     }
-    const bytes = Buffer.concat(chunks, total);
-    const signature = meta.contentType === 'image/png' ? '89504e470d0a1a0a' : 'ffd8ff';
-    if (total !== meta.byteSize || sha(bytes) !== meta.sha256 || !bytes.toString('hex', 0, signature.length / 2).startsWith(signature))
-      throw Error('Attachment integrity mismatch');
-    const path = join(root, meta.contentType === 'image/png' ? 'input.png' : 'input.jpg');
-    writeFileSync(path, bytes, { mode: 0o400, flag: 'wx' });
-    return { text: '', images: [{ path, mime: meta.contentType }] };
+    return response;
   }
 }

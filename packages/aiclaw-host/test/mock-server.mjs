@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 
 import { markdownStore, protocol, visible } from './markdown-store.mjs';
+import { imageProtocol, imageHeader, maxImage } from './images.mjs';
 import { groupHeader, groupProtocol } from './groups.mjs';
 import { channelApi, channelProtocol } from './channels.mjs';
 import { managementApi, managementProtocol, validResources } from './management.mjs';
@@ -77,7 +78,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
   const admin = management && managementApi({ auth: management, root, instances, sockets, runs, faults,
     now, send, json, trigger });
   const channelService = channels && admin && channelApi({ auth: channels, owner: management.owner, root, instances, sockets, deliveries,
-    current: admin.current, json, send, trigger, faults, validResources, store, previews });
+    current: admin.current, json, send, trigger, faults, validResources, store, previews, now, counters, attachmentReads });
   function trigger({ channel, user = 'human', resources = {}, id = 'a', deliveryId, roomId = 'room', text = 'hello', configVersion = '1',
     deadline = now() + 60_000, media, kind = 'IMAGE' }) {
     const connection = sockets.get(id);
@@ -104,18 +105,20 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
     return record;
   }
 
-  function settle(record, payload, enabled) {
+  function settle(record, payload, enabled, imagesEnabled) {
+    const image = payload.result?.kind === 'IMAGE';
     const markdown = payload.result?.kind === 'MARKDOWN_ATTACHMENT';
     if (payload.result && payload.state !== 'COMPLETED') return [400, 'INVALID_ARGUMENT'];
     store.collect();
     const { state, result, failureCode } = payload;
     let body = '';
-    if (markdown) {
-      if (!enabled || state !== 'COMPLETED' || Object.keys(payload).length !== 2 ||
+    if (markdown || image) {
+      if (!(image ? imagesEnabled : enabled) || state !== 'COMPLETED' || Object.keys(payload).length !== 2 ||
           Object.keys(result).length !== 2 || typeof result.body?.attachmentId !== 'string' ||
           !result.body.attachmentId || Object.keys(result.body).length !== 1) return [400, 'INVALID_ARGUMENT'];
-      if (record.file?.attachmentId !== result.body.attachmentId) return [404, 'ATTACHMENT_NOT_FOUND'];
-      body = ['MARKDOWN_ATTACHMENT', record.file.byteSize, record.file.contentSha256].join('\n');
+      if (record.file?.attachmentId !== result.body.attachmentId || image !== Boolean(record.file.mime)) return [404, 'ATTACHMENT_NOT_FOUND'];
+      body = (image ? ['IMAGE', record.file.mime] : ['MARKDOWN_ATTACHMENT'])
+        .concat(record.file.byteSize, record.file.contentSha256).join('\n');
     } else if (state === 'COMPLETED') {
       if (result?.kind !== 'TEXT' || typeof result.body?.text !== 'string') return [400, 'INVALID_ARGUMENT'];
       body = result.body.text;
@@ -126,10 +129,10 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       body = failureCode;
     } else if (state !== 'CANCELLED' && state !== 'NO_REPLY') return [400, 'INVALID_ARGUMENT'];
     const digest = sha(state + '\n' + body);
-    if (record.final) return record.final.digest === digest && markdown === Boolean(record.event)
+    if (record.final) return record.final.digest === digest && (markdown || image) === Boolean(record.event)
       ? [200, record.final.pointer] : [409, 'RUN_RESULT_CONFLICT'];
-    if (markdown && (record.cleaned || store.expired(record))) return [410, 'ATTACHMENT_EXPIRED'];
-    if (markdown && !store.available(record.file)) return [503, 'ATTACHMENT_UNAVAILABLE'];
+    if ((markdown || image) && (record.cleaned || store.expired(record))) return [410, 'ATTACHMENT_EXPIRED'];
+    if ((markdown || image) && !store.available(record.file)) return [503, 'ATTACHMENT_UNAVAILABLE'];
     const { roomId, message } = record.input;
     const pointer = { runId: record.runId, state, roomId, inReplyTo: message.messageId, terminal: true };
     if (state === 'COMPLETED') {
@@ -137,8 +140,8 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       pointer.replySeq = String(seq);
       pointer.replyMessageId = 'reply-' + (counters.replies + 1);
     }
-    const final = { digest, pointer, ...(markdown ? {} : { text: body }) };
-    try { store.commit(record, { final, ...(markdown ? { event: store.event(record, pointer) } : {}) }); }
+    const final = { digest, pointer, ...(markdown || image ? {} : { text: body }), ...(state === 'FAILED' && { failureCode }) };
+    try { store.commit(record, { final, ...(markdown || image ? { event: store.event(record, pointer) } : {}) }); }
     catch { return [503, 'ATTACHMENT_UNAVAILABLE']; }
     previews.release(record);
     if (pointer.replySeq) {
@@ -168,6 +171,8 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       const url = new URL(req.url, 'http://mock');
       if (channelService?.groups && url.pathname === '/api/v2/mock/groups')
         return await channelService.groups.handle(req, res, reply);
+      const stage = /^\/api\/v2\/mock\/channels\/([^/]+)\/([^/]+)\/([^/]+)\/images$/.exec(url.pathname);
+      if (channelService && stage) return await channelService.stage(req, res, ...stage.slice(1), reply);
       const channelPath = /^\/api\/v2\/mock\/channels\/([^/]+)$/.exec(url.pathname);
       if (channelService && channelPath) return await channelService.handle(req, res, channelPath[1], reply);
       if (admin && (url.pathname.startsWith('/api/v2/mock/management/') || url.pathname.startsWith('/api/v2/aiclaw/')))
@@ -191,9 +196,11 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
           ? (Object.hasOwn(faults, 'previewCapability') ? faults.previewCapability : { protocol: previewProtocol }) : undefined;
         const negotiated = questions && req.headers['x-aiclaw-questions'] === questionProtocol
           ? { protocol: faults.questionProtocol ?? questionProtocol } : undefined;
-        tokens.set(accessToken, { groups, channels: selected && channelProtocol, management: managed && managementProtocol, id: aiclawId, revision: instance.revision, expiry, markdownResult, runPreview, questions: negotiated });
+        const images = groups && channelService.images && imageHeader(req) ? imageProtocol : undefined;
+        tokens.set(accessToken, { images, groups, channels: selected && channelProtocol, management: managed && managementProtocol, id: aiclawId, revision: instance.revision, expiry, markdownResult, runPreview, questions: negotiated });
         return reply(200, { aiclawId, accessToken, expiresAt: new Date(expiry).toISOString(),
-          capabilities: { groups: groups && { protocol: faults.groupProtocol ?? groups },
+          capabilities: { images: images && { protocol: faults.imageProtocol ?? images, maxAttachmentBytes: maxImage },
+            groups: groups && { protocol: faults.groupProtocol ?? groups },
             channels: selected ? { protocol: faults.channelProtocol ?? channelProtocol } : undefined,
             management: managed ? { protocol: faults.loginManagementProtocol ?? managementProtocol } : undefined,
             maxTextBytes: MAX_TEXT, markdownResult, runPreview, questions: negotiated } });
@@ -243,6 +250,17 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
             !['go', 'start'].includes(stage) || authorize(record, connectionEpoch)) return reply(404, 'RUN_NOT_FOUND');
         return reply(200, { protocol: groupProtocol, deliveryId, runId, connectionEpoch, stage });
       }
+      function imageAccess(record) {
+        return token.images === imageProtocol && record?.input.channel && sockets.get(instance.id)?.token === token &&
+          req.headersDistinct['x-trigger-digest']?.length === 1 &&
+          req.headers['x-trigger-digest'] === sha(JSON.stringify(record.input));
+      }
+      const output = /^\/api\/v2\/mock\/plugin\/runs\/([^/]+)\/image-result$/.exec(url.pathname);
+      if (output) {
+        const record = runs.get(decodeURIComponent(output[1]));
+        return await store.upload(req, res, record, () => authorize(record, req.headers['x-connection-epoch']) ??
+          (!imageAccess(record) ? [404, 'RUN_NOT_FOUND'] : undefined), reply, true);
+      }
       const upload = /^\/api\/v2\/mock\/plugin\/runs\/([^/]+)\/markdown-result$/.exec(url.pathname);
       if (upload) {
         if (token.markdownResult?.protocol !== protocol) return reply(400, 'INVALID_ARGUMENT');
@@ -285,7 +303,10 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
         counters.resultPosts++;
         const [status, data] = settle(record, payload, token.markdownResult?.protocol === protocol &&
           req.headers['x-aiclaw-protocol'] === protocol &&
-          req.headersDistinct.authorization.length === 1 && req.headers['content-type'] === 'application/json');
+          req.headersDistinct.authorization.length === 1 && req.headers['content-type'] === 'application/json',
+          imageAccess(record) && req.headers['x-aiclaw-protocol'] === imageProtocol &&
+          req.headersDistinct['x-aiclaw-protocol']?.length === 1 && req.headersDistinct.authorization.length === 1 &&
+          req.headers['content-type'] === 'application/json');
         await faults.afterResult?.(attempt);
         attempt.status = status;
         if (status === 200 && faults.dropResult > 0) { faults.dropResult--; return res.destroy(); }
@@ -294,6 +315,13 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       const mediaMatch = /^\/api\/v2\/plugin\/deliveries\/([^/]+)\/attachments\/([^/]+)\/content$/.exec(url.pathname);
       if (mediaMatch && (req.method === 'GET' || req.method === 'HEAD')) {
         const record = deliveries.get(decodeURIComponent(mediaMatch[1]));
+        if (record?.input.message.kind === 'IMAGES') {
+          const allowed = () => imageAccess(record) && imageHeader(req) && req.headersDistinct.authorization.length === 1 &&
+            record.runId && runs.get(record.runId) === record && req.headers['x-run-id'] === record.runId &&
+            !authorize(record, req.headers['x-connection-epoch']);
+          if (!allowed()) return reply(404, 'ATTACHMENT_NOT_FOUND');
+          return await channelService.images.read(req, res, reply, record, decodeURIComponent(mediaMatch[2]), allowed);
+        }
         if (!authorized(record, instance.id) || !record.attachment ||
             record.attachment.attachmentId !== decodeURIComponent(mediaMatch[2])) return reply(404, 'ATTACHMENT_NOT_FOUND');
         if (now() >= Date.parse(record.attachment.expiresAt)) return reply(410, 'ATTACHMENT_EXPIRED');
@@ -445,6 +473,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
   await once(server, 'listening');
   return {
     origin: `http://127.0.0.1:${server.address().port}`, instances, sockets, deliveries, counters, frames, faults, attachmentReads, resultAttempts,
+    tokenFor: id => [...tokens].find(([, token]) => token === sockets.get(id)?.token)?.[0],
     addInstance, revoke, trigger, store, previews, interactions, channelReader: channelService?.reader,
     async refresh(id, runId) {
       const connection = sockets.get(id);
@@ -455,7 +484,8 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       if (sockets.get(id) !== connection || connection.ws.readyState !== WebSocket.OPEN ||
           !authorized(record, id) || returned !== runId) return [404, 'RUN_NOT_FOUND'];
       if (!terminal) return [200, { runId, ...payload, terminal }];
-      return settle(record, payload, connection.token.markdownResult?.protocol === protocol);
+      return settle(record, payload, connection.token.markdownResult?.protocol === protocol,
+        connection.token.images === imageProtocol);
     },
     disconnect(id) { sockets.get(id)?.ws.terminate(); },
     send(id, type, payload, requestId) { send(sockets.get(id), type, payload, requestId); },
