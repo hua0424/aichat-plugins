@@ -184,10 +184,13 @@ test('voice including directed transcripts stays off the Host and unsupported ec
   const message = { ...stamp, mentions: ['first'], text: 'transcribed' };
   for (const extra of [{ kind: 'VOICE' }, { kind: 'VOICE', transcript: 'directed' }, { voice: true },
     { transcript: 'directed' }, { kind: 'AUDIO', text: '' }]) {
+    assert.throws(() => w.mock.trigger({ id: 'first', deliveryId: 'voice', ...message, ...extra }), /VOICE_UNSUPPORTED/);
     const { status, value } = await c.call('message', { ...message, ...extra });
     assert.equal(status, 400);
     assert.equal(value.error.code, 'VOICE_UNSUPPORTED');
   }
+  assert.throws(() => w.mock.trigger({ id: 'first', deliveryId: 'audio', media: { mime: 'audio/ogg', bytes: png } }),
+    /VOICE_UNSUPPORTED/);
   await status(c.upload(png, 'audio/ogg'), 400);
   await status(c.upload(Buffer.from([0])), 422);
   await status(c.upload(png, 'image/jpeg'), 422);

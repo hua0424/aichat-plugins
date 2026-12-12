@@ -28,12 +28,12 @@ function resolvePackage(source: AdapterSource) {
   throw Error('Missing adapter package');
 }
 
-async function load(source: AdapterSource, questions = false): Promise<{ adapter: HostAdapter; from: string }> {
+async function load(source: AdapterSource, questions = false, images = false): Promise<{ adapter: HostAdapter; from: string }> {
   if (source.pin.id === 'aiclaw.oar') {
     const { oarAdapter } = await import('./oar.js');
     const modules = await Promise.all((source.runtimes ?? []).map(url => import(url)));
     const modes = new Map(modules.map(module => [module.runtime, module.questionMode]));
-    return { adapter: oarAdapter(modules.map(module => module.runtime), modes, questions), from: 'builtin' };
+    return { adapter: oarAdapter(modules.map(module => module.runtime), modes, questions, images), from: 'builtin' };
   }
   const { entry, dir } = resolvePackage(source);
   const { adapter } = await import(pathToFileURL(entry).href);
@@ -100,7 +100,8 @@ async function execute(command: Command) {
   const { config, source } = command;
   let session = idle?.session;
   if (!session) {
-    const { adapter, from } = await load(source, command.type === 'go' && command.questions);
+    const { adapter, from } = await load(source, command.type === 'go' && command.questions,
+      command.type === 'go' && command.images);
     if (adapter.id !== config.address.adapterId) throw Error('Wrong adapter');
     const framework = adapter.frameworks.find(item => item.id === config.address.frameworkId);
     if (!framework) throw Error('Wrong framework');

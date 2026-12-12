@@ -11,7 +11,7 @@ import { previewLimits } from './run-preview.js';
 export const oarVersion = '0.147.0';
 
 export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runtime, QuestionMode>(),
-  questionsEnabled = false): HostAdapter {
+  questionsEnabled = false, imagesEnabled = false): HostAdapter {
   const registry = createRuntimeRegistry([...defaultRuntimes.list(), ...extra]);
   const capabilities: Capability[] = ['resume', 'textDelta', 'images'];
   const runtimeCapabilities = (id: string): Capability[] => extra.some(runtime => runtime.id === id)
@@ -155,7 +155,7 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
             }
             if (!span || record.spanId !== span || record.body.elided) return;
             const { type, native } = record.body;
-            if (extra.includes(runtime) && type === 'aiclaw/output-image.v1') {
+            if (imagesEnabled && extra.includes(runtime) && type === 'aiclaw/output-image.v1') {
               if (output || !validOutput(native, key.attempt)) invalidImage = true;
               else output = native;
             }

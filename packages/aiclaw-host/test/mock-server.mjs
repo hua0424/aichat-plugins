@@ -80,7 +80,11 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
   const channelService = channels && admin && channelApi({ auth: channels, owner: management.owner, root, instances, sockets, deliveries,
     current: admin.current, json, send, trigger, faults, validResources, store, previews, now, counters, attachmentReads });
   function trigger({ channel, user = 'human', resources = {}, id = 'a', deliveryId, roomId = 'room', text = 'hello', configVersion = '1',
-    deadline = now() + 60_000, media, kind = 'IMAGE' }) {
+    deadline = now() + 60_000, media, kind = 'IMAGE', transcript, voice }) {
+    // The standalone fixture CLI also accepts user messages. Never project
+    // voice as text when a caller supplies only a transcript.
+    if (kind === 'VOICE' || kind === 'AUDIO' || transcript !== undefined || voice !== undefined ||
+        media?.mime?.startsWith('audio/')) throw Error('VOICE_UNSUPPORTED');
     const connection = sockets.get(id);
     if (!connection || connection.ws.readyState !== WebSocket.OPEN) throw Error('missing connection');
     const existing = deliveries.get(deliveryId);
