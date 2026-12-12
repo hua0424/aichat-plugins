@@ -1,0 +1,118 @@
+{
+  "protocol": "aiclaw.mock.markdown-result.v1",
+  "resultVectors": [
+    {
+      "case": "crlf",
+      "text": "# 标题\r\n正文\r\n",
+      "kind": "TEXT",
+      "byteSize": 16,
+      "contentSha256": "591fa3a6df000929460ab0253da6664b31e1e83d8c46e5dd510bf491f2e8c950",
+      "resultDigest": "459b7e2c50760d5a5a77f3a28f85c36a4b3f18fd25617956a19ded91a66b9659"
+    },
+    {
+      "case": "lf",
+      "text": "# 标题\n正文\n",
+      "kind": "TEXT",
+      "byteSize": 16,
+      "contentSha256": "591fa3a6df000929460ab0253da6664b31e1e83d8c46e5dd510bf491f2e8c950",
+      "resultDigest": "459b7e2c50760d5a5a77f3a28f85c36a4b3f18fd25617956a19ded91a66b9659"
+    },
+    {
+      "case": "inline-max",
+      "prefixAsciiA": 262140,
+      "text": "🚀",
+      "kind": "TEXT",
+      "byteSize": 262144,
+      "contentSha256": "697831b1626966ee2ee37d5df653994e41a1c4c804495e0307859c51c7b311f7",
+      "resultDigest": "3c31dc0f6a227e9d0a2ff4785942a79ae5c11cdec946621491f2f485edc6c6c6"
+    },
+    {
+      "case": "first-attachment",
+      "prefixAsciiA": 262141,
+      "text": "🚀",
+      "kind": "MARKDOWN_ATTACHMENT",
+      "byteSize": 262145,
+      "contentSha256": "c4455db663f0afd7891890fe22717f626d67cbbc2b6341af09643c72b7345137",
+      "resultDigest": "e625008f1783068f44c8b5b274b4ea897f402262dba99d8da14d6a38dc9320bd"
+    }
+  ],
+  "invalidBytesHex": {
+    "invalid-utf8": "ff",
+    "utf8-bom": "efbbbf61",
+    "lone-cr": "610d62",
+    "wire-crlf": "610d0a62"
+  },
+  "upload": {
+    "method": "PUT",
+    "path": "/api/v2/mock/plugin/runs/r1/markdown-result",
+    "headers": {
+      "Authorization": "Bearer fixture-plugin-p1",
+      "X-AIClaw-Protocol": "aiclaw.mock.markdown-result.v1",
+      "X-Connection-Epoch": "e2",
+      "Content-Type": "text/markdown; charset=utf-8",
+      "Content-Length": "262145",
+      "X-Content-SHA256": "c4455db663f0afd7891890fe22717f626d67cbbc2b6341af09643c72b7345137"
+    },
+    "bodyVector": "first-attachment",
+    "status": 200,
+    "response": {
+      "attachmentId": "att-r1",
+      "byteSize": 262145,
+      "contentSha256": "c4455db663f0afd7891890fe22717f626d67cbbc2b6341af09643c72b7345137",
+      "stagedExpiresAt": "2026-01-01T01:00:00.000Z"
+    }
+  },
+  "publish": {
+    "method": "POST",
+    "path": "/api/v2/plugin/runs/r1/result",
+    "headers": {
+      "Authorization": "Bearer fixture-plugin-p1",
+      "X-AIClaw-Protocol": "aiclaw.mock.markdown-result.v1",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "connectionEpoch": "e2",
+      "state": "COMPLETED",
+      "result": {"kind": "MARKDOWN_ATTACHMENT", "body": {"attachmentId": "att-r1"}}
+    },
+    "status": 200,
+    "response": {
+      "runId": "r1", "state": "COMPLETED", "roomId": "room1", "inReplyTo": "m1",
+      "terminal": true, "replyMessageId": "m2", "replySeq": "2"
+    }
+  },
+  "download": {
+    "method": "GET",
+    "path": "/api/v2/mock/messages/m2/attachments/att-r1/content",
+    "headers": {
+      "Authorization": "Bearer fixture-human-h1",
+      "X-AIClaw-Protocol": "aiclaw.mock.markdown-result.v1"
+    },
+    "status": 200,
+    "responseHeaders": {
+      "Content-Type": "text/markdown; charset=utf-8",
+      "Content-Length": "262145",
+      "X-Content-SHA256": "c4455db663f0afd7891890fe22717f626d67cbbc2b6341af09643c72b7345137",
+      "Content-Disposition": "attachment; filename=\"result.md\"",
+      "Cache-Control": "private, no-store"
+    },
+    "bodyVector": "first-attachment"
+  },
+  "scenarios": [
+    {"case": "retry-with-fresh-epoch", "operation": "upload", "change": "丢弃首次成功响应，重启 mock 并换当前连接代次再整件发送", "status": 200, "expect": "同引用、同到期时间、只占一份配额，零新增 prompt"},
+    {"case": "wrong-role", "operation": "upload", "change": "换真人 Bearer", "status": 401, "code": "UNAUTHORIZED"},
+    {"case": "wrong-owner", "operation": "upload", "change": "换另一有效插件实例 Bearer", "status": 404, "code": "RUN_NOT_FOUND"},
+    {"case": "old-epoch", "operation": "upload", "change": "X-Connection-Epoch 改为 e1", "status": 404, "code": "RUN_NOT_FOUND"},
+    {"case": "no-protocol", "operation": "upload", "change": "去掉 X-AIClaw-Protocol", "status": 400, "code": "INVALID_ARGUMENT"},
+    {"case": "oversize", "operation": "upload", "change": "Content-Length 改为 52428801", "status": 413, "code": "RESULT_ATTACHMENT_TOO_LARGE"},
+    {"case": "bad-digest", "operation": "upload", "change": "首次上传将 X-Content-SHA256 改为 64 个 0，正文保持不变", "status": 422, "code": "ATTACHMENT_INTEGRITY_MISMATCH"},
+    {"case": "content-conflict", "operation": "upload", "change": "首次成功后把一个 a 改为 b 并更新内容哈希", "status": 409, "code": "ATTACHMENT_CONFLICT"},
+    {"case": "capacity", "operation": "upload", "change": "其他 run 的对象占满实例配额后首次上传", "status": 429, "code": "ATTACHMENT_CAPACITY_EXCEEDED"},
+    {"case": "foreign-ref", "operation": "publish", "change": "提交另一 run 的已验证引用", "status": 404, "code": "ATTACHMENT_NOT_FOUND"},
+    {"case": "parallel-snapshot", "operation": "publish", "change": "同轮 run.snapshot 与主动提交并发，丢弃响应后再提交", "status": 200, "expect": "同一指针、只增加一次 seq，零新增 prompt"},
+    {"case": "expired-stage", "operation": "publish", "change": "在 stagedExpiresAt 整点首次提交", "status": 410, "code": "ATTACHMENT_EXPIRED"},
+    {"case": "wrong-message", "operation": "download", "change": "路径 messageId 改为 m1", "status": 404, "code": "ATTACHMENT_NOT_FOUND"},
+    {"case": "revoked-after-publish", "operation": "download", "change": "发布后撤销读权限，即使对象已过期", "status": 404, "code": "ATTACHMENT_NOT_FOUND"},
+    {"case": "expired-download", "operation": "download", "change": "在发布到期整点读取，保持授权", "status": 410, "code": "ATTACHMENT_EXPIRED"}
+  ]
+}
