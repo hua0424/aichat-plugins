@@ -1,0 +1,28 @@
+{
+  "protocol": "aiclaw.mock.run-preview.v1",
+  "scope": {"protocol":"aiclaw.mock.run-preview.v1","runId":"run-1","connectionEpoch":"epoch-1"},
+  "updateCases": [
+    {"case":"text","ok":true,"fields":{"seq":1,"event":{"kind":"text_delta","text":"你好🚀\n"}}},
+    {"case":"public-summary","ok":true,"fields":{"seq":1,"event":{"kind":"thinking_summary","text":"已核对示例输入"}}},
+    {"case":"tool-progress","ok":true,"fields":{"seq":1,"event":{"kind":"tool","call":2,"phase":"failed"}}},
+    {"case":"no-raw-tool-data","ok":false,"fields":{"seq":1,"event":{"kind":"tool","call":2,"phase":"end","output":"PRIVATE"}}},
+    {"case":"no-internal-reasoning","ok":false,"fields":{"seq":1,"event":{"kind":"reasoning","text":"PRIVATE"}}},
+    {"case":"no-raw-call-id","ok":false,"fields":{"seq":1,"event":{"kind":"tool","call":"native-id","phase":"start"}}},
+    {"case":"bad-unicode","ok":false,"fields":{"seq":1,"event":{"kind":"text_delta","text":"\ud83d"}}},
+    {"case":"unnormalized-crlf","ok":false,"fields":{"seq":1,"event":{"kind":"text_delta","text":"a\r\nb"}}},
+    {"case":"sequence-out-of-window","ok":false,"fields":{"seq":49,"event":{"kind":"text_delta","text":"overflow"}}},
+    {"case":"no-private-wrapper-field","ok":false,"fields":{"seq":1,"nativeRef":"PRIVATE","event":{"kind":"text_delta","text":"text"}}}
+  ],
+  "controlCases": [
+    {"case":"discard-prefix","type":"mock.preview.update","fields":{"fallback":true},"result":"fallback"},
+    {"case":"fence-complete","type":"mock.preview.fence","fields":{"through":1},"result":"preview"},
+    {"case":"fence-missing-tail","type":"mock.preview.fence","fields":{"through":2},"result":"fallback"}
+  ],
+  "readerFailures": [
+    {"case":"plugin-token","status":401,"code":"UNAUTHORIZED"},
+    {"case":"wrong-version","status":400,"code":"INVALID_ARGUMENT"},
+    {"case":"wrong-room","status":404,"code":"RUN_NOT_FOUND"},
+    {"case":"revoked-membership","status":404,"code":"RUN_NOT_FOUND"},
+    {"case":"wrong-method","status":405,"code":"METHOD_NOT_ALLOWED"}
+  ]
+}

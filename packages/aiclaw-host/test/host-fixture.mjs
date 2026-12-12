@@ -29,12 +29,12 @@ async function waitFor(check, label) {
   assert.fail(`timed out: ${label}`);
 }
 
-async function world(t, limits) {
+async function world(t, limits, { streaming = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'aiclaw-host-'));
   const configPath = join(root, 'config.jsonc');
   let clock = Date.now();
   async function server(port) {
-    const mock = await createMock({ now: () => clock, root: join(root, 'server'), port, limits });
+    const mock = await createMock({ now: () => clock, root: join(root, 'server'), port, limits, streaming });
     mock.addInstance('a', secret);
     mock.addInstance('b', 'fixture-b');
     return mock;
@@ -86,12 +86,13 @@ async function world(t, limits) {
     const path = ledgerPath(id);
     return existsSync(path) ? read(path) : { deliveries: {}, sessions: {} };
   }
-  function installEcho() {
+  function installEcho({ streaming = false } = {}) {
     const dir = join(root, 'node_modules', '@example', 'aiclaw-echo');
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: '@example/aiclaw-echo', version: '1.0.0', type: 'module', exports: { import: './index.js' } }));
     writeFileSync(join(dir, 'index.js'), `
       import { adapter as echo } from ${JSON.stringify(import.meta.resolve('@example/aiclaw-echo'))};
+      import { streamingScript } from ${JSON.stringify(new URL('./streaming-script.mjs', import.meta.url).href)};
       import { appendFileSync, existsSync, readFileSync } from 'node:fs';
       import { setTimeout as delay } from 'node:timers/promises';
       import { join } from 'node:path';
@@ -100,14 +101,38 @@ async function world(t, limits) {
       function log(cwd, event, data = {}) {
         appendFileSync(join(cwd, 'echo.jsonl'), JSON.stringify({ event, ...data }) + '\\n');
       }
+      const streaming = ${streaming};
+      const capabilities = streaming ? ['textDelta', 'thinkingSummary', 'tools'] : ['textDelta'];
       export const adapter = { ...echo,
-        async probe(config) { log(config.cwd, 'probe', { env: Object.keys(process.env), config }); return echo.probe(config); },
+        frameworks: [{ id: 'echo', capabilities }],
+        async probe(config) {
+          log(config.cwd, 'probe', { env: Object.keys(process.env), config });
+          const probe = await echo.probe(config);
+          return probe.ok ? { ...probe, capabilities } : probe;
+        },
         async open(config, ready, target) {
           log(config.cwd, 'open', { env: Object.keys(process.env), config, ready, target, pid: process.pid });
           const session = await echo.open(config, ready, target);
-          return { ...session,
+          return { ...session, capabilities,
             async run(key, input, emit) {
               log(config.cwd, 'prompt', { key, input, pid: process.pid });
+              if (streaming) {
+                let seq = 0;
+                const text = await streamingScript(input.text, config.cwd, {
+                  text: text => emit({ seq: ++seq, kind: 'text_delta', messageId: 'echo', text }),
+                  summary: text => emit({ seq: ++seq, kind: 'thinking_summary', text }),
+                  tool: (callId, phase) => emit({ seq: ++seq, kind: 'tool', callId, phase,
+                    label: 'PRIVATE-TOOL-LABEL', input: 'PRIVATE-TOOL-INPUT', output: 'PRIVATE-TOOL-OUTPUT' }),
+                  privateFields() {
+                    emit({ seq: ++seq, kind: 'question', requestId: 'PRIVATE-REQUEST',
+                      questions: [{ text: 'PRIVATE-QUESTION' }] });
+                    emit({ seq: ++seq, kind: 'reasoning', text: 'PRIVATE-RAW-REASONING' });
+                  },
+                });
+                const result = await session.run(key, { ...input, text }, () => {});
+                setTimeout(() => emit({ seq: ++seq, kind: 'thinking_summary', text: 'PRIVATE-LATE-EVENT' }), 10);
+                return result;
+              }
               while (input.text === 'hold' && !existsSync(join(config.cwd, 'release'))) await delay(20);
               if (input.text === 'scripted-result')
                 input = { ...input, text: JSON.parse(readFileSync(join(config.cwd, 'result.json'), 'utf8')) };
