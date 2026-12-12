@@ -3,15 +3,18 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { endRef, reusableEcho, runKey, sessionIdentity, type Command, type Go } from './execution.js';
 import type { End, Ready, RunKey } from '@aiclaw/host-adapter-sdk';
+import type { QuestionCommand, QuestionUpdate } from './questions.js';
 import type { PreviewUpdate } from './run-preview.js';
 
 type Reply = { type: 'probe'; ready: Ready } |
   { type: 'opened'; key: RunKey; nativeRef?: string } |
+  { type: 'question'; key: RunKey; update: QuestionUpdate } |
   { type: 'preview'; key: RunKey; update: PreviewUpdate } |
   { type: 'ended'; key: RunKey; end: End; idle: boolean };
 type ProcessIdentity = { pid: number; parent: number; group: number; start: string };
 export type ExecutorIdentity = ProcessIdentity & { bootId: string };
 type Hooks = { prepared?: (identity: ExecutorIdentity) => void; opened?: (nativeRef?: string) => void;
+  question?: (update: QuestionUpdate) => void;
   preview?: (update: PreviewUpdate) => void };
 
 function identity(pid: number): ProcessIdentity | undefined {
@@ -112,6 +115,10 @@ export class ManagedExecutor {
     this.#child.send(message, error => { if (error) this.#kill(); });
   }
 
+  question(key: RunKey, command: QuestionCommand) {
+    if (this.available) this.#send({ type: 'question', key, command });
+  }
+
   #kill() {
     if (!this.#original || !this.#child.pid) this.#child.kill('SIGKILL');
     else terminate(this.#original, this.#child.pid);
@@ -151,6 +158,10 @@ export class ManagedExecutor {
           hooks.opened?.(message.nativeRef);
           this.#send({ type: 'start', key: command.key });
         } catch { void this.close(); }
+      }
+      if (message.type === 'question' && opened) {
+        try { hooks.question?.(message.update); }
+        catch { void this.close(); }
       }
       if (message.type === 'preview' && opened && command.preview) hooks.preview?.(message.update);
       if (message.type === 'ended' && opened) {

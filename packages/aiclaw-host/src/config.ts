@@ -11,6 +11,7 @@ interface InstanceSettings {
   instanceSecret: string;
   mockMarkdownResult?: boolean;
   mockRunPreview?: boolean;
+  mockQuestions?: boolean;
   agent: Omit<Config, 'address' | 'persona'> & { frameworkId: string; adapterId?: string };
   oarRuntimes?: string[];
 }

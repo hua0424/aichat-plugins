@@ -1,20 +1,27 @@
-import { createRuntimeRegistry, defaultRuntimes, promptAndWait } from '@botiverse/oar';
+import { appRequestKind, userQuestionOf, createRuntimeRegistry, defaultRuntimes, promptAndWait } from '@botiverse/oar';
 import type { Runtime, Event, AvailableInstallation } from '@botiverse/oar';
-import type { Capability, Config, End, HostAdapter, PublicEventBody } from '@aiclaw/host-adapter-sdk';
+import type { Capability, Config, End, HostAdapter, PublicEventBody, Question, QuestionMode, RunKey } from '@aiclaw/host-adapter-sdk';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { realpath } from 'node:fs/promises';
+import { runKey } from './execution.js';
 import { previewLimits } from './run-preview.js';
 
 export const oarVersion = '0.147.0';
 
-export function oarAdapter(extra: readonly Runtime[] = []): HostAdapter {
+export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runtime, QuestionMode>(),
+  questionsEnabled = false): HostAdapter {
   const registry = createRuntimeRegistry([...defaultRuntimes.list(), ...extra]);
   const capabilities: Capability[] = ['resume', 'textDelta', 'images'];
   const runtimeCapabilities = (id: string): Capability[] => extra.some(runtime => runtime.id === id)
     ? [...capabilities, 'thinkingSummary', 'tools'] : capabilities;
-  const frameworks = ['codex', 'opencode', ...extra.map(runtime => runtime.id)]
-    .map(id => ({ id, capabilities: runtimeCapabilities(id) }));
+  const frameworks = ['codex', 'opencode', ...extra.map(runtime => runtime.id)].map(id => {
+    const runtime = registry.require(id);
+    const questionMode = extra.includes(runtime) ? modes.get(runtime) ?? 'unverified' : 'unverified';
+    const capabilities = runtimeCapabilities(id);
+    if (questionMode === 'same_run') capabilities.push('questions');
+    return { id, capabilities, questionMode };
+  });
 
   async function inspect(config: Config) {
     const runtime = registry.require(config.address.frameworkId);
@@ -37,9 +44,14 @@ export function oarAdapter(extra: readonly Runtime[] = []): HostAdapter {
     const installationId = binary ? hash.digest('hex') : `bundled:${runtime.id}`;
     const resolved: AvailableInstallation = binary && installation.via === 'executable'
       ? { ...installation, command: binary } : installation;
+    const framework = frameworks.find(item => item.id === runtime.id)!;
+    const questionMode = framework.questionMode === 'same_run' && declaration?.refusedSessionOptions?.userQuestions
+      ? 'unverified' : framework.questionMode;
     return { runtime, installation: resolved, ready: {
+      questionMode,
       ok: true as const, nativeVersion, installationId,
-      capabilities: runtimeCapabilities(runtime.id).filter(cap => cap !== 'images' || declaration?.images === true),
+      capabilities: framework.capabilities.filter(cap => (cap !== 'images' || declaration?.images === true) &&
+        (cap !== 'questions' || questionMode === 'same_run')),
     } };
   }
 
@@ -56,6 +68,7 @@ export function oarAdapter(extra: readonly Runtime[] = []): HostAdapter {
       const selected = runtime.execution === 'process' ? runtime.withPlacement('isolated') : runtime;
       const session = await selected.session(installation, {
         cwd: config.cwd, model: config.model,
+        ...(questionsEnabled && ready.questionMode === 'same_run' ? { userQuestions: 'host' as const } : {}),
         ...(config.persona ? { systemPrompt: config.persona } : {}),
         ...(target.kind === 'resume' ? { resume: target.nativeRef } : {}),
       });
@@ -63,33 +76,90 @@ export function oarAdapter(extra: readonly Runtime[] = []): HostAdapter {
         await session.dispose();
         throw new Error('Unverified OAR placement');
       }
+      const questionMode = ready.questionMode === 'same_run' && (!questionsEnabled || typeof session.answerQuestion !== 'function')
+        ? 'unverified' : ready.questionMode;
+      let active: RunKey | undefined;
+      const pending = new Map<string, readonly Question[]>();
       return {
+        questionMode,
         nativeRef: session.id,
-        capabilities: ready.capabilities.filter(cap => cap !== 'images' || session.capabilities.images === true),
+        async answer(key, requestId, input) {
+          const questions = pending.get(requestId);
+          if (!active || runKey(active) !== runKey(key) || !questions || !session.answerQuestion) return 'rejected';
+          pending.delete(requestId);
+          const answers = Object.create(null);
+          if (input.kind === 'answered') {
+            for (const question of questions) {
+              const value = input.values[question.id];
+              if (value?.selected) answers[question.id] = {
+                selected: value.selected.map(key => question.options!.find(option => option.value === key)!.label),
+              };
+              else if (value?.text) answers[question.id] = { text: value.text };
+            }
+          }
+          const reply = await session.answerQuestion(requestId, input.kind === 'declined' ? input : { kind: 'answered', answers });
+          if (reply.requestId !== requestId) return 'unknown';
+          if (reply.kind === 'rejected') return 'rejected';
+          return reply.response.sessionId === session.id && reply.response.requestId === requestId &&
+            reply.response.body.kind === 'answered' ? 'written' : 'unknown';
+        },
+        capabilities: ready.capabilities.filter(cap => (cap !== 'images' || session.capabilities.images === true) &&
+          (cap !== 'questions' || questionMode === 'same_run')),
         async run(key, input, emit): Promise<End> {
           const ended: Extract<Event, { kind: 'turn_ended' }>[] = [];
+          active = key;
+          let requiresNewMessage = false;
           let seq = 0;
           let span: string | undefined;
           let lastRecord = -1;
           let finished = false;
           const publish = (event: PublicEventBody) => emit({ seq: ++seq, ...event });
-          const offPreview = session.rawEvents(record => {
-            if (finished || seq > previewLimits.events || record.sessionId !== session.id || record.agentPath.length ||
+          const offRecords = session.rawEvents(record => {
+            if (finished || record.sessionId !== session.id || record.agentPath.length ||
                 record.seq <= lastRecord) return;
             lastRecord = record.seq;
             if (record.kind === 'request' && record.direction === 'toRuntime' &&
                 record.body.kind === 'prompt') {
               span = record.body.inputId === key.attempt ? record.spanId : undefined;
             }
-            if (!span || record.spanId !== span || record.kind !== 'frame' || record.body.elided) return;
+            if (record.kind === 'request' && record.direction === 'toApp' && record.body.kind === 'native') {
+              const { type, native } = record.body;
+              const kind = appRequestKind(type, native);
+              if (kind === 'approval') return publish({ kind: 'approval' });
+              if (!span || record.spanId !== span || kind !== 'question' || pending.has(record.id)) return;
+              const prompt = userQuestionOf(type, native);
+              const questions = (prompt?.questions ?? []).map(item => ({
+                id: item.id, text: item.question, multiple: item.multiSelect, freeText: item.allowOther,
+                secret: item.secret, options: item.options?.map(({ label }, i) => ({ value: String(i + 1), label })),
+              }));
+              pending.set(record.id, questions);
+              return publish({ kind: 'question', requestId: record.id, questions });
+            }
+            // A withdrawal may carry only the request ID. Invalidate it before
+            // considering preview attribution or budgets.
+            if (record.kind === 'response' && (record.body.kind === 'exited' || record.body.kind === 'released')) {
+              for (const requestId of pending.keys()) publish({ kind: 'question_closed', requestId });
+              pending.clear();
+              finished = true;
+              return;
+            }
+            if (record.kind === 'response' && record.body.kind === 'answered' && pending.delete(record.requestId))
+              return publish({ kind: 'question_closed', requestId: record.requestId });
+            if (record.kind !== 'frame') return;
+            for (const event of record.body.events) {
+              if (event.kind === 'app_request_cancelled' && pending.delete(event.requestId))
+                publish({ kind: 'question_closed', requestId: event.requestId });
+            }
+            if (!span || record.spanId !== span || record.body.elided) return;
             const { type, native } = record.body;
+            if (questionMode === 'next_message' && type === 'aiclaw/next-message.v1') requiresNewMessage = true;
             // OAR's generic reasoning text loses provenance and can contain raw reasoning.
-            if (extra.includes(runtime) && type === 'aiclaw/public-thinking-summary.v1' && native && typeof native === 'object' &&
+            if (seq <= previewLimits.events && extra.includes(runtime) && type === 'aiclaw/public-thinking-summary.v1' && native && typeof native === 'object' &&
                 'visibility' in native && native.visibility === 'public' && 'summary' in native && typeof native.summary === 'string')
               publish({ kind: 'thinking_summary', visibility: 'public', text: native.summary });
             for (const event of record.body.events) {
               if (event.kind === 'turn_ended') { finished = true; break; }
-              if (seq > previewLimits.events) break;
+              if (seq > previewLimits.events) continue;
               if (event.kind === 'text_delta' && (event.phase === undefined || event.phase === 'final_answer'))
                 publish({ kind: 'text_delta', messageId: event.messageId ?? 'root', text: event.text });
               else if (event.kind === 'tool_call_started')
@@ -115,10 +185,10 @@ export function oarAdapter(extra: readonly Runtime[] = []): HostAdapter {
             const evidence = { ref: JSON.stringify([key.executionId, key.attempt]), nativeTurnRef: observed.spanId };
             if (outcome.outcome.kind === 'completed') {
               if (!outcome.text) return { kind: 'no_reply', evidence };
-              return { kind: 'completed', text: outcome.text, evidence };
+              return { kind: 'completed', text: outcome.text, evidence, requiresNewMessage };
             }
             return { kind: outcome.outcome.kind === 'aborted' ? 'aborted' : 'failed', evidence };
-          } finally { off(); offPreview(); }
+          } finally { active = undefined; pending.clear(); off(); offRecords(); }
         },
         async cancel() { return (await session.abort()).kind === 'accepted' ? 'requested' : 'unknown'; },
         async close() {

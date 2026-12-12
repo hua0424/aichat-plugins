@@ -5,6 +5,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { AdapterSession, End, HostAdapter, RunKey } from '@aiclaw/host-adapter-sdk';
 
 import { endRef, reusableEcho, runKey, sessionIdentity, type AdapterSource, type Command } from './execution.js';
+import { questionControl } from './question-control.js';
+import type { QuestionCommand } from './questions.js';
 import { observePreview } from './run-preview.js';
 
 function resolvePackage(source: AdapterSource) {
@@ -25,11 +27,12 @@ function resolvePackage(source: AdapterSource) {
   throw Error('Missing adapter package');
 }
 
-async function load(source: AdapterSource): Promise<{ adapter: HostAdapter; from: string }> {
+async function load(source: AdapterSource, questions = false): Promise<{ adapter: HostAdapter; from: string }> {
   if (source.pin.id === 'aiclaw.oar') {
     const { oarAdapter } = await import('./oar.js');
-    const runtimes = await Promise.all((source.runtimes ?? []).map(async url => (await import(url)).runtime));
-    return { adapter: oarAdapter(runtimes), from: 'builtin' };
+    const modules = await Promise.all((source.runtimes ?? []).map(url => import(url)));
+    const modes = new Map(modules.map(module => [module.runtime, module.questionMode]));
+    return { adapter: oarAdapter(modules.map(module => module.runtime), modes, questions), from: 'builtin' };
   }
   const { entry, dir } = resolvePackage(source);
   const { adapter } = await import(pathToFileURL(entry).href);
@@ -50,7 +53,7 @@ function send(message: object): Promise<void> {
 }
 
 const caps = new Set(['resume', 'textDelta', 'thinkingSummary', 'tools', 'questions', 'images']);
-let active: { key: string; start?: () => void } | undefined;
+let active: { key: string; start?: () => void; control?: (message: QuestionCommand) => void } | undefined;
 let idle: { session: AdapterSession; identity: string } | undefined;
 let closing = false;
 const attempts = new Set<string>();
@@ -65,10 +68,14 @@ async function close() {
 }
 
 process.on('disconnect', () => { void close().catch(() => process.exit(1)); });
-process.on('message', (message: Command | { type: 'start'; key: RunKey } | { type: 'close' }) => {
+type Control = { type: 'question'; key: RunKey; command: QuestionCommand } |
+  { type: 'start'; key: RunKey } | { type: 'close' };
+process.on('message', (message: Command | Control) => {
   if (closing) return;
   if (message.type === 'close') {
     void close().catch(() => process.exit(1));
+  } else if (message.type === 'question') {
+    if (active?.key === runKey(message.key)) active.control?.(message.command);
   } else if (message.type === 'start') {
     if (active && active.key === runKey(message.key)) {
       const start = active.start;
@@ -92,7 +99,7 @@ async function execute(command: Command) {
   const { config, source } = command;
   let session = idle?.session;
   if (!session) {
-    const { adapter, from } = await load(source);
+    const { adapter, from } = await load(source, command.type === 'go' && command.questions);
     if (adapter.id !== config.address.adapterId) throw Error('Wrong adapter');
     const framework = adapter.frameworks.find(item => item.id === config.address.frameworkId);
     if (!framework) throw Error('Wrong framework');
@@ -101,9 +108,14 @@ async function execute(command: Command) {
     if (typeof probe.installationId !== 'string' || !probe.installationId ||
         typeof probe.nativeVersion !== 'string' || !probe.nativeVersion || !Array.isArray(probe.capabilities))
       throw Error('Invalid probe');
-    const ready = { ok: true as const, nativeVersion: probe.nativeVersion,
+    const questionMode = probe.questionMode === framework.questionMode &&
+      (probe.questionMode === 'next_message' || (probe.questionMode === 'same_run' &&
+        probe.capabilities.includes('questions') && framework.capabilities.includes('questions')))
+      ? probe.questionMode : 'unverified';
+    const ready = { questionMode, ok: true as const, nativeVersion: probe.nativeVersion,
       installationId: JSON.stringify([from, probe.installationId]),
-      capabilities: probe.capabilities.filter(cap => caps.has(cap) && framework.capabilities.includes(cap)) };
+      capabilities: probe.capabilities.filter(cap => caps.has(cap) && framework.capabilities.includes(cap) &&
+        (cap !== 'questions' || questionMode === 'same_run')) };
     if (command.type === 'probe') {
       await send({ type: 'probe', ready });
       process.exit(0);
@@ -128,8 +140,18 @@ async function execute(command: Command) {
     await started;
     const preview = observePreview(command.preview ? ready.capabilities.filter(cap => session.capabilities.includes(cap)) : [],
       update => { void send({ type: 'preview', key, update }).catch(() => {}); });
-    try { end = await session.run(key, command.input, preview.emit); }
-    finally { preview.close(); }
+    const control = questionControl(command, session, update => {
+      void send({ type: 'question', key, update }).catch(() => process.exit(1));
+    });
+    attempt.control = control.receive;
+    try {
+      const result = await session.run(key, command.input, event => {
+        control.emit(event);
+        preview.emit(event);
+      });
+      delete attempt.control;
+      end = await control.finish(result);
+    } finally { preview.close(); }
     if (reusableEcho(command) && session.nativeRef === undefined &&
         session.capabilities.length === 1 && session.capabilities[0] === 'textDelta' &&
         end.kind !== 'unknown' && end.evidence.ref === endRef(key))
