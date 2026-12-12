@@ -55,6 +55,20 @@ echo 在受管执行单元内同步回显，无工具、外部进程、后台任
 }
 ```
 
+在本机 `$AICHAT_HOME/config.jsonc`（默认 `~/.aichat/config.jsonc`）可为只指定框架的新会话保存默认，例如：
+
+```json
+{
+  "agentDefaults": {
+    "codex": { "adapterId": "aiclaw.oar", "frameworkId": "codex" }
+  }
+}
+```
+
+首次配置时唯一启用且可用地址自动保存，多候选由主人按来源和能力选一次，无人值守预填。示例中的显式 `agent` 地址优先；已锁会话保持原版本。卸载或失效须显式修复，装新包不会切换。见 [选择与迁移规则](aiclaw-host-adapter-design.md#框架发现与本机默认选择)。
+
+主人启用第三方包等同信任同账户本机代码。作者只消费 SPI 传入的任务资料和本地附件，用最小环境启动框架。Server 凭据、票据、下载授权与上传能力由 Host 保管。详见 [第三方信任边界](aiclaw-host-adapter-design.md#第三方包与-host-信任边界)。
+
 内置路径使用同一 Host 入口和配置结构。分别选择 `aiclaw.oar/codex` 与 `aiclaw.oar/opencode`，填写对应的已验证安装、目录和模型。包装器内部按 [OAR 固定映射](aiclaw-host-adapter-design.md#oar-01470-包装) 选择 Runtime；第三方 echo 包的模块依赖树与该包装器无关。
 
 1. 把本机配置指向 [同一回环 mock Server](aiclaw-server-v2-verification.md#双适配器共用契约)，用独立数据根先跑 echo，再跑内置 OAR 包装契约。
