@@ -14,6 +14,8 @@ HuLa-Server 与 AI 助手（openclaw 等）的通讯桥接服务。
 
 [图片 v1](docs/aiclaw-mock-images-v1.md)覆盖授权图文输入、临时文件流式落盘和单图终稿。运行 `node packages/aiclaw-host/examples/images.mjs` 查看两条适配器路径。[图片进程验收](docs/aiclaw-host-images-acceptance.md)记录边界、重试、内存测量和复跑命令。
 
+[主动社交 v1](docs/aiclaw-mock-social-v1.md)覆盖好友、可见频道和定向消息。运行 `node packages/aiclaw-host/examples/social.mjs` 可观察文字与图片的逐跳唤醒。[社交进程验收](docs/aiclaw-host-social-acceptance.md)列出双路径计数、撤权与重启证据。
+
 本机执行与第三方框架接入见 [Host agent 适配器详设](docs/aiclaw-host-adapter-design.md)、[作者最小接入](docs/aiclaw-host-adapter-quickstart.md) 和 [真实插件 Issue 草稿](docs/aiclaw-real-plugin-issue-draft.md)。
 
 ## 架构
