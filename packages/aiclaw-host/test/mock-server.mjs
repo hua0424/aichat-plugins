@@ -7,6 +7,7 @@ import WebSocket, { WebSocketServer } from 'ws';
 
 import { markdownStore, protocol, visible } from './markdown-store.mjs';
 import { imageProtocol, imageHeader, maxImage } from './images.mjs';
+import { socialProtocol, socialHeader } from './social.mjs';
 import { groupHeader, groupProtocol } from './groups.mjs';
 import { channelApi, channelProtocol } from './channels.mjs';
 import { managementApi, managementProtocol, validResources } from './management.mjs';
@@ -173,6 +174,10 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
     };
     try {
       const url = new URL(req.url, 'http://mock');
+      if (channelService?.social && url.pathname === '/api/v2/mock/friends')
+        return await channelService.social.human(req, res, reply);
+      if (channelService?.social && url.pathname === '/api/v2/mock/social/image')
+        return await channelService.social.download(req, res, url, reply);
       if (channelService?.groups && url.pathname === '/api/v2/mock/groups')
         return await channelService.groups.handle(req, res, reply);
       const stage = /^\/api\/v2\/mock\/channels\/([^/]+)\/([^/]+)\/([^/]+)\/images$/.exec(url.pathname);
@@ -201,9 +206,10 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
         const negotiated = questions && req.headers['x-aiclaw-questions'] === questionProtocol
           ? { protocol: faults.questionProtocol ?? questionProtocol } : undefined;
         const images = groups && channelService.images && imageHeader(req) ? imageProtocol : undefined;
-        tokens.set(accessToken, { images, groups, channels: selected && channelProtocol, management: managed && managementProtocol, id: aiclawId, revision: instance.revision, expiry, markdownResult, runPreview, questions: negotiated });
+        const social = images && channelService.social && negotiated && socialHeader(req) ? socialProtocol : undefined;
+        tokens.set(accessToken, { social, images, groups, channels: selected && channelProtocol, management: managed && managementProtocol, id: aiclawId, revision: instance.revision, expiry, markdownResult, runPreview, questions: negotiated });
         return reply(200, { aiclawId, accessToken, expiresAt: new Date(expiry).toISOString(),
-          capabilities: { images: images && { protocol: faults.imageProtocol ?? images, maxAttachmentBytes: maxImage },
+          capabilities: { social: social && { protocol: faults.socialProtocol ?? social }, images: images && { protocol: faults.imageProtocol ?? images, maxAttachmentBytes: maxImage },
             groups: groups && { protocol: faults.groupProtocol ?? groups },
             channels: selected ? { protocol: faults.channelProtocol ?? channelProtocol } : undefined,
             management: managed ? { protocol: faults.loginManagementProtocol ?? managementProtocol } : undefined,
@@ -245,6 +251,15 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
         if (!authorized(record, instance.id) || socket?.ws.readyState !== WebSocket.OPEN || socket.epoch !== epoch)
           return [404, 'RUN_NOT_FOUND'];
       }
+      if (channelService?.social && url.pathname === '/api/v2/mock/plugin/social') {
+        const record = runs.get(req.headers['x-run-id']);
+        const allowed = () => token.social === socialProtocol && req.headersDistinct.authorization?.length === 1 && socialHeader(req) && record?.socialStarted &&
+          !record.final && !record.stopped && imageAccess(record) && record.input.message.messageId === req.headers['x-source-message'] &&
+          record.input.channel.generation === req.headers['x-generation'] &&
+          !authorize(record, req.headers['x-connection-epoch']);
+        if (!allowed()) return reply(404, 'RUN_NOT_FOUND');
+        return await channelService.social.handle(req, res, reply, record, allowed);
+      }
       if (req.method === 'POST' && url.pathname === '/api/v2/mock/plugin/groups/permit') {
         if (!token.groups || !groupHeader(req)) return reply(400, 'INVALID_PROTOCOL');
         const { deliveryId, runId, connectionEpoch, stage } = await json(req, 4096);
@@ -252,6 +267,8 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
         await faults.beforePermit?.(stage);
         if (!record?.audience || record.final || record.input.deliveryId !== deliveryId ||
             !['go', 'start'].includes(stage) || authorize(record, connectionEpoch)) return reply(404, 'RUN_NOT_FOUND');
+        if (token.social && stage === 'start' && sockets.get(instance.id)?.token === token)
+          store.commit(record, { socialStarted: true });
         return reply(200, { protocol: groupProtocol, deliveryId, runId, connectionEpoch, stage });
       }
       function imageAccess(record) {
@@ -477,6 +494,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
   await once(server, 'listening');
   return {
     origin: `http://127.0.0.1:${server.address().port}`, instances, sockets, deliveries, counters, frames, faults, attachmentReads, resultAttempts,
+    social: channelService?.social,
     tokenFor: id => [...tokens].find(([, token]) => token === sockets.get(id)?.token)?.[0],
     addInstance, revoke, trigger, store, previews, interactions, channelReader: channelService?.reader,
     async refresh(id, runId) {

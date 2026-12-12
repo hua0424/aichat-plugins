@@ -35,6 +35,15 @@ export function questionControl(command: Go, session: AdapterSession, update: (v
     if (event.kind === 'approval') return stop('FULL_ACCESS_REQUIRED');
     if (event.kind === 'question_closed') return close(event.requestId);
     if (event.kind !== 'question' || seen.has(event.requestId)) return;
+    if (command.systemActor) {
+      if (seen.size || !enabled) return stop('HUMAN_ACTOR_REQUIRED');
+      seen.add(event.requestId);
+      writes.push(session.answer!(key, event.requestId, { kind: 'declined', reason: 'HUMAN_ACTOR_REQUIRED' })
+        .then(result => {
+          if (result !== 'written' && result !== 'confirmed') stop('HUMAN_ACTOR_REQUIRED');
+        }, () => stop('HUMAN_ACTOR_REQUIRED')));
+      return;
+    }
     if (ready.questionMode !== 'same_run') return;
     if (!enabled) return stop('QUESTIONS_UNAVAILABLE');
     const timeout = event.timeoutMs ?? 60_000;

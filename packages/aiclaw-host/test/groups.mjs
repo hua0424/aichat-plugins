@@ -60,6 +60,17 @@ export function groupApi({ db, auth, owner, users, instances, faults, json, chan
     const entry = link(id, roomId);
     return state.enabled && instances.get(id)?.active && entry?.allowed && entry.target;
   }
+  function contact(id, peer) {
+    if (blocked(id, peer) || blocked(peer, id)) return;
+    return hash([id, peer, block(id, peer)?.epoch, block(peer, id)?.epoch]);
+  }
+  function seat(id, roomId, channelId) {
+    if (!active(id, roomId)) return;
+    const entry = link(id, roomId);
+    const channel = entry.channels.find(c => c.channelId === channelId);
+    if (channelId !== 'main' && channel?.parent !== entry.target) return;
+    return hash([id, roomId, channelId, state.gate, entry.allowed, entry.target, channel?.epoch]);
+  }
   function stamp(id, roomId, channelId, user) {
     if (!active(id, roomId) || blocked(id, user)) return;
     const entry = link(id, roomId);
@@ -108,7 +119,8 @@ export function groupApi({ db, auth, owner, users, instances, faults, json, chan
       if (!manager) return denied();
     } else if (!actor) return denied();
     if (id && !instances.get(id)?.managed) return denied();
-    if (user && !Object.hasOwn(auth.users, user)) return denied();
+    if (user && !Object.hasOwn(auth.users, user) &&
+        !(auth.social && action === 'blockUser' && instances.get(user)?.managed)) return denied();
     const key = JSON.stringify([actor, server, manager, commandId]);
     const prior = state.receipts.find(c => c.key === key);
     const digest = hash(input);
@@ -173,5 +185,5 @@ export function groupApi({ db, auth, owner, users, instances, faults, json, chan
     changed();
     return ok();
   }
-  return { handle, link, participants, stamp, create, audience, permitted };
+  return { handle, link, contact, seat, participants, stamp, create, audience, permitted };
 }

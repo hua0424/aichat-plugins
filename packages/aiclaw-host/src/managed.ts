@@ -2,11 +2,12 @@ import { fork, type ChildProcess } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { endRef, reusableEcho, runKey, sessionIdentity, type Command, type Go } from './execution.js';
-import type { End, Ready, RunKey } from '@aiclaw/host-adapter-sdk';
+import type { Social, SocialRequest, End, Ready, RunKey } from '@aiclaw/host-adapter-sdk';
 import type { QuestionCommand, QuestionUpdate } from './questions.js';
 import type { PreviewUpdate } from './run-preview.js';
 
-type Reply = { type: 'probe'; ready: Ready } |
+type Reply = { type: 'social'; key: RunKey; seq: number; request: SocialRequest } |
+  { type: 'probe'; ready: Ready } |
   { type: 'unsupported'; key: RunKey } |
   { type: 'opened'; key: RunKey; nativeRef?: string } |
   { type: 'question'; key: RunKey; update: QuestionUpdate } |
@@ -15,6 +16,7 @@ type Reply = { type: 'probe'; ready: Ready } |
 type ProcessIdentity = { pid: number; parent: number; group: number; start: string };
 export type ExecutorIdentity = ProcessIdentity & { bootId: string };
 type Hooks = {
+  social?: Social;
   permit?: (stage: 'go' | 'start') => Promise<void>;
   prepared?: (identity: ExecutorIdentity) => void; opened?: (nativeRef?: string) => void;
   question?: (update: QuestionUpdate) => void;
@@ -149,6 +151,7 @@ export class ManagedExecutor {
     const child = this.#child;
     let reply: Reply | undefined;
     let opened = false;
+    let started = false;
     let timedOut = false;
     let finish: (value: Reply | undefined) => void;
     const finished = new Promise<Reply | undefined>(resolve => { finish = resolve; });
@@ -168,8 +171,13 @@ export class ManagedExecutor {
             if (!this.available) return;
           }
           hooks.opened?.(message.nativeRef);
+          started = true;
           this.#send({ type: 'start', key: command.key });
         } catch { void this.close(); }
+      }
+      if (message.type === 'social' && started && hooks.social) {
+        const result = await hooks.social(message.request).catch(() => ({ error: 'UNAVAILABLE' }));
+        if (!reply && this.available) this.#send({ type: 'social', key: command.key, seq: message.seq, result });
       }
       if (message.type === 'question' && opened) {
         try { hooks.question?.(message.update); }

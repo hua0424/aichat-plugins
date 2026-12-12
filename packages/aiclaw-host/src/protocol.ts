@@ -35,7 +35,7 @@ export function validImage(value: unknown): value is ReadyImage {
 type Message = {
   messageId: string;
   senderId: string;
-  senderType: 'HUMAN';
+  senderType: 'HUMAN' | 'AICLAW';
   seq: string;
   mentions: string[];
   committedAt: string;
@@ -53,14 +53,16 @@ export interface Trigger {
   message: Message;
 }
 
-export function trigger(value: unknown, imagesEnabled = false): Trigger | undefined {
+export function trigger(value: unknown, imagesEnabled = false, socialEnabled = false): Trigger | undefined {
   if (!value || typeof value !== 'object') return;
   const input = value as Trigger;
   const { message } = input;
   if (!opaque(input.deliveryId) || !opaque(input.roomId) || !opaque(input.targetAiclawId) ||
       !opaque(input.connectionEpoch) || !opaque(input.triggerUserId) || !version(input.configVersion) ||
       !utc(input.handoverDeadline) || !message || !opaque(message.messageId) || !version(message.seq) ||
-      message.senderType !== 'HUMAN' || message.senderId !== input.triggerUserId || !utc(message.committedAt) ||
+      (message.senderType !== 'HUMAN' && !(socialEnabled && message.senderType === 'AICLAW' &&
+        message.senderId !== input.targetAiclawId && message.mentions?.length === 1 &&
+        message.mentions[0] === input.targetAiclawId)) || message.senderId !== input.triggerUserId || !utc(message.committedAt) ||
       !Array.isArray(message.mentions) || !message.mentions.every(opaque) ||
       (message.inReplyTo != null && !opaque(message.inReplyTo)) || !message.body) return;
   let body: Message['body'];
