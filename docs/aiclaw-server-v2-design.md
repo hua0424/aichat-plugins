@@ -1,10 +1,10 @@
 # AIClaw 主机对接 Server V2 详设
 
-本页是 Server V2 开发入口。与 [交接和决策](aiclaw-server-v2-handoff.md)、[契约验收规格](aiclaw-server-v2-verification.md)、[V2 正反样例](aiclaw-server-v2-examples.json) 配套。线上使用 `/api/v2`、`/ws/plugin` 与数字 `v:2`。“极简 V1”是冻结 03 的基础能力。首次对外开放的发布范围另含私聊超限回复附件。0.3.5 历史稿、其 `/v1` 样例和校验器保留原版字节，只供查阅产品决策与旧方案。
+本页是 Server V2 开发入口。与 [交接和决策](aiclaw-server-v2-handoff.md)、[契约验收规格](aiclaw-server-v2-verification.md)、[V2 正反样例](aiclaw-server-v2-examples.json) 配套。本机执行与第三方接入见 [Host agent 适配器详设](aiclaw-host-adapter-design.md)。线上使用 `/api/v2`、`/ws/plugin` 与数字 `v:2`。“极简 V1”是冻结 03 的基础能力。首次对外开放的发布范围另含私聊超限回复附件。0.3.5 历史稿、其 `/v1` 样例和校验器保留原版字节，只供查阅产品决策与旧方案。
 
 ## 接入边界
 
-Server 持有账号、群/私聊成员、屏蔽、消息、任务账本和发布终态的权威状态。插件持有本地授权的运行配置、持久交接、执行槽、OAR 会话及脱敏历史。Server 的 `aiclawId` 是 AIClaw 账号 ID；一台主机可托管多个独立实例，每实例独立 secret、HTTP 会话、WS 代次、执行槽、profile 缓存和存储命名空间。数据根固定到 Server origin + 实例 ID，并限制本机权限。远端输入不能选择目录、Runtime、环境变量或声明主人身份。日志记录 ID 的散列、代次、阶段和计数，避免输出 secret、Bearer、ticket、persona、原始正文及 nativeRef。真人登录、H5 Origin/CSRF、房间管理与界面由 Server/HuLa 负责。
+Server 持有账号、群/私聊成员、屏蔽、消息、任务账本和发布终态的权威状态。插件持有本地授权的运行配置、持久交接、执行槽、适配器会话及脱敏历史。Server 的 `aiclawId` 是 AIClaw 账号 ID；一台主机可托管多个独立实例，每实例独立 secret、HTTP 会话、WS 代次、执行槽、profile 缓存和存储命名空间。数据根固定到 Server origin + 实例 ID，并限制本机权限。远端输入不能选择目录、Runtime、环境变量或声明主人身份。日志记录 ID 的散列、代次、阶段和计数，避免输出 secret、Bearer、ticket、persona、原始正文及 nativeRef。真人登录、H5 Origin/CSRF、房间管理与界面由 Server/HuLa 负责。
 
 私聊只由合法真人发往当前 AIClaw 对端的消息触发，私聊 mentions 非空非法。群聊每个显式 @ 的可交互活跃 AIClaw 各一份投递，重复 ID 按首次出现去重。普通聊天、单独引用、AIClaw 最终回复不会触发其他 AIClaw。Server 冻结发送人与目标成员代次、消息 seq、目标连接代次，并在 ACK、历史可见性相关读、附件、心跳和终态相关入口按各自权限规则复核。退群后重入不能接续旧成员代次；双向屏蔽过滤双方消息、引用、未读、预览、重投和附件，第三方照常。原触发人持原代次读任务详情及刷新，其他有权群成员只依赖公开 BUSY/DONE 和最终 Markdown。#544 也可能向发起人发公开状态帧，按 `messageId + targetAiclawId + version` 合并，私有状态依私有任务投影。
 
@@ -14,7 +14,7 @@ Server 持有账号、群/私聊成员、屏蔽、消息、任务账本和发布
 
 1. 首次对外只开放合法真人与 AIClaw 的私聊，并交付完整最终回复。私聊上线之前，Server、插件、HuLa 必须签认下述最小 Markdown 附件扩约，完成实现并通过跨端验收。
 2. 群聊能力保持关闭，直到主人预设允许群的准入规则落地并验收。冻结 03 的直接邀请能力可在隔离环境验证，不能作为生产群准入。分开验证入口、加入和触发，避免既有群关系或重放旧请求绕过准入。
-3. 频道、配置选择、空闲重置、发起人取消、同轮问答、主动社交与图片及实时流随各自扩约推进。冻结 03 的独立 mock、fake Runtime 及附件扩约的草案夹具可以先行。
+3. 频道、配置选择、空闲重置、发起人取消、同轮问答、主动社交与图片及实时流随各自扩约推进。冻结 03 的独立 mock、fake 适配器及附件扩约的草案夹具可以先行。
 
 ## 传输和字段
 
@@ -49,27 +49,27 @@ ID、seq、各类 epoch 与版本按 JSON string 原样保存；代次作精确�
 ## 执行许可和持久化
 
 - 事务存储按实例隔离。delivery 主键 `deliveryId`，冻结 room、message、触发人、原连接、deadline 和最低 configVersion，首次接收先提交再 ACK。校验 envelope、目标、原 socket 和 canonical message；重复增加计数，载荷冲突隔离，禁止生成第二个本地 run。重新连接只查回持久的未决投递。ACK 丢失时同代只读查询，不推断 NOT_FOUND 的具体原因；恢复读到 NOT_FOUND 则保持零启动，及时清理未许可记录须保留去重依据。Server 以首次绑定 SQL 的数据库 UTC 毫秒为准，`<= deadline` 可接纳；5s 只提示，正常 ACK 不等满 5s，不由插件时钟裁决整点。换连或过窗后可在仍有权时查已有绑定，离线和路由不确定没有自动补投。
-- run 用 `runId` 唯一索引及 delivery↔run 双向唯一约束，receipt 只匹配本地持久投递和请求关联。先落绑定及 `frameworkSessionRef,configVersion`。这里 configVersion 初值为触发下限；在选定 profile 后与实际版本和不可变快照一起提交，取得 GO 前务必完成。配置更新使用数字单调缓存和每实例合并刷新，丢更新由触发下限兜底。profile 仍低于下限时有界重读，期间 QUEUED 且零 OAR 调用；永久不足如何对外结束待确认，本地诊断留痕。
-- 会话映射键 `(serverOrigin,aiclawId,roomId)`，本地另留单调 sessionGeneration 为扩约准备。首次落库生成不透明、路径安全的 frameworkSessionRef，并稳定用于历史 sessionRef；它可以早于真实 nativeRef。nativeRef 只存本地，由完成 OAR Session 创建/恢复后取得，绑定 runtime ID/版本、执行单元身份、会话代次，能取得 turn ID 时同记。没有 nativeRef 不能推出未启动；有 nativeRef 也不能证明旧 turn 已停止。跨版本重开或会话 resume 需能力和终止证据；上下文恢复仅供另一已授权新 run。
+- run 用 `runId` 唯一索引及 delivery↔run 双向唯一约束，receipt 只匹配本地持久投递和请求关联。先落绑定及 `frameworkSessionRef,configVersion`。这里 configVersion 初值为触发下限；在选定 profile 后与实际版本和不可变快照一起提交，取得 GO 前务必完成。配置更新使用数字单调缓存和每实例合并刷新，丢更新由触发下限兜底。profile 仍低于下限时有界重读，期间 QUEUED 且零 Session/prompt 调用；永久不足如何对外结束待确认，本地诊断留痕。
+- 会话映射键 `(serverOrigin,aiclawId,roomId)`，本地另留单调 sessionGeneration 为扩约准备。首次落库生成不透明、路径安全的 frameworkSessionRef，并稳定用于历史 sessionRef；它可以早于真实 nativeRef。nativeRef 只存本地，由完成适配器 Session 创建/恢复后取得，绑定适配器与框架二元地址及各自版本、执行单元身份、会话代次，能取得 turn ID 时同记。没有 nativeRef 不能推出未启动；有 nativeRef 也不能证明旧 turn 已停止。会话 resume 需原配置身份、重开能力和终止证据，只供另一已授权新 run。
 - 同会话单槽，同一实例按允许的不同房间并行。按 0.3.5 保留忙时消息为未执行，不自动排队或补跑；极简 V1 可在获 runId 后以建议的 FAILED/RUN_BUSY 收敛，失败码及 UI 提示须跨端签认。以事务 CAS 先为首个已绑定 run 占槽，附件和 profile 准备期间发 QUEUED 心跳；准备就绪后，持主机数据根 OS 独占锁的单写者记 `prepared`、attempt、launchToken、boot ID。第二进程拒绝接管活锁；接管旧锁时先封旧 IPC，按原受管单元恢复。状态、槽与终态要么同事务提交，要么使用持久日志和可恢复提交指针，崩溃后只认可已提交完整记录。
-- 通用执行器启动后只等一次私有 IPC GO，断链即退出且不准先调 OAR。记录稳定单元 ID 和创建身份；POSIX 校验进程组与实际后代，Windows 挂起创建子进程、加入不可 breakaway 的 Job、再恢复。提交 `go_committed` 后只向原 IPC 发一次 GO；执行器在内存拒绝双 GO。所有框架调用包括 Session 创建/resume/prompt 都在许可后。单槽、单写者、唯一 attempt 与不可重发 GO 同时成立，得到每 delivery 最多一次 prompt，允许因崩溃损失一次执行。OAR 回调匹配 runId、sessionGeneration、attempt 与执行实例，否则丢弃。
+- 通用执行器启动后只等一次私有 IPC GO，断链即退出且不准先打开 Session。记录稳定单元 ID 和创建身份；POSIX 校验进程组与实际后代，Windows 挂起创建子进程、加入不可 breakaway 的 Job、再恢复。每次提交 `go_committed` 后只向对应单元的原 IPC 发一次 GO；执行器按 attempt 在内存拒绝双 GO。同一个活空闲 Session 可在自己的受管单元内接收下一次已许可的 GO。所有框架调用包括 Session 创建/resume/prompt 都在许可后。单槽、单写者、唯一 attempt 与不可重发 GO 同时成立，得到每 delivery 最多一次 prompt，允许因崩溃损失一次执行。适配器回调匹配 runId、sessionGeneration、attempt 与执行实例，否则丢弃。
 
 | 崩溃点或事件 | 恢复动作与槽 |
 | --- | --- |
 | 持久 trigger 前或后、ACK 前、Server 未绑定 | 前者无许可，后者查询既有绑定；NOT_FOUND 零启动。 |
 | ACK 已绑定但 receipt 未落盘 | 同代或新代读回同一 runId。若本地此前从未绑定过，事务创建唯一新绑定，继续首次许可。 |
 | 已落绑定、未准备、或 prepared 未提交 GO | 证明原 prompt 未开始。进程重启后旧绑定不自动启动，回收无工作的执行器；可提交 UNKNOWN，如需正式结束按项目确认的失败码收敛。 |
-| GO 提交前后直到发出、Session 创建到 nativeRef 落盘、prompt 到终稿落盘 | GO 提交后都视为可能已执行，包括已经提交但没来得及发 IPC。OAR 默认 reattachRun=false；原单元活、后代仍工作或归属不可证时保留 recovering 和槽。仅在能力、原实例和原 turn 都可证时重新附着；取证不发送 prompt 或信号。 |
+| GO 提交前后直到发出、Session 创建到 nativeRef 落盘、prompt 到终稿落盘 | GO 提交后都视为可能已执行，包括已经提交但没来得及发 IPC。两类适配器首期均禁用活 run 重接；原单元活、后代仍工作或归属不可证时保留 recovering 和槽。只对原实例与原 turn 取证；取证不发送 prompt 或信号。 |
 | 已有同 run 同 attempt 的可信终稿 | 持久终稿优先，幂等补交；执行槽释放仍依赖终止且无遗留任务的证据。未知先报 UNKNOWN，仍可找回终稿后改为正式终态。 |
 | HTTP 提交已发、响应丢失或收到未落盘 | 重试同一规范载荷，使用当前就绪 epoch；重复响应同指针。 |
-| 仅 WS 迁移，OAR 仍活 | 保留对象、槽、run 与工作目录；新代次心跳和终态，零额外 prompt。 |
+| 仅 WS 迁移，适配器 Session 仍活 | 保留对象、槽、run 与工作目录；新代次心跳和终态，零额外 prompt。 |
 | 已证实执行停止且受管后代已清理，终稿缺失 | 原尝试按 B3 原子结算 interrupted 并清槽；对外 FAILED 的细粒度失败码待决。有权用户的后续新消息可另获许可。 |
 
 本机 reconcile 只取证；只有 recovering 中归属明确的受管单元，才可按 B3 由本机主人确认后执行 `--stop`。abort 受理、release、心跳超时、PID 消失、同名 PID 重用或重启后外部 daemon 不可达均不足以清槽。确认本机已重启只可用于限定在本机且无外部执行的组合。没有证据就保留忙；V2 refresh 只读，不能变成本机 reconcile 的远程强杀入口。权限中途撤销使 Server 拒绝读写，插件无冻结撤权/取消下发可依赖；已入队但得知撤权则封住未执行许可，已运行按本机取证与退出处理，禁止补发旧结果到新成员代次。
 
 ## 运行结果
 
-OAR queue → QUEUED，提交 prompt → RUNNING；确认停止的 abort → CANCELLED。将可信输出归一化 CRLF→LF 后验证 UTF-8 及 262144 字节，按 `SHA256(state + "\n" + payload)` 写小写 hex 和不可变终稿。COMPLETED payload 正文通过 `{result:{kind:"TEXT",body:{text}}}`；FAILED 用 failureCode（#544 至多 64 码点，summary 至多 256，摘要不含 summary）；NO_REPLY/CANCELLED payload 空串。UNKNOWN_AFTER_RESTART 不设正式摘要，不生成消息，terminal=false。先落终稿/outbox，后发送；refresh 快照从同一份记录构造。按实例仅一个发送工作者以本机 outbox 版本认领，响应落库按认领版本 CAS，连接失效时释放认领且不撤销已提交终稿。Server 按实例→房间→任务锁序收敛至单一事务，同摘要返回原指针，异摘要 409。同一 COMPLETED 仅一条引用触发消息的回复并增加房间 seq 一次；其余正式终态零气泡。网络/5xx 退避后以当前 epoch 传同一摘要；冲突持久隔离，不循环重试；结果 404 用当前鉴权及连接归属排除旧代次后仍失败则停投，保留证据。上述 TEXT 及其摘要是冻结 03 的 INLINE 路径。规范化后恰好 262144 字节仍用 INLINE，262145 字节起走下述附件扩约。
+Host 准备许可 → QUEUED，提交 prompt → RUNNING；已证实本次回合取消且无遗留工作 → CANCELLED。将可信输出归一化 CRLF→LF 后验证 UTF-8 及 262144 字节，按 `SHA256(state + "\n" + payload)` 写小写 hex 和不可变终稿。COMPLETED payload 正文通过 `{result:{kind:"TEXT",body:{text}}}`；FAILED 用 failureCode（#544 至多 64 码点，summary 至多 256，摘要不含 summary）；NO_REPLY/CANCELLED payload 空串。UNKNOWN_AFTER_RESTART 不设正式摘要，不生成消息，terminal=false。先落终稿/outbox，后发送；refresh 快照从同一份记录构造。按实例仅一个发送工作者以本机 outbox 版本认领，响应落库按认领版本 CAS，连接失效时释放认领且不撤销已提交终稿。Server 按实例→房间→任务锁序收敛至单一事务，同摘要返回原指针，异摘要 409。同一 COMPLETED 仅一条引用触发消息的回复并增加房间 seq 一次；其余正式终态零气泡。网络/5xx 退避后以当前 epoch 传同一摘要；冲突持久隔离，不循环重试；结果 404 用当前鉴权及连接归属排除旧代次后仍失败则停投，保留证据。上述 TEXT 及其摘要是冻结 03 的 INLINE 路径。规范化后恰好 262144 字节仍用 INLINE，262145 字节起走下述附件扩约。
 
 ### 首发 Markdown 结果附件最小扩约（待跨端签认）
 
@@ -82,13 +82,13 @@ OAR queue → QUEUED，提交 prompt → RUNNING；确认停止的 abort → CAN
 - Server 返回现有语义的结果指针（`replyMessageId` 与 `replySeq`），对应唯一一条引用触发消息的附件回复。HuLa 按消息身份归并实时帧、历史和 refresh，展示可打开或保存的 `.md`、文件名与大小，失败可重试并显示实际状态。真人凭房间与消息访问权限读取，下载路径按已发布消息绑定重新鉴权，校验长度和 SHA-256 后再完成持久保存或预览；断点续传须验证偏移和总长，坏件不得显示为完整。结果附件生命周期单独签认，并覆盖首发承诺的访问期。
 - 上传各阶段、结果提交和每次真人访问都重验当前权限；结果提交与撤权按同一授权边界串行裁决。撤权先于提交时停止后续上传和发布；提交先于撤权时保留原终态和消息身份，失权后不再读取附件内容或跨代次重投。禁止用持久直链绕过鉴权，客户端在失权或切换账号后不得复用受保护缓存。已准入流及中途撤权的处理边界随扩约签认。
 
-## 历史、附件和 OAR
+## 历史、附件和适配器
 
-历史仅主人，Server 鉴权后在线同步代理，返回前复核实例及连接代次；插件核对请求 socket 和实例，复制 requestId。分页默认 20、上限 100，Server 限 sessionRef 512 字符、cursor 1024 字符；本地游标用版本化不透明令牌绑定实例、查询类型、会话及排序锚点，末页 nextCursor:null。历史查询不创建 OAR Session/不发 prompt。仅投影白名单脱敏事件和回合信息，去除 nativeRef、原始工具输入输出、绝对路径、密钥、人设、待答答案；聊天室裁剪与框架历史独立。#544 只要求 items 数组，错误和真实记录类型仍需统一，样例只采用 #543 夹具投影。
+历史仅主人，Server 鉴权后在线同步代理，返回前复核实例及连接代次；插件核对请求 socket 和实例，复制 requestId。分页默认 20、上限 100，Server 限 sessionRef 512 字符、cursor 1024 字符；本地游标用版本化不透明令牌绑定实例、查询类型、会话及排序锚点，末页 nextCursor:null。历史查询不创建 Session 或发 prompt。仅投影白名单脱敏事件和回合信息，去除 nativeRef、原始工具输入输出、绝对路径、密钥、人设、待答答案；聊天室裁剪与框架历史独立。#544 只要求 items 数组，错误和真实记录类型仍需统一，样例只采用 #543 夹具投影。
 
-附件在每次请求按目标实例、投递、原消息、成员代次及屏蔽校验，先鉴权/权限，再到期，再传输。限可执行前下载到本实例受控目录，校验实际累计大小及 sha256 后原子发布本地文件，按内容与能力选择 OAR media 输入，忽略文件名中的路径语义。断流残片不交给 OAR，续传用单段 Range 并校验 Content-Range 和总长。单件 1–52428800 字节；HEAD 总是忽略 Range，有权且对象正常时 200、全长、无正文/Content-Range；GET 正常 200，合法可满足单段含后缀 206，合法不可满足 416，畸形或多段忽略返回全件。统一 private, no-store；有权满 72h 返回 410，无权 404 且不暴露长度；对象暂不可达 503，传输开始后失败中断。目录与内容只按本机授权及消息绑定分配。
+附件在每次请求按目标实例、投递、原消息、成员代次及屏蔽校验，先鉴权/权限，再到期，再传输。限可执行前下载到本实例受控目录，校验实际累计大小及 sha256 后原子发布本地文件，按内容与能力选择适配器媒体输入，忽略文件名中的路径语义。断流残片不交给适配器，续传用单段 Range 并校验 Content-Range 和总长。单件 1–52428800 字节；HEAD 总是忽略 Range，有权且对象正常时 200、全长、无正文/Content-Range；GET 正常 200，合法可满足单段含后缀 206，合法不可满足 416，畸形或多段忽略返回全件。统一 private, no-store；有权满 72h 返回 410，无权 404 且不暴露长度；对象暂不可达 503，传输开始后失败中断。目录与内容只按本机授权及消息绑定分配。
 
-生产执行路径为 Host → OAR Runtime Registry → Runtime → Session。组合默认及用户明确安装的社区 Runtime，重复 ID 拒绝；探测 installation、可用权限模式、媒体、问答、resume/reattach 能力。OAR 独占原生协议和进程适配，host 负责身份、槽、配置快照、转换和结果。现有 Node `DriverDescriptor`、`example-fake.ts` 与 OpenClaw exec bridge 属已有生产路径中的本地驱动/工具上下文桥；可参考装配与隔离，V2 fake 通过 OAR 注册入口。0.3.5 Codex 同轮问答、OpenCode 接入随 D3 扩约推进，按原能力条件验收；原生能力可证明时用同 Session 的原请求作答，否则受支持的通用工具模式或同会话下一条消息。扩约时沿用旧稿题卡数据和一次性答复状态机（发起人、作用域、代次、超时及失效）；完全控制探针失败标该配置不可用，不将授权审批伪装成业务题卡。
+Host 的执行入口使用同一个公开本机 SPI。内置 OAR 包装器复用已经适配的框架，第三方可实现 SPI 直接接入，fake 也走同一入口。此决定取代此处旧的 OAR-only 执行路径以及 0.3.5 §6、§6.1 的强制注册要求。配置锁、唯一二元地址、能力探测、原请求作答和停止取证见 [适配器详设](aiclaw-host-adapter-design.md)。适配器不得引入新的线上帧或字段。实时字、工具、同轮问答及远端取消仅能做内部 SPI 和隔离验收，跨端体验按扩约推进。现有 `DriverDescriptor`、`example-fake.ts` 和 OpenClaw exec bridge 可供参考装配与隔离。
 
 ## 错误行动矩阵
 

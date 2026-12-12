@@ -1,6 +1,6 @@
 # Server V2 交接与决策
 
-开发入口为 [Server V2 详设](aiclaw-server-v2-design.md)，先按 [验收规格](aiclaw-server-v2-verification.md) 复用 [V2 正反样例](aiclaw-server-v2-examples.json)。0.3.5 的 [详细设计](aiclaw-host-v1-design.md)、[二审交接](aiclaw-host-v1-review-handoff.md)、[旧契约](aiclaw-host-v1-contract.json) 与 [旧校验器](validate-aiclaw-contract.py) 保持原样。旧稿的 T 编号与伞仓 04 独立。
+开发入口为 [Server V2 详设](aiclaw-server-v2-design.md)，先按 [验收规格](aiclaw-server-v2-verification.md) 复用 [V2 正反样例](aiclaw-server-v2-examples.json)。0.3.5 的 [详细设计](aiclaw-host-v1-design.md)、[二审交接](aiclaw-host-v1-review-handoff.md)、[旧契约](aiclaw-host-v1-contract.json) 与 [旧校验器](validate-aiclaw-contract.py) 保持原样。真实插件后续工作见 [Issue 草稿](aiclaw-real-plugin-issue-draft.md)。旧稿的 T 编号与伞仓 04 独立。
 
 ## 固定版本与差异
 
@@ -15,10 +15,14 @@
 
 结构查询在插件 master 与 #544 复审头索引上执行，查到 `AiclawTasks`、`AiclawInstances`、`AiclawHistory`、`ChatRoutes.pluginRpc`、`AttachmentsController.pluginContent` 与插件 `DriverDescriptor/FakeDriver`，核对 coverage 后读实际实现。补读 `DirectRoomsController` 的消息形状、私聊/群的任务边界，以及 `WebSocketListener` 的 v2 解码、首帧、认证错误和保活。Server 端点的隐式字段、额外业务行为及团队需确认的产品方案在详设中标明。
 
+## 主人已裁定的适配器边界
+
+首期内置 OAR 复用其已适配框架。未进入 OAR 的框架与希望直接接入的作者可仅依赖 AIClaw 公开本机 SPI；Host 只维护一套执行、会话和终态流程。该决定取代 0.3.5 §6、§6.1 和原 V2 的 OAR-only 假设。SPI 独立版本化，冻结 Server 03 及样例保持原契约。实时字、工具、同轮问答和发起人远程取消仅做内部契约及隔离验收。OpenCode 原生 host 问答在固定 OAR 版本被拒绝，不能由通用能力宣告推定同轮可用。[适配器详设](aiclaw-host-adapter-design.md) · [作者最小接入](aiclaw-host-adapter-quickstart.md)。
+
 ## 已能直接定案
 
 - `trigger.message` 来自同形消息投影并移除 clientMessageId；`RECEIVED`/NOT_FOUND、回显 requestId、快照字段及 8s RPC 用 #544 实现，附件 HEAD+Range 用 200。可以立即编写对应 mock，无需等待新协议评审。
-- `frameworkSessionRef` 是本机不透明的稳定会话引用，绑定时即分配，真实 nativeRef 由 OAR 建立 Session 后取回。`frameworkSessionRef` 不进入 ACK/结果，只通过历史 sessionRef 暴露。nativeRef 取证失败继续保槽并报告 UNKNOWN，不发送原 prompt。配置版本仍偏低时 fail closed，诊断和零启动可以先做。
+- `frameworkSessionRef` 是本机不透明的稳定会话引用，绑定时即分配，真实 nativeRef 由所选适配器建立 Session 后取回。`frameworkSessionRef` 不进入 ACK/结果，只通过历史 sessionRef 暴露。nativeRef 取证失败继续保槽并报告 UNKNOWN，不发送原 prompt。配置版本仍偏低时 fail closed，诊断和零启动可以先做。
 - 终态以 Server 唯一事务为准，UNKNOWN 是非终态；不跨成员代次交付。正式终态、附件最大字节和认证预算都能先写成回归。0.3.5 的旧 validator 仅校验历史文档，不能放入 V2 校验目标。
 
 ## 主人已裁定的发布范围
@@ -35,11 +39,13 @@
 | 主人 + Server + HuLa | 落实并验收主人预设群准入；逐项扩约频道、配置、重置、发起人取消、同轮问答、主动联系人/发消息/图片、实时流。忙时维持未执行，签认 FAILED/RUN_BUSY 和文案。 | 测本机槽、禁止忙时重置、配置快照、原发起人归属；隔离环境验证冻结 03 群投递。 |
 | 阿杰 + Server/插件/前端 | 批准历史真实 Session/record item、游标错误、未知 session 的 HTTP 映射；决定 profile 永远落后、附件不可读、无原始终稿且有停止证据时的对外失败码、重试期限和文案。运行期撤权是否增加已准入 STOP 通知一并明确。 | 测最小成功分页、隔离/脱敏、低版本不给 GO、UNKNOWN 与本机恢复；错误投影先用固定测试断言。 |
 | #543 维护方 + 阿杰 | 校正 HEAD+Range 夹具，更新固定证据；明确反向 ping 属夹具探针。 | 对向 mock 按现行 Server 正向保活和 HEAD。 |
-| 插件/OAR + 测试 | 固定实际 OAR 版本，验证 Runtime Registry、Codex 原生同轮、OpenCode 会话级能力和 Windows Job/POSIX 进程树证据，使用隔离数据根与实例；协调 #544 双副本、Windows/Android/H5、T10 负载环境和 #545 前端验收。 | mock server 和 fake Runtime、事务边界强杀与零 prompt、连接恢复/超时/双实例、静态样例。 |
+| 插件 + 测试 | 锁定 OAR 及原生版本，验证公开 SPI 显式加载、无 OAR 直连、OAR Runtime Registry、Codex 原生同轮、OpenCode 会话级能力和 Windows Job/POSIX 进程树证据，使用隔离数据根与实例；协调 #544 双副本、Windows/Android/H5、T10 负载环境和 #545 前端验收。 | 同一个 mock Server 和双适配器契约、事务边界强杀与零 prompt、连接恢复/超时/双实例、静态样例。 |
 
 ## 证据状态
 
 - 历史证据：#543 固定头 Node 24 和 Windows 独立自检，#544 合入前隔离双副本完成 T05/T06/T07/T10 撤权。检索时 #543/#544 均关闭、#545 开放。旧证据覆盖 mock 插件及 Server，不计作真实插件/OAR 验收。[#543 签认](https://github.com/huaaichat/aichatoverview/issues/543#issuecomment-7621511372) · [#544 签认](https://github.com/huaaichat/aichatoverview/issues/544#issuecomment-7642984030) · [#545](https://github.com/huaaichat/aichatoverview/issues/545)。
 - 任务 27 静态验证：核对固定版本、归档和工作区历史文件，解析 V2 样例并检查方向、请求关联、正反状态、UTF-8 上限、重复摘要、附件长度/头、相对链接及差异空白。32 个 WS 帧、13 个 HTTP 用例、7 个摘要/长度向量通过静态校验，新增文档链接检查和 `git diff --check` 通过。样例是独立的契约输入输出向量。
 - 本次发布范围更新的静态验证：JSON 解析、7 个冻结结果向量、3 个扩约字节向量、13 条相对链接和四个 V2 文件的空白检查通过；四个 0.3.5 历史文件的更新前后 SHA-256 一致。
-- 待验证：对向 mock 与 fake 尚需实现；真实插件进程强杀、OAR 会话证据、双 Pod 终态并发、真实附件存储、三端界面和 T10 压测/回退均需独立执行证据。此次仅编辑文档和测试规格。
+- 待验证：对向 mock、OAR 包装和直连实现尚需编码；真实插件进程强杀、OAR 会话证据、双 Pod 终态并发、真实附件存储、三端界面和 T10 压测/回退均需独立执行证据。此次仅编辑文档和测试规格。
+
+- 适配器设计修订核对了 OAR 0.147.0 固定源码的公开导出、注册表、安装能力、Session、原请求回答与停止语义。TypeScript 签名和 echo 示例已通过严格类型检查，独立执行验证 echo 输出、媒体和恢复拒绝、取消及关闭。双适配器 mock、真实框架能力和进程取证为实施验收。
