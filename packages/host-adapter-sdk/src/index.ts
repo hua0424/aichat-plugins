@@ -1,0 +1,70 @@
+export type Address = Readonly<{ adapterId: string; frameworkId: string }>;
+export type Capability = "resume" | "textDelta" | "tools" | "questions" | "images";
+export type Config = Readonly<{
+  address: Address;
+  cwd: string;
+  model: string;
+  permission: "full";
+  persona?: string;
+}>;
+export type Probe =
+  | { ok: false; reason: string }
+  | { ok: true; nativeVersion: string; installationId: string;
+      capabilities: readonly Capability[] };
+export type Ready = Extract<Probe, { ok: true }>;
+export type RunKey = Readonly<{
+  runId: string;
+  generation: string;
+  attempt: string;
+  executionId: string;
+}>;
+export type Input = Readonly<{
+  text: string;
+  images: readonly { path: string; mime: "image/png" | "image/jpeg" }[];
+}>;
+export type Question = Readonly<{
+  id: string;
+  text: string;
+  options?: readonly { value: string; label: string }[];
+  multiple: boolean;
+  freeText: boolean;
+  secret: boolean;
+}>;
+export type Answer =
+  | { kind: "answered"; values: Readonly<Record<string,
+      { selected?: readonly string[]; text?: string }>> }
+  | { kind: "declined" };
+export type PublicEvent = { seq: number } & (
+  | { kind: "text_delta"; messageId: string; text: string }
+  | { kind: "tool"; callId: string; label: string; phase: "start" | "end" }
+  | { kind: "question"; requestId: string; questions: readonly Question[] }
+  | { kind: "question_closed"; requestId: string }
+);
+export type StopEvidence = Readonly<{
+  ref: string;
+  nativeTurnRef?: string;
+}>;
+export type End =
+  | { kind: "completed"; text: string; evidence: StopEvidence }
+  | { kind: "no_reply" | "aborted" | "failed"; evidence: StopEvidence }
+  | { kind: "unknown" };
+export interface AdapterSession {
+  readonly nativeRef?: string;
+  readonly capabilities: readonly Capability[];
+  run(key: RunKey, input: Input, emit: (event: PublicEvent) => void): Promise<End>;
+  answer?(key: RunKey, requestId: string, input: Answer):
+    Promise<"written" | "confirmed" | "rejected" | "unknown">;
+  cancel(key: RunKey): Promise<"requested" | "not_active" | "unsupported" | "unknown">;
+  close(): Promise<void>;
+}
+export interface HostAdapter {
+  readonly spiVersion: 1;
+  readonly id: string;
+  readonly frameworks: readonly {
+    id: string; capabilities: readonly Capability[];
+  }[];
+  probe(config: Config): Promise<Probe>;
+  open(config: Config, probe: Ready,
+    target: { kind: "create" } | { kind: "resume"; nativeRef: string }):
+    Promise<AdapterSession>;
+}

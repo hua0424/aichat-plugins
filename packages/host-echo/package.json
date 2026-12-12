@@ -1,0 +1,14 @@
+{
+  "name": "@example/aiclaw-echo",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "exports": "./dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "lint": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@aiclaw/host-adapter-sdk": "workspace:1.0.0"
+  }
+}

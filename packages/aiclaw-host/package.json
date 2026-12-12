@@ -1,0 +1,29 @@
+{
+  "name": "@aiclaw/host",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "exports": "./dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "lint": "tsc --noEmit",
+    "test:run": "node --test test/*.test.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@aiclaw/host-adapter-sdk": "workspace:1.0.0",
+    "@botiverse/oar": "0.147.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "@types/ws": "^8.5.14",
+    "@example/aiclaw-echo": "workspace:1.0.0"
+  },
+  "bin": {
+    "aiclaw-host": "dist/cli.js"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

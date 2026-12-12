@@ -1,0 +1,86 @@
+import { createHash } from 'node:crypto';
+
+export const inlineLimit = 262144;
+export const attachmentLimit = 52428800;
+export const sha = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
+export const opaque = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 512;
+export const version = (value: unknown): value is string => typeof value === 'string' && /^\d{1,128}$/.test(value);
+export const utc = (value: unknown): value is string =>
+  typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value) && Number.isFinite(Date.parse(value));
+export const frame = (type: string, payload: object, requestId?: string) => JSON.stringify({ v: 2, type, requestId, payload });
+
+export interface Attachment {
+  attachmentId: string;
+  contentType: string;
+  byteSize: number;
+  sha256: string;
+  expiresAt: string;
+}
+type Message = {
+  messageId: string;
+  senderId: string;
+  senderType: 'HUMAN';
+  seq: string;
+  mentions: string[];
+  committedAt: string;
+  inReplyTo?: string | null;
+} & ({ kind: 'TEXT'; body: { text: string } } | { kind: 'IMAGE' | 'FILE'; body: Attachment });
+export interface Trigger {
+  deliveryId: string;
+  roomId: string;
+  targetAiclawId: string;
+  connectionEpoch: string;
+  handoverDeadline: string;
+  triggerUserId: string;
+  configVersion: string;
+  message: Message;
+}
+
+export function trigger(value: unknown): Trigger | undefined {
+  if (!value || typeof value !== 'object') return;
+  const input = value as Trigger;
+  const { message } = input;
+  if (!opaque(input.deliveryId) || !opaque(input.roomId) || !opaque(input.targetAiclawId) ||
+      !opaque(input.connectionEpoch) || !opaque(input.triggerUserId) || !version(input.configVersion) ||
+      !utc(input.handoverDeadline) || !message || !opaque(message.messageId) || !version(message.seq) ||
+      message.senderType !== 'HUMAN' || message.senderId !== input.triggerUserId || !utc(message.committedAt) ||
+      !Array.isArray(message.mentions) || !message.mentions.every(opaque) ||
+      (message.inReplyTo != null && !opaque(message.inReplyTo)) || !message.body) return;
+  let body: Message['body'];
+  if (message.kind === 'TEXT') {
+    if (typeof message.body.text !== 'string' || Buffer.byteLength(message.body.text) > inlineLimit) return;
+    body = { text: message.body.text };
+  } else if (message.kind === 'IMAGE' || message.kind === 'FILE') {
+    const { attachmentId, contentType, byteSize, sha256, expiresAt } = message.body;
+    if (!opaque(attachmentId) || !opaque(contentType) || !Number.isSafeInteger(byteSize) || byteSize < 1 ||
+        byteSize > attachmentLimit || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256) || !utc(expiresAt)) return;
+    body = { attachmentId, contentType, byteSize, sha256, expiresAt };
+  } else return;
+  return {
+    deliveryId: input.deliveryId, roomId: input.roomId, targetAiclawId: input.targetAiclawId,
+    connectionEpoch: input.connectionEpoch, handoverDeadline: input.handoverDeadline,
+    triggerUserId: input.triggerUserId, configVersion: input.configVersion,
+    message: {
+      messageId: message.messageId, senderId: message.senderId, senderType: message.senderType, seq: message.seq,
+      mentions: message.mentions, committedAt: message.committedAt, inReplyTo: message.inReplyTo ?? null,
+      kind: message.kind, body,
+    } as Message,
+  };
+}
+
+export type Result =
+  | { state: 'COMPLETED'; result: { kind: 'TEXT'; body: { text: string } } }
+  | { state: 'FAILED'; failureCode: string }
+  | { state: 'NO_REPLY' | 'CANCELLED' };
+
+export function resultDigest(payload: Result): string {
+  return sha(payload.state + '\n' + (payload.state === 'COMPLETED' ? payload.result.body.text :
+    payload.state === 'FAILED' ? payload.failureCode : ''));
+}
+
+export function markdown(text: string): string {
+  const normalized = text.replace(/\r\n/g, '\n');
+  if (Buffer.from(normalized).toString('utf8') !== normalized || normalized.includes('\r') || normalized.startsWith('\uFEFF'))
+    throw Error('Invalid Markdown encoding');
+  return normalized;
+}

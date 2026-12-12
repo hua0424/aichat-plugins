@@ -1,0 +1,71 @@
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
+import type { Address, Config, Ready } from '@aiclaw/host-adapter-sdk';
+import type { AdapterSource, PackagePin } from './executor.js';
+import { managed } from './managed.js';
+import { save } from './storage.js';
+
+export interface Settings {
+  enabledAdapters?: PackagePin[];
+  agentDefaults?: Record<string, Address>;
+  aiclawV2: {
+    origin: string;
+    aiclawId: string;
+    instanceSecret: string;
+    agent: Omit<Config, 'address' | 'persona'> & { frameworkId: string; adapterId?: string };
+    oarRuntimes?: string[];
+  };
+}
+const id = /^[a-z][a-z0-9._-]{0,127}$/;
+export function readConfig(path: string): Settings {
+  return JSON.parse(readFileSync(path, 'utf8').replace(/^\s*\/\/.*$/gm, ''));
+}
+export function sources(settings: Settings, from: string): AdapterSource[] {
+  const builtin = { id: 'aiclaw.oar', package: '@botiverse/oar', version: '0.147.0' };
+  const seen = new Set([builtin.id]);
+  const extra = (settings.enabledAdapters ?? []).map(pin => {
+    if (!id.test(pin.id) || seen.has(pin.id) || !/^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/.test(pin.package) ||
+        !/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(pin.version) ||
+        (pin.export !== undefined && pin.export !== 'adapter')) throw Error('Invalid adapter pin');
+    seen.add(pin.id);
+    return { pin, from };
+  });
+  return [{ pin: builtin, from, runtimes: settings.aiclawV2.oarRuntimes }, ...extra];
+}
+export async function candidate(settings: Settings, from: string, address: Address, persona?: string) {
+  const { cwd, model, permission } = settings.aiclawV2.agent;
+  const source = sources(settings, from).find(item => item.pin.id === address.adapterId);
+  if (!source || !id.test(address.frameworkId) || permission !== 'full' ||
+      typeof model !== 'string' || !model || !isAbsolute(cwd)) throw Error('Invalid local agent configuration');
+  const canonical = realpathSync(cwd);
+  if (!statSync(canonical).isDirectory()) throw Error('Invalid working directory');
+  const config: Config = { address, cwd: canonical, model, permission, ...(persona ? { persona } : {}) };
+  const probe = await managed({ type: 'probe', source, config }, 5_000);
+  if (probe?.type !== 'probe') throw Error('Adapter probe failed');
+  return { config, source, ready: probe.ready };
+}
+export async function discover(settings: Settings, from: string, frameworkId: string) {
+  return Promise.all(sources(settings, from).map(async ({ pin }) => {
+    const address = { adapterId: pin.id, frameworkId };
+    try {
+      const { ready } = await candidate(settings, from, address);
+      return { address, pin, ready };
+    } catch {
+      return { address, pin, reason: 'Unavailable for current framework and configuration' };
+    }
+  }));
+}
+export function saveDefault(path: string, address: Address) {
+  const settings = readConfig(path);
+  save(path, { ...settings, agentDefaults: { ...settings.agentDefaults, [address.frameworkId]: address } });
+}
+export interface SessionLock {
+  config: Config;
+  ready: Ready;
+  version: string;
+  generation: string;
+  ref: string;
+  nativeRef?: string;
+  opened?: boolean;
+  slot?: string;
+}
