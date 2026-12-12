@@ -6,7 +6,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { socialProtocol, validSocial, validSocialResult } from './social.js';
 import type { SocialRequest, SocialResult, Input, RunKey } from '@aiclaw/host-adapter-sdk';
 import { candidate, readConfig, type SessionLock, type Settings } from './config.js';
-import { ManagedExecutor, type ExecutorIdentity } from './managed.js';
+import { observeChildren } from './reconcile.js';
+import { ManagedExecutor, type ProcessIdentity, type ExecutorIdentity } from './managed.js';
 import { endRef, type Go } from './execution.js';
 import { attachmentLimit, imageProtocol, imageResultDigest, type ImageResult, type Attachment, frame, inlineLimit,
   markdown, markdownContentType, markdownProtocol, markdownResultDigest, opaque,
@@ -20,6 +21,7 @@ import { save, saveBytes } from './storage.js';
 import { historyPage, historyState } from './history.js';
 import { channelKey, channelProtocol, completeChoice, configure, directory, resetState, sameVersion,
   sessionKey, validChannel, type ChannelLedger, type ChannelResult, type ChannelVersion } from './channels.js';
+import { cancelProtocol, validCancel } from './run-cancel.js';
 import { groupProtocol, matchesPermit, revocations } from './groups.js';
 import { alias, managementProtocol, resolveAgent, validChoice, type Choice } from './resources.js';
 
@@ -32,6 +34,7 @@ interface Delivery extends QuestionLedger {
   input: Trigger & { resources?: Partial<Choice>; channel?: ChannelVersion };
   triggerDigest?: string;
   revoked?: boolean;
+  cancelRequested?: boolean;
   directory?: string;
   sessionRef?: string;
   copies: number;
@@ -41,12 +44,13 @@ interface Delivery extends QuestionLedger {
   phase?: Phase;
   key?: RunKey;
   executor?: ExecutorIdentity;
+  children?: ProcessIdentity[];
   profileVersion?: string;
   persona?: string;
   outbox?: Outbox;
   retainedMarkdown?: string;
 }
-interface Ledger {
+export interface Ledger {
   deliveries: Record<string, Delivery>;
   sessions: Record<string, SessionLock>;
   channels?: ChannelLedger;
@@ -55,7 +59,7 @@ interface Ledger {
 interface Profile { aiclawId: string; configVersion: string; persona?: string | null }
 interface Connection {
   ws: WebSocket;
-  sending?: Outbox;
+  sending: Set<Outbox>;
   requests: AbortController;
   epoch?: string;
   retry?: number;
@@ -104,6 +108,7 @@ export class Host {
   readonly #file: string;
   #profile?: Profile;
   #profileRead?: Promise<void>;
+  #profilePoll?: AbortController;
   #token?: string;
   #connection?: Connection;
   #closed = false;
@@ -120,6 +125,7 @@ export class Host {
   #imagesEnabled = false;
   #previewEnabled = false;
   #questionsEnabled = false;
+  #cancelEnabled = false;
   readonly #questions = new Map<string, LiveQuestions>();
   readonly #previews = new Map<string, LivePreview>();
 
@@ -151,9 +157,8 @@ export class Host {
       invalidateQuestions(delivery);
       if (delivery.phase === 'go_committed' || delivery.phase === 'running' || delivery.phase === 'waiting_input')
         delivery.phase = 'recovering';
-      if (delivery.runId && (delivery.phase === 'queued' ||
-          (delivery.phase === 'recovering' && !delivery.key && !delivery.executor))) {
-        this.#recordResult(delivery, session, { state: 'FAILED', failureCode: 'LOCAL_EXECUTION_UNAVAILABLE' });
+      if (delivery.runId && delivery.phase === 'queued') {
+        this.#recordResult(delivery, session, delivery.cancelRequested ? { state: 'CANCELLED' } : { state: 'FAILED', failureCode: 'LOCAL_EXECUTION_UNAVAILABLE' });
       }
     }
     mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -187,6 +192,7 @@ export class Host {
     if (body) headers.set('Content-Type', 'application/json');
     if (range) headers.set('Range', range);
     const signals = [this.#shutdown.signal, AbortSignal.timeout(timeout)];
+    if (stage === 'profile' && this.#profilePoll) signals.push(this.#profilePoll.signal);
     if (this.#connection && (extra?.['X-AIClaw-Social'] || stage === 'result' || stage === 'upload' || (stage === 'attachment' && this.#imagesEnabled)))
       signals.push(this.#connection.requests.signal);
     const response = await fetch(this.#identity.origin + path, {
@@ -221,6 +227,7 @@ export class Host {
       this.#setFloor(profile.configVersion);
     })().finally(() => {
       this.#profileRead = undefined;
+      this.#profilePoll = undefined;
       this.#wakeProfile();
     });
     return this.#profileRead;
@@ -249,7 +256,8 @@ export class Host {
     return value >= this.#profileFloor && value >= BigInt(input.configVersion);
   }
 
-  async #awaitProfile(input: Trigger, deadline: number) {
+  async #awaitProfile(delivery: Delivery, deadline: number) {
+    const { input } = delivery;
     if (this.#profileWaiters++ === 0) {
       this.#profileInterval = 100;
       this.#nextProfileRead = performance.now() + this.#profileInterval;
@@ -257,12 +265,13 @@ export class Host {
     try {
       while (!this.#closed) {
         const now = performance.now();
-        if (now >= deadline) break;
+        if (delivery.cancelRequested || delivery.revoked || now >= deadline) break;
         if (this.#profile && this.#meetsFloor(this.#profile.configVersion, input)) return this.#profile;
         const canPoll = !this.#requestAuth && this.#isReady();
         if (!this.#profileRead && canPoll && now >= this.#nextProfileRead) {
           this.#profileInterval = Math.min(1000, this.#profileInterval * 2);
           this.#nextProfileRead = now + this.#profileInterval;
+          this.#profilePoll = new AbortController();
           void this.#refreshProfile().catch(error => this.#authError(error));
         }
         const until = this.#profileRead || !canPoll ? deadline : Math.min(deadline, this.#nextProfileRead);
@@ -297,6 +306,7 @@ export class Host {
         if (this.#identity.managed.channels) headers['X-AIClaw-Channels'] = channelProtocol;
       }
       if (offer) headers['X-AIClaw-Run-Preview'] = previewProtocol;
+      if (questions && this.#identity.mockRunCancel) headers['X-AIClaw-Run-Cancel'] = cancelProtocol;
       if (questions) headers['X-AIClaw-Questions'] = questionProtocol;
       const reply = await parseJson(await this.#request('login', '/api/v2/plugin/session',
         { body: { aiclawId, instanceSecret }, headers }), 'login');
@@ -321,6 +331,8 @@ export class Host {
       this.#maxMarkdown = markdownCapability(this.#identity.origin, this.#identity.mockMarkdownResult,
         reply.capabilities.markdownResult);
       this.#questionsEnabled = questions && reply.capabilities.questions?.protocol === questionProtocol;
+      this.#cancelEnabled = this.#questionsEnabled && this.#identity.mockRunCancel === true &&
+        reply.capabilities.runCancel?.protocol === cancelProtocol;
       this.#previewEnabled = offer && reply.capabilities.runPreview?.protocol === previewProtocol;
     }
     await this.#refreshProfile();
@@ -331,7 +343,7 @@ export class Host {
     const url = new URL('/ws/plugin', this.#identity.origin);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(url, { maxPayload: 1024 * 1024, handshakeTimeout: 5000 });
-    const connection: Connection = { ws, requests: new AbortController() };
+    const connection: Connection = { ws, sending: new Set(), requests: new AbortController() };
     this.#connection = connection;
     const timer = setTimeout(() => { if (!connection.epoch) ws.terminate(); }, 5000);
     ws.on('open', () => this.#send(connection, 'ws.auth', { ticket: ticket.ticket }));
@@ -456,6 +468,15 @@ export class Host {
   #lastHeartbeat = 0;
   #lastPong = 0;
   #tick() {
+    for (const d of this.#activeUnits) {
+      if (!d.executor || d.phase === 'recovering' || d.phase === 'settled') continue;
+      for (const child of observeChildren(d.executor)) {
+        const children = d.children ??= [];
+        if (children.length >= 64 || children.some(item => item.pid === child.pid && item.start === child.start)) continue;
+        children.push(child);
+        this.#receiptDirty = true;
+      }
+    }
     if (this.#receiptDirty) this.#persist();
     const connection = this.#connection;
     if (!connection || !this.#isReady(connection)) return;
@@ -476,7 +497,7 @@ export class Host {
         this.#heartbeat(connection, runId!, phase === 'running' || phase === 'waiting_input' ? 'RUNNING' : 'QUEUED');
       }
     }
-    if (!connection.sending) void this.#flush(connection).catch(error =>
+    if (connection.sending.size < 2) void this.#flush(connection).catch(error =>
       this.#fatal(error instanceof ProtocolError ? error : new ProtocolError('ledger', 'Result processing failed')));
   }
 
@@ -487,7 +508,7 @@ export class Host {
   }
 
   #sendPreview(delivery: Delivery, stream: LivePreview, update: PreviewUpdate) {
-    if (stream.stopped || delivery.revoked || delivery.conflict) return;
+    if (stream.stopped || delivery.cancelRequested || delivery.revoked || delivery.conflict) return;
     const connection = this.#connection;
     if (!connection || !this.#isReady(connection) || !this.#previewEnabled ||
         connection.ws.bufferedAmount > previewLimits.socketBytes) {
@@ -624,7 +645,7 @@ export class Host {
     const affected: Delivery[] = [];
     for (const id of ids) {
       const delivery = this.#ledger.deliveries[keyOf(id)];
-      if (!delivery || (!delivery.input.message.mentions.length && !this.#identity.managed?.social)) continue;
+      if (!delivery?.triggerDigest) continue;
       if (delivery.revoked) {
         this.#reportStopped(delivery);
         continue;
@@ -646,7 +667,7 @@ export class Host {
     const { input, triggerDigest } = delivery;
     const connection = this.#connection;
     const active = () => connection && this.#isReady(connection) && !this.#closed && !this.#requestAuth &&
-      !delivery.revoked && !delivery.conflict && !delivery.questionFailure && delivery.phase === 'running' &&
+      !delivery.cancelRequested && !delivery.revoked && !delivery.conflict && !delivery.questionFailure && delivery.phase === 'running' &&
       delivery.key === key && delivery.runId === key.runId && input.channel?.generation === key.generation;
     if (!this.#identity.managed?.social || !triggerDigest || !connection || !active()) return { error: 'FORBIDDEN' };
     if (!validSocial(call, key.attempt)) return { error: 'INVALID_ARGUMENT' };
@@ -690,6 +711,19 @@ export class Host {
       throw Error('Group permission expired');
   }
 
+  #cancel(delivery: Delivery) {
+    if (delivery.phase !== 'queued' && delivery.phase !== 'go_committed' &&
+        delivery.phase !== 'running' && delivery.phase !== 'waiting_input') return 409;
+    if (!delivery.cancelRequested) {
+      delivery.cancelRequested = true;
+      invalidateQuestions(delivery);
+      this.#persist();
+      this.#questions.get(delivery.runId!)?.request({ action: 'revoke' });
+      this.#wakeProfile();
+    }
+    return 202;
+  }
+
   #handle(connection: Connection, incoming: { v: unknown; type: string; payload: Record<string, unknown>; requestId?: string }) {
     if (incoming?.v !== 2 || !incoming.payload || typeof incoming.payload !== 'object' || typeof incoming.type !== 'string')
       throw new ProtocolError('ws', 'Invalid WS envelope');
@@ -730,11 +764,21 @@ export class Host {
       const fence = this.#previews.get(payload.runId)?.fence;
       if (fence?.connection === connection && fence.requestId === requestId) fence.resolve();
     }
+    if (type === 'mock.run.cancel' && this.#cancelEnabled && opaque(requestId) && validCancel(payload, connection.epoch) &&
+        opaque(payload.runId)) {
+      const delivery = this.#findRun(payload.runId);
+      const status = delivery && delivery.input.message.senderType === 'HUMAN' && !delivery.revoked && !delivery.conflict &&
+        delivery.input.triggerUserId === payload.triggerUserId && delivery.input.deliveryId === payload.deliveryId &&
+        this.#isReady(connection) && !this.#requestAuth ? this.#cancel(delivery) : 409;
+      this.#send(connection, 'mock.run.cancelled', { protocol: cancelProtocol, runId: payload.runId,
+        connectionEpoch: connection.epoch, status }, requestId);
+      return;
+    }
     if (type === 'mock.questions.request' && this.#questionsEnabled && opaque(requestId) &&
         payload.protocol === questionProtocol && payload.connectionEpoch === connection.epoch && opaque(payload.runId)) {
       const delivery = this.#findRun(payload.runId);
       const live = this.#questions.get(payload.runId);
-      const allowed = delivery && delivery.input.message.senderType === 'HUMAN' && !delivery.revoked && !delivery.conflict && delivery.input.triggerUserId === payload.triggerUserId &&
+      const allowed = delivery && delivery.input.message.senderType === 'HUMAN' && !delivery.cancelRequested && !delivery.revoked && !delivery.conflict && delivery.input.triggerUserId === payload.triggerUserId &&
         delivery.input.deliveryId === payload.deliveryId && !this.#closed && !this.#requestAuth;
       const result = allowed && live ? live.request(payload.input) : { status: 409 };
       this.#send(connection, 'mock.questions.response', { protocol: questionProtocol, runId: payload.runId,
@@ -792,12 +836,18 @@ export class Host {
       void execution.then(() => this.#executions.delete(execution));
     }
     if (type === 'aiclaw.config.updated' && payload.aiclawId === this.#identity.aiclawId && version(payload.configVersion)) {
+      // An advancing notice invalidates the poll delay, never the receipt deadline.
+      // A slow poll for the previous floor must not consume the last retry.
+      if (BigInt(payload.configVersion) > this.#profileFloor) {
+        this.#nextProfileRead = 0;
+        this.#profilePoll?.abort();
+      }
       this.#setFloor(payload.configVersion);
-      this.#wakeProfile();
     }
     if (type === 'run.query' && opaque(requestId) && opaque(payload.runId)) {
       const delivery = this.#findRun(payload.runId);
-      const terminal = delivery?.outbox?.payload ?? (delivery && this.#fileSnapshot(delivery));
+      const terminal = delivery && !delivery.revoked && delivery.outbox?.status !== 'rejected' &&
+        (delivery.outbox?.payload ?? this.#fileSnapshot(delivery));
       this.#send(connection, 'run.snapshot', terminal ? { runId: payload.runId, ...terminal, terminal: true } : {
         runId: payload.runId, state: delivery?.phase === 'queued' || delivery?.phase === 'go_committed' ? 'QUEUED' :
           delivery?.phase === 'running' || delivery?.phase === 'waiting_input' ? 'RUNNING' : 'UNKNOWN_AFTER_RESTART', terminal: false,
@@ -908,14 +958,17 @@ export class Host {
 
   async #flush(connection: Connection) {
     const now = performance.now();
-    const delivery = Object.values(this.#ledger.deliveries).find(item => item.outbox && !item.outbox.status &&
+    // Drain in ledger order, reserving one lane for newer results when
+    // an earlier upload is slow. A connection cannot claim an entry twice.
+    const pending = Object.values(this.#ledger.deliveries);
+    if (connection.sending.size) pending.reverse();
+    const delivery = pending.find(item => item.outbox && !item.outbox.status && !connection.sending.has(item.outbox) &&
       !this.#previews.get(item.runId!)?.fence &&
       (this.#retry.get(item.outbox)?.at ?? 0) <= now);
     if (!delivery?.outbox) return;
     const outbox = delivery.outbox;
-    // A socket owns at most one immutable outbox entry. Its replacement can claim immediately.
-    connection.sending = outbox;
-    const owns = () => !delivery.revoked && this.#isReady(connection) && connection.sending === outbox && delivery.outbox === outbox;
+    connection.sending.add(outbox);
+    const owns = () => !delivery.revoked && this.#isReady(connection) && connection.sending.has(outbox) && delivery.outbox === outbox;
     try {
       const file = outbox.image ?? outbox.markdown;
       const payload = file ? await this.#prepareFile(connection, delivery, file, owns) : outbox.payload;
@@ -953,9 +1006,10 @@ export class Host {
           ? Number(error.retryAfter) * 1000 : 0;
         this.#retry.set(outbox, { delay: Math.min(10_000, backoff * 2), at: performance.now() + Math.max(backoff, retryAfter) });
       }
-    } finally { delete connection.sending; }
+    } finally { connection.sending.delete(outbox); }
   }
 
+  readonly #activeUnits = new Set<Delivery>();
   readonly #busy = new Set<string>();
   readonly #executions = new Set<Promise<void>>();
   readonly #idle = new Map<string, ManagedExecutor>();
@@ -1004,7 +1058,7 @@ export class Host {
     let agentInput: Input | undefined;
     try {
       while (!this.#closed) {
-        const profile = await this.#awaitProfile(input, deadline);
+        const profile = await this.#awaitProfile(delivery, deadline);
         delivery.profileVersion = profile.configVersion;
         delivery.persona = profile.persona ?? undefined;
         const settings = this.settingsForRun();
@@ -1016,6 +1070,7 @@ export class Host {
           if (this.#meetsFloor(profile.configVersion, input)) throw error;
         });
         if (this.#closed) return;
+        if (delivery.cancelRequested || delivery.revoked) throw Error('Delivery blocked');
         if (!selection || !this.#meetsFloor(profile.configVersion, input)) continue;
         const { config, ready, source } = selection;
         if (delivery.directory && config.cwd !== delivery.directory) throw Error('Directory changed');
@@ -1104,16 +1159,18 @@ export class Host {
             } : undefined,
             prepared: executor => {
               available();
+              if (delivery.cancelRequested) throw Error('Cancelled');
               if (!this.#meetsFloor(profile.configVersion, input)) throw new ProfileVersionUnavailable();
               delivery.key = key;
-              delivery.executor = executor;
+              delivery.executor = { ...executor, attempt: key.attempt, executionId: key.executionId };
               delivery.phase = 'go_committed';
+              this.#activeUnits.add(delivery);
               this.#persist();
               started = true;
             },
             opened: nativeRef => {
               available();
-              if (grouped || (command.questions && ready.questionMode === 'same_run'))
+              if (this.#cancelEnabled || grouped || (command.questions && ready.questionMode === 'same_run'))
                 this.#questions.set(key.runId, questions);
               if (input.channel && nativeRef) {
                 // Retain only a fingerprint across reset. A create returning another
@@ -1128,10 +1185,12 @@ export class Host {
               delivery.phase = 'running';
               this.#persist();
               const connection = this.#connection;
+              if (delivery.cancelRequested) return false;
               if (connection && this.#isReady(connection)) this.#heartbeat(connection, runId!, 'RUNNING');
+              return true;
             },
             social: command.social ? call => this.#social(delivery, key, call) : undefined,
-            question: update => { if (!delivery.revoked) questions.update(update); },
+            question: update => { if (!delivery.revoked && !delivery.cancelRequested) questions.update(update); },
             preview: live && (update => this.#sendPreview(delivery, live, update)),
           });
           this.#questions.delete(key.runId);
@@ -1192,10 +1251,11 @@ export class Host {
       } else {
         const failureCode = error instanceof ImageUnsupported ? 'IMAGES_UNSUPPORTED' :
           error instanceof ProfileVersionUnavailable ? 'PROFILE_VERSION_UNAVAILABLE' : 'LOCAL_EXECUTION_UNAVAILABLE';
-        this.#settle(delivery, session, { state: 'FAILED', failureCode });
+        this.#settle(delivery, session, delivery.cancelRequested ? { state: 'CANCELLED' } : { state: 'FAILED', failureCode });
       }
     } finally {
       if (materials) rmSync(materials, { recursive: true, force: true });
+      this.#activeUnits.delete(delivery);
       this.#busy.delete(room);
     }
   }

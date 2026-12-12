@@ -32,6 +32,12 @@ export const runtime = defineRuntime({
         return kernel.control({ kind: 'prompt', input, ...opts }, () => {
           log('prompt', at);
           setImmediate(async () => {
+            if (input === 'orphan') return (await import('./orphan.mjs')).leaveWorker(options.cwd);
+            if (input === 'silent') return end('completed');
+            if (input === 'running') {
+              pending = { at, input, resolve: () => end('aborted') };
+              return;
+            }
             if (input === 'plain') return complete('去哪里？');
             if (input === 'next') {
               frame('aiclaw/next-message.v1', []);

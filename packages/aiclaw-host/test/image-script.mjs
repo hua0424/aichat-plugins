@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { appendFileSync, createReadStream, lstatSync } from 'node:fs';
+import { closeSync, openSync, appendFileSync, createReadStream, lstatSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
 
@@ -49,9 +49,12 @@ export async function script(path, cwd, text, images, attempt) {
   const files = [];
   for (const { path, mime, mediaType } of images) {
     const file = lstatSync(path);
+    let writeAccess;
+    try { closeSync(openSync(path, 'r+')); writeAccess = 'allowed'; }
+    catch (error) { writeAccess = error.code; }
     const hash = createHash('sha256');
     for await (const part of createReadStream(path)) hash.update(part);
-    files.push({ path, mime: mime ?? mediaType, size: file.size, hash: hash.digest('hex'), regular: file.isFile(),
+    files.push({ path, writeAccess, mime: mime ?? mediaType, size: file.size, hash: hash.digest('hex'), regular: file.isFile(),
       mode: file.mode & 0o777, dir: lstatSync(dirname(path)).mode & 0o777 });
   }
   appendFileSync(join(dirname(cwd), path + '.jsonl'), JSON.stringify({ event: 'prompt', attempt, text, files,

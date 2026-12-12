@@ -40,6 +40,7 @@ function inspect(w, path, run, metas, text) {
     assert.equal(file.hash, metas[i].sha256);
     assert.equal(file.size, metas[i].byteSize);
     assert.equal(file.mode, 0o400);
+    if (process.getuid() !== 0) assert.equal(file.writeAccess, 'EACCES');
     assert.equal(file.dir, 0o700);
     assert.ok(file.regular);
     assert.ok(!existsSync(file.path));

@@ -13,20 +13,21 @@ type Reply = { type: 'social'; key: RunKey; seq: number; request: SocialRequest 
   { type: 'question'; key: RunKey; update: QuestionUpdate } |
   { type: 'preview'; key: RunKey; update: PreviewUpdate } |
   { type: 'ended'; key: RunKey; end: End; idle: boolean };
-type ProcessIdentity = { pid: number; parent: number; group: number; start: string };
-export type ExecutorIdentity = ProcessIdentity & { bootId: string };
+export type ProcessIdentity = { pid: number; parent: number; group: number; session: number; start: string };
+export type ExecutorIdentity = ProcessIdentity & { bootId: string; attempt?: string; executionId?: string };
 type Hooks = {
   social?: Social;
   permit?: (stage: 'go' | 'start') => Promise<void>;
-  prepared?: (identity: ExecutorIdentity) => void; opened?: (nativeRef?: string) => void;
+  prepared?: (identity: ExecutorIdentity) => void; opened?: (nativeRef?: string) => boolean;
   question?: (update: QuestionUpdate) => void;
   preview?: (update: PreviewUpdate) => void };
 
-function identity(pid: number): ProcessIdentity | undefined {
+export function identity(pid: number): ProcessIdentity | undefined {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-    return { pid, parent: Number(fields[1]), group: Number(fields[2]), start: fields[19] };
+    if (fields[0] === 'Z' || !fields[19]) return;
+    return { pid, session: Number(fields[3]), parent: Number(fields[1]), group: Number(fields[2]), start: fields[19] };
   } catch { return undefined; }
 }
 
@@ -63,6 +64,7 @@ export class ManagedExecutor {
   #original?: ExecutorIdentity;
   #idle?: string;
   #closing = false;
+  #unverified = false;
 
   constructor() {
     if (process.platform !== 'linux') throw Error('Managed execution requires Linux process groups');
@@ -130,6 +132,7 @@ export class ManagedExecutor {
   }
 
   async close() {
+    if (this.#unverified) return false;
     if (this.#closing) return this.#stopped;
     this.#closing = true;
     if (this.#child.connected) this.#send({ type: 'close' });
@@ -155,6 +158,14 @@ export class ManagedExecutor {
     let timedOut = false;
     let finish: (value: Reply | undefined) => void;
     const finished = new Promise<Reply | undefined>(resolve => { finish = resolve; });
+    const uncertain = () => {
+      // Observation timed out or a supposedly idle unit still has workers.
+      // Retain the slot and leave disposition to local reconcile.
+      this.#unverified = this.#closing = true;
+      child.unref();
+      child.channel?.unref();
+      finish(undefined);
+    };
     const onClose = () => {
       void this.#stopped.then(clean => finish(clean && !timedOut && (reply?.type !== 'ended' || !reply.idle) ? reply : undefined));
     };
@@ -170,9 +181,8 @@ export class ManagedExecutor {
             await hooks.permit('start');
             if (!this.available) return;
           }
-          hooks.opened?.(message.nativeRef);
-          started = true;
-          this.#send({ type: 'start', key: command.key });
+          started = hooks.opened?.(message.nativeRef) !== false;
+          this.#send({ type: 'start', key: command.key, skip: !started });
         } catch { void this.close(); }
       }
       if (message.type === 'social' && started && hooks.social) {
@@ -195,7 +205,7 @@ export class ManagedExecutor {
               return;
             }
           } catch { /* unverified process tree */ }
-          this.#kill();
+          uncertain();
         }
       }
     };
@@ -203,7 +213,8 @@ export class ManagedExecutor {
     child.once('close', onClose);
     const timer = setTimeout(() => {
       timedOut = true;
-      this.#kill();
+      if (command.type === 'probe') this.#kill();
+      else uncertain();
     }, timeoutMs);
     try {
       this.#send(command);
