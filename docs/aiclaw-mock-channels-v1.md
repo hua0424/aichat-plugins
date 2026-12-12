@@ -6,7 +6,7 @@
 
 沿用[管理 v1](aiclaw-mock-management-v1.md)的 Linux `serve`、主机绑定、实例目录和本机策略。在本机配置设置 `mockHost.channels=true`，mock 显式传入 channels 夹具。只允许管理模式的 HTTP 回环 IP。实例登录额外发送 `X-AIClaw-Channels: aiclaw.mock.channels.v1`，校验同值的 capabilities.channels.protocol。任一端缺少协商或错版都无法建立频道连接。原管理模式与普通 start 不发送此头。示例使用全新实例数据根，已有投递的旧账本不自动转换，频道账本也不经旧协议恢复。预览、题卡和 Markdown 分别协商。
 
-mock 预置真人 Bearer 到身份的映射，以及按实例、房间绑定的合成私聊或已准入测试群。私聊只有一名真人对端。群必须有显式 admitted 标记。没有加入、邀请或更改准入策略的 API。频道模式禁用原管理 messages 入口，Host 忽略分离的 aiclaw.trigger。管理者只能使用原管理权限。真人入口不接受代填触发人、取消、强制重置、目录路径或安装参数。题卡另用原发起人的本轮读者凭证，不能跨 run 使用。完整群门禁留给 #559。
+mock 预置真人 Bearer 到身份的映射，以及按实例、房间绑定的合成私聊或已准入测试群。私聊只有一名真人对端。群入口自 #559 起要求额外协商[群准入 v1](aiclaw-mock-groups-v1.md)，显式开启并由主人预设。原 admitted 标记只用于模拟既有成员关系。频道模式禁用原管理 messages 入口，Host 忽略分离的 aiclaw.trigger。管理者只能使用原管理权限。真人入口不接受代填触发人、取消、强制重置、目录路径或安装参数。题卡另用原发起人的本轮读者凭证，不能跨 run 使用。群消息另需显式 mentions。
 
 ## 真人请求
 
