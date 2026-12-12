@@ -1,12 +1,12 @@
-import { fork } from 'node:child_process';
+import { fork, type ChildProcess } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import type { Command } from './executor.js';
-import type { End, Ready } from '@aiclaw/host-adapter-sdk';
+import { endRef, reusableEcho, runKey, sessionIdentity, type Command, type Go } from './execution.js';
+import type { End, Ready, RunKey } from '@aiclaw/host-adapter-sdk';
 
 type Reply = { type: 'probe'; ready: Ready } |
-  { type: 'opened'; key: object; nativeRef?: string } |
-  { type: 'ended'; key: object; end: End };
+  { type: 'opened'; key: RunKey; nativeRef?: string } |
+  { type: 'ended'; key: RunKey; end: End; idle: boolean };
 type ProcessIdentity = { pid: number; parent: number; group: number; start: string };
 export type ExecutorIdentity = ProcessIdentity & { bootId: string };
 type Hooks = { prepared?: (identity: ExecutorIdentity) => void; opened?: (nativeRef?: string) => void };
@@ -45,55 +45,144 @@ function terminate(original: ProcessIdentity | undefined, pid: number) {
   }
 }
 
-export function managed(command: Command, timeoutMs: number, hooks: Hooks = {}): Promise<Reply | undefined> {
-  if (process.platform !== 'linux') throw Error('Managed execution requires Linux process groups');
-  const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
-  const keys = ['PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TMPDIR'];
-  const env = Object.fromEntries(keys.flatMap(key => process.env[key] === undefined ? [] : [[key, process.env[key]]]));
-  const child = fork(fileURLToPath(new URL('./executor.js', import.meta.url)), [], {
-    detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env, execArgv: ['--experimental-import-meta-resolve'],
-    serialization: 'advanced',
-  });
-  return new Promise(resolve => {
-    let original: ProcessIdentity | undefined;
+export class ManagedExecutor {
+  readonly #child: ChildProcess;
+  readonly #spawned: Promise<ExecutorIdentity | undefined>;
+  readonly #stopped: Promise<boolean>;
+  #original?: ExecutorIdentity;
+  #idle?: string;
+  #closing = false;
+
+  constructor() {
+    if (process.platform !== 'linux') throw Error('Managed execution requires Linux process groups');
+    const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    const keys = ['PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TMPDIR'];
+    const env = Object.fromEntries(keys.flatMap(key => process.env[key] === undefined ? [] : [[key, process.env[key]]]));
+    const child = this.#child = fork(fileURLToPath(new URL('./executor.js', import.meta.url)), [], {
+      detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env, execArgv: ['--experimental-import-meta-resolve'],
+      serialization: 'advanced',
+    });
+    this.#spawned = new Promise(resolve => {
+      child.once('spawn', () => {
+        const original = child.pid ? identity(child.pid) : undefined;
+        if (original && original.group === original.pid) this.#original = { ...original, bootId };
+        resolve(this.#original);
+      });
+      child.once('error', () => resolve(undefined));
+    });
+    this.#stopped = new Promise(resolve => {
+      child.once('close', code => {
+        this.#closing = true;
+        const original = this.#original;
+        if (original) {
+          try { process.kill(-original.group, 0); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ESRCH') return resolve(code === 0);
+          }
+        }
+        resolve(false);
+      });
+    });
+  }
+
+  get available() {
+    const original = this.#original;
+    if (this.#closing || !this.#child.connected || !original) return false;
+    const current = identity(original.pid);
+    return current?.start === original.start && current.parent === process.pid && current.group === original.group;
+  }
+
+  matches(command: Go) {
+    return this.available && this.#idle === sessionIdentity(command) && reusableEcho(command);
+  }
+
+  #alone() {
+    const original = this.#original!;
+    return !readdirSync('/proc').filter(path => /^\d+$/.test(path)).some(path => {
+      const member = identity(Number(path));
+      return member && member.pid !== original.pid &&
+        (member.parent === original.pid || member.group === original.group);
+    });
+  }
+
+  #send(message: object) {
+    this.#child.send(message, error => { if (error) this.#kill(); });
+  }
+
+  #kill() {
+    if (!this.#original || !this.#child.pid) this.#child.kill('SIGKILL');
+    else terminate(this.#original, this.#child.pid);
+  }
+
+  async close() {
+    if (this.#closing) return this.#stopped;
+    this.#closing = true;
+    if (this.#child.connected) this.#send({ type: 'close' });
+    const timer = setTimeout(() => this.#kill(), 2_000);
+    try { return await this.#stopped; }
+    finally { clearTimeout(timer); }
+  }
+
+  async run(command: Command, timeoutMs: number, hooks: Hooks = {}): Promise<Reply | undefined> {
+    const original = await this.#spawned;
+    if (!original || !this.available) return;
+    if (this.#idle && (command.type !== 'go' || !this.matches(command))) throw Error('Session mismatch');
+    hooks.prepared?.(original);
+    this.#idle = undefined;
+    const child = this.#child;
     let reply: Reply | undefined;
     let opened = false;
     let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      if (child.pid) terminate(original, child.pid);
-    }, timeoutMs);
-    child.once('spawn', () => {
-      try {
-        original = child.pid && identity(child.pid) || undefined;
-        if (!original || original.group !== original.pid) throw Error('Executor group unavailable');
-        hooks.prepared?.({ ...original, bootId });
-        child.send(command, error => { if (error && child.connected) child.disconnect(); });
-      } catch { if (child.connected) child.disconnect(); }
-    });
-    child.on('message', (message: Reply) => {
-      if (!message || timedOut || reply) return;
+    let finish: (value: Reply | undefined) => void;
+    const finished = new Promise<Reply | undefined>(resolve => { finish = resolve; });
+    const onClose = () => {
+      void this.#stopped.then(clean => finish(clean && !timedOut && (reply?.type !== 'ended' || !reply.idle) ? reply : undefined));
+    };
+    const onMessage = (message: Reply) => {
+      if (!message || timedOut || reply || this.#closing) return;
       if (command.type === 'probe' && message.type === 'probe') reply = message;
-      if (command.type !== 'go' || !('key' in message) ||
-          JSON.stringify(message.key) !== JSON.stringify(command.key)) return;
+      if (command.type !== 'go' || !('key' in message) || runKey(message.key) !== runKey(command.key)) return;
       if (message.type === 'opened' && !opened) {
         opened = true;
         try {
           hooks.opened?.(message.nativeRef);
-          child.send('start', () => {});
-        } catch { if (child.connected) child.disconnect(); }
+          this.#send({ type: 'start', key: command.key });
+        } catch { void this.close(); }
       }
-      if (message.type === 'ended' && opened) reply = message;
-    });
-    child.once('error', () => { clearTimeout(timer); resolve(undefined); });
-    child.once('close', code => {
+      if (message.type === 'ended' && opened) {
+        reply = message;
+        if (message.idle && reusableEcho(command) && message.end.kind !== 'unknown' &&
+            message.end.evidence.ref === endRef(command.key)) {
+          try {
+            if (this.#alone()) {
+              this.#idle = sessionIdentity(command);
+              finish(message);
+              return;
+            }
+          } catch { /* unverified process tree */ }
+          this.#kill();
+        }
+      }
+    };
+    child.on('message', onMessage);
+    child.once('close', onClose);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      this.#kill();
+    }, timeoutMs);
+    try {
+      this.#send(command);
+      return await finished;
+    } finally {
       clearTimeout(timer);
-      if (!original || code !== 0 || timedOut) return resolve(undefined);
-      try { process.kill(-original.group, 0); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ESRCH') return resolve(reply);
-      }
-      resolve(undefined);
-    });
-  });
+      child.off('message', onMessage);
+      child.off('close', onClose);
+    }
+  }
+}
+
+export async function managed(command: Extract<Command, { type: 'probe' }>, timeoutMs: number) {
+  const executor = new ManagedExecutor();
+  try { return await executor.run(command, timeoutMs); }
+  finally { await executor.close(); }
 }

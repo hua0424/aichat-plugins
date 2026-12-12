@@ -6,7 +6,7 @@ import { stdin, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { candidate, discover, readConfig, saveDefault } from './config.js';
-import { Host } from './host.js';
+import { Host, ProtocolError } from './host.js';
 import { opaque, sha } from './protocol.js';
 
 async function main() {
@@ -61,16 +61,21 @@ async function main() {
   const lock = new DatabaseSync(join(root, 'host.lock'), { timeout: 0 });
   try {
     lock.exec('BEGIN IMMEDIATE');
-    const host = new Host(configPath, root, selector);
-    // Exit directly on stop. Any committed attempt is recovered from the ledger on restart.
-    process.once('SIGTERM', () => process.exit(0));
-    process.once('SIGINT', () => process.exit(0));
-    await host.run();
+    const host = new Host(configPath, root, selector, settings.aiclawV2);
+    const stop = () => host.stop();
+    process.once('SIGTERM', stop);
+    process.once('SIGINT', stop);
+    try { await host.run(); }
+    finally {
+      process.off('SIGTERM', stop);
+      process.off('SIGINT', stop);
+    }
   } finally { lock.close(); }
 }
 
 try { await main(); }
-catch {
-  console.error('AIClaw Host could not start or apply the requested configuration');
+catch (error) {
+  console.error(error instanceof ProtocolError ? `AIClaw Host ${error.stage} - ${error.message}` :
+    'AIClaw Host could not start or apply the requested configuration');
   process.exitCode = 1;
 }

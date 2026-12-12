@@ -27,7 +27,9 @@ export async function createMock({ now = Date.now } = {}) {
   const deliveries = new Map();
   const runs = new Map();
   const sockets = new Map();
-  const counters = { acks: 0, receiptQueries: 0, grants: 0, resultPosts: 0, replies: 0, downloads: 0, connections: 0 };
+  const counters = { acks: 0, receiptQueries: 0, grants: 0, resultPosts: 0, replies: 0,
+    downloads: 0, connections: 0, logins: 0, profiles: 0, tickets: 0, auths: 0 };
+  const resultAttempts = [];
   const rooms = new Map();
   const attachmentReads = [];
   const frames = [];
@@ -109,6 +111,7 @@ export async function createMock({ now = Date.now } = {}) {
     try {
       const url = new URL(req.url, 'http://mock');
       if (req.method === 'POST' && url.pathname === '/api/v2/plugin/session') {
+        counters.logins++;
         const { aiclawId, instanceSecret } = await json(req);
         const instance = instances.get(aiclawId);
         if (!instance?.active || instance.secret !== instanceSecret) return reply(401, 'UNAUTHORIZED');
@@ -122,24 +125,38 @@ export async function createMock({ now = Date.now } = {}) {
       if (!req.headers.authorization?.startsWith('Bearer ') || !instance?.active || token.revision !== instance.revision ||
           token.expiry <= now()) return reply(401, 'UNAUTHORIZED');
       if (req.method === 'GET' && url.pathname === '/api/v2/plugin/profile') {
-        return reply(200, { aiclawId: faults.wrongProfile ? 'wrong' : instance.id,
+        counters.profiles++;
+        if (faults.profile401 > 0) { faults.profile401--; return reply(401, 'UNAUTHORIZED'); }
+        await faults.beforeProfile?.();
+        if (res.destroyed) return;
+        return reply(200, { aiclawId: faults.wrongProfile ? 'bad-profile-private-value' : instance.id,
           configVersion: instance.configVersion, displayName: instance.id, persona: instance.persona ?? null });
       }
       if (req.method === 'POST' && url.pathname === '/api/v2/realtime/tickets') {
+        counters.tickets++;
+        if (faults.ticket401 > 0) { faults.ticket401--; return reply(401, 'UNAUTHORIZED'); }
         if ((await json(req)).channel !== 'plugin') return reply(400, 'INVALID_ARGUMENT');
         const ticket = randomUUID();
-        const expiry = now() + 30_000;
-        tickets.set(ticket, { token, expiry });
+        const expiry = now() + (faults.ticketLifetimeMs ?? 30_000);
+        if (faults.rejectTickets > 0) { faults.rejectTickets--; tickets.set(ticket, { token, expiry: now() }); }
+        else tickets.set(ticket, { token, expiry });
         return reply(200, { ticket, expiresAt: new Date(expiry).toISOString() });
       }
       const runMatch = /^\/api\/v2\/plugin\/runs\/([^/]+)\/result$/.exec(url.pathname);
       if (runMatch && req.method === 'POST') {
         const record = runs.get(decodeURIComponent(runMatch[1]));
         const body = await json(req);
-        if (!authorized(record, instance.id) || body.connectionEpoch !== sockets.get(instance.id)?.epoch)
+        const { connectionEpoch, ...payload } = body;
+        const attempt = { runId: record?.runId, connectionEpoch, payload };
+        resultAttempts.push(attempt);
+        await faults.beforeResult?.(attempt);
+        if (!authorized(record, instance.id) || body.connectionEpoch !== sockets.get(instance.id)?.epoch) {
+          attempt.status = 404;
           return reply(404, 'RUN_NOT_FOUND');
+        }
         counters.resultPosts++;
         const [status, data] = settle(record, body);
+        attempt.status = status;
         if (status === 200 && faults.dropResult > 0) { faults.dropResult--; return res.destroy(); }
         return reply(status, data);
       }
@@ -166,7 +183,7 @@ export async function createMock({ now = Date.now } = {}) {
           status = 206;
           headers['Content-Range'] = `bytes ${start}-${end}/${bytes.length}`;
         }
-        res.writeHead(status, { ...headers, 'Content-Length': end - start + 1 });
+        res.writeHead(status, { ...headers, 'Content-Length': end - start + 1 + (faults.attachmentLengthDelta ?? 0) });
         if (req.method === 'HEAD') return res.end();
         counters.downloads++;
         attachmentReads.push({ deliveryId: record.input.deliveryId, range: req.headers.range });
@@ -204,6 +221,7 @@ export async function createMock({ now = Date.now } = {}) {
       frames.push({ type, requestId, deliveryId: payload.deliveryId, runId: payload.runId });
       if (!connection) {
         if (type !== 'ws.auth') return ws.terminate();
+        counters.auths++;
         const ticket = tickets.get(payload.ticket);
         tickets.delete(payload.ticket);
         const instance = instances.get(ticket?.token.id);
@@ -221,7 +239,7 @@ export async function createMock({ now = Date.now } = {}) {
         }
         connection = { id, ws, epoch: 'epoch-' + ++counters.connections };
         sockets.set(id, connection);
-        return send(connection, 'ws.ready', { actorId: faults.wrongReady ? 'wrong' : id,
+        return send(connection, 'ws.ready', { actorId: faults.wrongReady ? 'bad-ready-private-value' : id,
           actorType: 'AICLAW', connectionEpoch: connection.epoch, serverTime: new Date(now()).toISOString(), heartbeatIntervalMs: 25000 });
       }
       if (sockets.get(connection.id) !== connection || !instances.get(connection.id)?.active) return;
@@ -237,7 +255,10 @@ export async function createMock({ now = Date.now } = {}) {
             runs.set(record.runId, record);
           }
           if (faults.dropReceipt > 0) { faults.dropReceipt--; return; }
-        } else counters.receiptQueries++;
+        } else {
+          counters.receiptQueries++;
+          if (faults.dropQuery?.(payload.deliveryId)) return;
+        }
         const runId = authorized(record, connection.id) && record.runId;
         return send(connection, 'aiclaw.receipt', { deliveryId: payload.deliveryId,
           ...(runId ? { state: 'RECEIVED', runId } : { state: 'NOT_FOUND' }) }, requestId);
@@ -253,7 +274,7 @@ export async function createMock({ now = Date.now } = {}) {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   return {
-    origin: `http://127.0.0.1:${server.address().port}`, instances, sockets, deliveries, counters, frames, faults, attachmentReads,
+    origin: `http://127.0.0.1:${server.address().port}`, instances, sockets, deliveries, counters, frames, faults, attachmentReads, resultAttempts,
     addInstance, revoke, trigger,
     disconnect(id) { sockets.get(id)?.ws.terminate(); },
     send(id, type, payload, requestId) { send(sockets.get(id), type, payload, requestId); },

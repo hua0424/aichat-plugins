@@ -1,7 +1,7 @@
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import type { Address, Config, Ready } from '@aiclaw/host-adapter-sdk';
-import type { AdapterSource, PackagePin } from './executor.js';
+import type { AdapterSource, PackagePin } from './execution.js';
 import { managed } from './managed.js';
 import { save } from './storage.js';
 

@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Address, Input, RunKey } from '@aiclaw/host-adapter-sdk';
 import { candidate, readConfig, type SessionLock, type Settings } from './config.js';
-import { managed, type ExecutorIdentity } from './managed.js';
+import { ManagedExecutor, type ExecutorIdentity } from './managed.js';
+import { endRef, type Go } from './execution.js';
 import { frame, inlineLimit, markdown, opaque, resultDigest, sha, trigger, utc, version, type Result, type Trigger } from './protocol.js';
 import { save } from './storage.js';
 
@@ -14,6 +15,7 @@ interface Delivery {
   input: Trigger;
   copies: number;
   conflict?: boolean;
+  notFound?: boolean;
   runId?: string;
   phase?: Phase;
   key?: RunKey;
@@ -29,24 +31,38 @@ interface Ledger {
   profileFloor?: string;
 }
 interface Profile { aiclawId: string; configVersion: string; persona?: string | null }
-interface Connection { ws: WebSocket; epoch?: string; retry?: number; stop?: boolean; authFailed?: boolean }
-class ProtocolError extends Error {}
-class HttpError extends Error {
-  constructor(readonly status: number) { super(`HTTP ${status}`); }
+interface Connection {
+  ws: WebSocket;
+  epoch?: string;
+  retry?: number;
+  closing?: boolean;
+  authFailed?: boolean;
+  recovery?: Iterator<Delivery>;
 }
+type Stage = 'login' | 'profile' | 'ticket' | 'ws.auth' | 'ws.ready' | 'ws' | 'result' | 'attachment' | 'ledger';
+export class ProtocolError extends Error {
+  constructor(readonly stage: Stage, reason: string) { super(reason); }
+}
+class HttpError extends Error {
+  constructor(readonly status: number, readonly stage: Stage, readonly token?: string) { super(`HTTP ${status}`); }
+}
+class ProfileVersionUnavailable extends Error {}
 const keyOf = (id: string) => '#' + id;
+const profileBudget = 5_000;
+const pendingLimit = 1024;
+const recoveryLimit = 64;
 
-async function parseJson(response: Response) {
-  if (!response.body) throw new ProtocolError('Missing JSON response');
+async function parseJson(response: Response, stage: Stage) {
+  if (!response.body) throw new ProtocolError(stage, 'Missing JSON response');
   const chunks: Uint8Array[] = [];
   let bytes = 0;
   for await (const chunk of response.body) {
     bytes += chunk.byteLength;
-    if (bytes > 1024 * 1024) throw new ProtocolError('Response too large');
+    if (bytes > 1024 * 1024) throw new ProtocolError(stage, 'Response too large');
     chunks.push(chunk);
   }
   try { return JSON.parse(Buffer.concat(chunks, bytes).toString('utf8')); }
-  catch { throw new ProtocolError('Malformed JSON response'); }
+  catch { throw new ProtocolError(stage, 'Malformed JSON response'); }
 }
 
 export class Host {
@@ -56,17 +72,22 @@ export class Host {
   #profile?: Profile;
   #profileRead?: Promise<void>;
   #token?: string;
-  #expires = 0;
   #connection?: Connection;
   #closed = false;
-  #acks = new Map<string, { delivery: Delivery; expires: number; retries: number }>();
+  readonly #shutdown = new AbortController();
+  #failure?: ProtocolError;
+  #acks = new Map<string, { delivery: Delivery; expires: number; retries: number; recovery: boolean }>();
   #sending = false;
-  #requestAuth = false;
+  #receiptDirty = false;
+  #requestAuth?: HttpError;
+  #authFailures = 0;
+  #relogin = false;
   #profileFloor = 0n;
   #maxText = inlineLimit;
 
-  constructor(readonly configPath: string, readonly root: string, readonly selector?: string) {
-    this.#identity = readConfig(configPath, selector).aiclawV2;
+  constructor(readonly configPath: string, readonly root: string, readonly selector?: string,
+    identity: Settings['aiclawV2'] = readConfig(configPath, selector).aiclawV2) {
+    this.#identity = identity;
     this.#file = join(root, 'ledger.json');
     let ledger: Ledger;
     try { ledger = JSON.parse(readFileSync(this.#file, 'utf8')); }
@@ -79,20 +100,20 @@ export class Host {
     for (const delivery of Object.values(ledger.deliveries)) {
       const session = ledger.sessions[keyOf(delivery.input.roomId)];
       if (delivery.phase === 'go_committed' || delivery.phase === 'running') delivery.phase = 'recovering';
-      if (delivery.phase === 'queued') {
-        delivery.phase = 'recovering';
-        if (session && session.slot === delivery.runId) delete session.slot;
+      if (delivery.runId && (delivery.phase === 'queued' ||
+          (delivery.phase === 'recovering' && !delivery.key && !delivery.executor))) {
+        this.#recordResult(delivery, session, { state: 'FAILED', failureCode: 'LOCAL_EXECUTION_UNAVAILABLE' });
       }
     }
-    // Each restarted Host gets a private directory for new runs. Existing paths
-    // are left alone because a previous attempt may still be working.
     mkdirSync(root, { recursive: true, mode: 0o700 });
     this.#persist();
   }
 
   #persist() {
-    try { save(this.#file, this.#ledger); }
-    catch (error) { this.stop(); throw error; }
+    try {
+      save(this.#file, this.#ledger);
+      this.#receiptDirty = false;
+    } catch { const error = new ProtocolError('ledger', 'Ledger write failed'); this.#fatal(error); throw error; }
   }
   #findRun(runId: string) { return Object.values(this.#ledger.deliveries).find(item => item.runId === runId); }
   #send(connection: Connection, type: string, payload: object, requestId?: string) {
@@ -100,35 +121,54 @@ export class Host {
       connection.ws.send(frame(type, payload, requestId));
   }
 
-  async #request(path: string, body?: object, authenticated = true, range?: string) {
+  async #request(stage: Stage, path: string, { body, range, timeout = 8_000 }:
+    { body?: object; range?: string; timeout?: number } = {}) {
     const headers = new Headers();
-    if (authenticated) headers.set('Authorization', `Bearer ${this.#token}`);
+    const token = stage === 'login' ? undefined : this.#token;
+    if (token) headers.set('Authorization', `Bearer ${token}`);
     if (body) headers.set('Content-Type', 'application/json');
     if (range) headers.set('Range', range);
     const response = await fetch(this.#identity.origin + path, {
       method: body ? 'POST' : 'GET', headers, body: body && JSON.stringify(body),
-      redirect: 'error', signal: AbortSignal.timeout(8_000),
+      redirect: 'error', signal: AbortSignal.any([this.#shutdown.signal, AbortSignal.timeout(timeout)]),
     });
     if (!response.ok) {
       await response.body?.cancel();
-      throw new HttpError(response.status);
+      throw new HttpError(response.status, stage, token);
     }
     return response;
   }
 
   async #refreshProfile() {
     this.#profileRead ??= (async () => {
-      const profile: Profile = await parseJson(await this.#request('/api/v2/plugin/profile'));
-      if (profile.aiclawId !== this.#identity.aiclawId || !version(profile.configVersion) ||
+      const profile: Profile = await parseJson(
+        await this.#request('profile', '/api/v2/plugin/profile', { timeout: profileBudget }), 'profile');
+      if (this.#closed) return;
+      if (profile?.aiclawId !== this.#identity.aiclawId) throw new ProtocolError('profile', 'Profile identity mismatch');
+      if (!version(profile.configVersion) ||
           (profile.persona != null && (typeof profile.persona !== 'string' || profile.persona.length > 65536)))
-        throw new ProtocolError('Invalid profile');
+        throw new ProtocolError('profile', 'Invalid profile');
       const revision = BigInt(profile.configVersion);
       if (this.#profile && revision === BigInt(this.#profile.configVersion) &&
-          (this.#profile.persona ?? '') !== (profile.persona ?? '')) throw new ProtocolError('Profile version changed in place');
+          (this.#profile.persona ?? '') !== (profile.persona ?? ''))
+        throw new ProtocolError('profile', 'Profile version changed in place');
       if (!this.#profile || revision > BigInt(this.#profile.configVersion)) this.#profile = profile;
       this.#setFloor(profile.configVersion);
-    })().finally(() => { this.#profileRead = undefined; });
+    })().finally(() => {
+      this.#profileRead = undefined;
+      this.#wakeProfile();
+    });
     return this.#profileRead;
+  }
+
+  readonly #profileWake = new Set<() => void>();
+  #profileWaiters = 0;
+  #profileInterval = 100;
+  #nextProfileRead = 0;
+
+  #wakeProfile() {
+    for (const wake of this.#profileWake) wake();
+    this.#profileWake.clear();
   }
 
   #setFloor(revision: string) {
@@ -136,23 +176,64 @@ export class Host {
     this.#profileFloor = BigInt(revision);
     this.#ledger.profileFloor = revision;
     this.#persist();
+    this.#wakeProfile();
+  }
+
+  #meetsFloor(revision: string, input: Trigger) {
+    const value = BigInt(revision);
+    return value >= this.#profileFloor && value >= BigInt(input.configVersion);
+  }
+
+  async #awaitProfile(input: Trigger, deadline: number) {
+    if (this.#profileWaiters++ === 0) {
+      this.#profileInterval = 100;
+      this.#nextProfileRead = performance.now() + this.#profileInterval;
+    }
+    try {
+      while (!this.#closed) {
+        const now = performance.now();
+        if (now >= deadline) break;
+        if (this.#profile && this.#meetsFloor(this.#profile.configVersion, input)) return this.#profile;
+        const canPoll = !this.#requestAuth && this.#isReady();
+        if (!this.#profileRead && canPoll && now >= this.#nextProfileRead) {
+          this.#profileInterval = Math.min(1000, this.#profileInterval * 2);
+          this.#nextProfileRead = now + this.#profileInterval;
+          void this.#refreshProfile().catch(error => this.#authError(error));
+        }
+        const until = this.#profileRead || !canPoll ? deadline : Math.min(deadline, this.#nextProfileRead);
+        await new Promise<void>(resolve => {
+          const wake = () => { clearTimeout(timer); resolve(); };
+          const timer = setTimeout(() => { this.#profileWake.delete(wake); resolve(); }, Math.max(1, until - now));
+          this.#profileWake.add(wake);
+        });
+      }
+      throw new ProfileVersionUnavailable();
+    } finally { this.#profileWaiters--; }
+  }
+
+  #fatal(error: ProtocolError) {
+    if (this.#closed) return;
+    this.#failure ??= error;
+    this.stop();
   }
 
   async #connect() {
-    if (!this.#token || Date.now() >= this.#expires) {
+    if (!this.#token) {
       const { aiclawId, instanceSecret } = this.#identity;
-      const reply = await parseJson(await this.#request('/api/v2/plugin/session', { aiclawId, instanceSecret }, false));
-      if (reply.aiclawId !== aiclawId || !opaque(reply.accessToken) || !utc(reply.expiresAt) ||
+      const reply = await parseJson(await this.#request('login', '/api/v2/plugin/session',
+        { body: { aiclawId, instanceSecret } }), 'login');
+      if (reply?.aiclawId !== aiclawId) throw new ProtocolError('login', 'Login identity mismatch');
+      if (!opaque(reply.accessToken) || !utc(reply.expiresAt) ||
           !Number.isSafeInteger(reply.capabilities?.maxTextBytes) || reply.capabilities.maxTextBytes < 1)
-        throw new ProtocolError('Invalid plugin login');
+        throw new ProtocolError('login', 'Invalid plugin login');
       this.#token = reply.accessToken;
-      this.#expires = Date.parse(reply.expiresAt);
       this.#maxText = Math.min(inlineLimit, reply.capabilities.maxTextBytes);
     }
     await this.#refreshProfile();
-    const ticket = await parseJson(await this.#request('/api/v2/realtime/tickets', { channel: 'plugin' }));
-    if (!opaque(ticket.ticket) || !utc(ticket.expiresAt) || Date.parse(ticket.expiresAt) <= Date.now())
-      throw new ProtocolError('Invalid WS ticket');
+    const ticket = await parseJson(await this.#request('ticket', '/api/v2/realtime/tickets',
+      { body: { channel: 'plugin' } }), 'ticket');
+    if (!opaque(ticket?.ticket) || !utc(ticket.expiresAt)) throw new ProtocolError('ticket', 'Invalid WS ticket');
+    if (this.#closed) return;
     const url = new URL('/ws/plugin', this.#identity.origin);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(url, { maxPayload: 1024 * 1024, handshakeTimeout: 5000 });
@@ -162,113 +243,187 @@ export class Host {
     ws.on('open', () => this.#send(connection, 'ws.auth', { ticket: ticket.ticket }));
     ws.on('error', () => {});
     ws.on('message', (raw, binary) => {
-      if (binary || this.#connection !== connection || connection.stop || connection.authFailed) return;
-      try { this.#handle(connection, JSON.parse(raw.toString())); }
-      catch { connection.stop = true; ws.terminate(); }
+      if (this.#connection !== connection || connection.closing) return;
+      try {
+        if (binary) throw new ProtocolError('ws', 'Unexpected binary frame');
+        this.#handle(connection, JSON.parse(raw.toString()));
+      } catch (error) {
+        this.#fatal(error instanceof ProtocolError ? error : new ProtocolError('ws', 'Invalid WS frame'));
+      }
     });
     await new Promise<void>(resolve => ws.once('close', () => resolve()));
     clearTimeout(timer);
     this.#connection = undefined;
     this.#acks.clear();
+    this.#wakeProfile();
     return connection;
+  }
+
+  #useRelogin(error: HttpError) {
+    if (error.stage === 'ticket' && ++this.#authFailures > 2)
+      throw new ProtocolError('ticket', 'WS authentication retry budget exhausted');
+    if (error.stage === 'login' || this.#relogin)
+      throw new ProtocolError(error.stage, 'Authentication rejected');
+    this.#relogin = true;
+    this.#token = undefined;
   }
 
   async run() {
     let reconnects = 0;
-    let authFailures = 0;
-    let relogin = false;
-    const repeats = setInterval(() => this.#tick(), 250);
+    const repeats = setInterval(() => {
+      try { this.#tick(); }
+      catch (error) { this.#fatal(error instanceof ProtocolError ? error : new ProtocolError('ws', 'Connection processing failed')); }
+    }, 250);
     try {
       while (!this.#closed) {
+        let retry: number | undefined;
         try {
+          if (this.#requestAuth) {
+            const error = this.#requestAuth;
+            this.#requestAuth = undefined;
+            throw error;
+          }
           const state = await this.#connect();
-          if (state.stop) { this.#closed = true; break; }
-          if (state.epoch) { reconnects = 0; authFailures = 0; relogin = false; }
-          if (state.authFailed && ++authFailures > 2) break;
-          if (this.#requestAuth) { this.#requestAuth = false; throw new HttpError(401); }
-          await delay(state.retry ?? Math.min(10000, 100 * 2 ** Math.min(reconnects++, 7)) + Math.random() * 100);
+          if (!state || this.#closed) break;
+          if (state.epoch) reconnects = 0;
+          if (state.authFailed && ++this.#authFailures > 2)
+            throw new ProtocolError('ws.auth', 'WS authentication retry budget exhausted');
+          if (this.#requestAuth) {
+            const error = this.#requestAuth;
+            this.#requestAuth = undefined;
+            throw error;
+          }
+          retry = state.retry;
         } catch (error) {
-          if (error instanceof ProtocolError) break;
+          if (this.#closed) break;
+          if (error instanceof ProtocolError) throw error;
           if (error instanceof HttpError && error.status === 401) {
-            if (relogin || ++authFailures > 2) break;
-            relogin = true;
-            this.#token = undefined;
-          } else {
-            await delay(Math.min(10000, 200 * 2 ** Math.min(reconnects++, 6)));
+            this.#useRelogin(error);
+            continue;
           }
         }
+        await delay(retry ?? Math.min(10000, 100 * 2 ** Math.min(reconnects++, 7)) + Math.random() * 100,
+          undefined, { signal: this.#shutdown.signal }).catch(() => {});
       }
+      if (this.#failure) throw this.#failure;
     } finally {
-      this.#closed = true;
+      this.stop();
       clearInterval(repeats);
       this.#token = undefined;
+      await Promise.all([...this.#units].map(unit => unit.close()));
+      await Promise.all(this.#executions);
+      if (this.#receiptDirty) this.#persist();
     }
   }
 
-  stop() { this.#closed = true; this.#connection?.ws.terminate(); }
+  stop() {
+    this.#closed = true;
+    this.#shutdown.abort();
+    this.#connection?.ws.terminate();
+    this.#wakeProfile();
+  }
 
-  #receiptRequest(connection: Connection, delivery: Delivery, receiptOnly: boolean, retries = 0) {
-    if (this.#acks.size >= 1024) return;
+  #isReady(connection = this.#connection) {
+    return !this.#closed && connection !== undefined && this.#connection === connection && !!connection.epoch &&
+      !connection.closing && connection.ws.readyState === WebSocket.OPEN;
+  }
+
+  #receiptRequest(connection: Connection, delivery: Delivery, receiptOnly: boolean, retries = 0, recovery = false) {
+    if (this.#acks.size >= pendingLimit) return;
     const id = randomUUID();
-    this.#acks.set(id, { delivery, expires: Date.now() + 800 * (retries + 1), retries });
+    this.#acks.set(id, { delivery, expires: performance.now() + 800 * (retries + 1), retries, recovery });
     const { deliveryId, connectionEpoch } = delivery.input;
     this.#send(connection, receiptOnly ? 'aiclaw.receipt.query' : 'aiclaw.received',
       receiptOnly ? { deliveryId } : { deliveryId, connectionEpoch }, id);
+  }
+
+  #recoverReceipts(connection: Connection) {
+    if (!connection.recovery) return;
+    const pending = new Set<Delivery>();
+    let recoveries = 0;
+    for (const entry of this.#acks.values()) {
+      pending.add(entry.delivery);
+      if (entry.recovery) recoveries++;
+    }
+    let scanned = 0;
+    while (recoveries < recoveryLimit && this.#acks.size < pendingLimit && scanned++ < 128) {
+      const next = connection.recovery.next();
+      if (next.done) { connection.recovery = undefined; return; }
+      const delivery = next.value;
+      if (!delivery.runId && !delivery.conflict && !delivery.notFound && !pending.has(delivery)) {
+        this.#receiptRequest(connection, delivery, true, 0, true);
+        recoveries++;
+      }
+    }
   }
 
   #lastPing = 0;
   #lastHeartbeat = 0;
   #lastPong = 0;
   #tick() {
+    if (this.#receiptDirty) this.#persist();
     const connection = this.#connection;
-    if (!connection?.epoch || connection.stop || connection.ws.readyState !== WebSocket.OPEN) return;
-    const now = Date.now();
+    if (!connection || !this.#isReady(connection)) return;
+    const now = performance.now();
     if (now - this.#lastPong > 55_000) { connection.ws.terminate(); return; }
     if (now - this.#lastPing >= 25000) { this.#lastPing = now; this.#send(connection, 'ws.ping', {}); }
     for (const [id, entry] of this.#acks) {
       if (entry.expires > now) continue;
       this.#acks.delete(id);
-      if (!entry.delivery.runId && !entry.delivery.conflict && entry.retries < 3)
-        this.#receiptRequest(connection, entry.delivery, true, entry.retries + 1);
+      if (!entry.delivery.runId && !entry.delivery.conflict && !entry.delivery.notFound && entry.retries < 3)
+        this.#receiptRequest(connection, entry.delivery, true, entry.retries + 1, entry.recovery);
     }
+    this.#recoverReceipts(connection);
     if (now - this.#lastHeartbeat >= 60_000) {
       this.#lastHeartbeat = now;
       for (const {runId, phase} of Object.values(this.#ledger.deliveries)) {
         if (phase !== 'queued' && phase !== 'go_committed' && phase !== 'running') continue;
-        this.#send(connection, 'run.heartbeat', { runId, connectionEpoch: connection.epoch,
-          state: phase === 'running' ? 'RUNNING' : 'QUEUED', at: new Date(now).toISOString() });
+        this.#heartbeat(connection, runId!, phase === 'running' ? 'RUNNING' : 'QUEUED');
       }
     }
-    if (!this.#sending) void this.#flush(connection);
+    if (!this.#sending) void this.#flush(connection).catch(error =>
+      this.#fatal(error instanceof ProtocolError ? error : new ProtocolError('ledger', 'Result processing failed')));
+  }
+
+  #heartbeat(connection: Connection, runId: string, state: 'RUNNING' | 'QUEUED') {
+    this.#send(connection, 'run.heartbeat', {
+      runId, connectionEpoch: connection.epoch, state, at: new Date().toISOString(),
+    });
   }
 
   #handle(connection: Connection, incoming: { v: unknown; type: string; payload: Record<string, unknown>; requestId?: string }) {
-    if (incoming?.v !== 2 || !incoming.payload || typeof incoming.payload !== 'object') return;
+    if (incoming?.v !== 2 || !incoming.payload || typeof incoming.payload !== 'object' || typeof incoming.type !== 'string')
+      throw new ProtocolError('ws', 'Invalid WS envelope');
     const { type, payload, requestId } = incoming;
     if (type === 'ws.reconnect' || type === 'ws.error') {
-      if (payload.reason === 'SERVER_DRAINING' && typeof payload.retryAfterMs === 'number')
+      if (type === 'ws.reconnect' && payload.reason === 'SERVER_DRAINING' && typeof payload.retryAfterMs === 'number')
         connection.retry = Math.max(0, payload.retryAfterMs);
-      else if (payload.code === 'WS_AUTH_FAILED') connection.authFailed = true;
-      else if (type === 'ws.reconnect' || payload.fatal) connection.stop = true;
-      else return;
-      connection.ws.close();
+      else if (!connection.epoch && type === 'ws.error' && payload.code === 'WS_AUTH_FAILED') connection.authFailed = true;
+      else if (type === 'ws.reconnect' || payload.fatal) {
+        const reason = payload.reason === 'SESSION_REVOKED' ? 'SESSION_REVOKED' :
+          payload.reason === 'CONNECTION_REPLACED' ? 'CONNECTION_REPLACED' : 'Fatal server control frame';
+        throw new ProtocolError(connection.epoch ? 'ws' : 'ws.auth', reason);
+      } else return;
+      connection.closing = true;
+      connection.ws.terminate();
       return;
     }
     if (!connection.epoch) {
-      if (type !== 'ws.ready' || payload.actorId !== this.#identity.aiclawId ||
-          payload.actorType !== 'AICLAW' || !opaque(payload.connectionEpoch)) {
-        connection.stop = true;
-        connection.ws.terminate();
-        return;
-      }
+      if (type !== 'ws.ready' || !opaque(payload.connectionEpoch))
+        throw new ProtocolError('ws.ready', 'Invalid ready frame');
+      if (payload.actorId !== this.#identity.aiclawId || payload.actorType !== 'AICLAW')
+        throw new ProtocolError('ws.ready', 'Ready identity mismatch');
       connection.epoch = payload.connectionEpoch;
-      this.#lastPong = this.#lastPing = Date.now();
-      for (const entry of Object.values(this.#ledger.deliveries)) {
-        if (!entry.runId && !entry.conflict) this.#receiptRequest(connection, entry, true);
-      }
+      this.#authFailures = 0;
+      this.#relogin = false;
+      this.#lastPong = this.#lastPing = performance.now();
+      this.#lastHeartbeat = this.#lastPing - 60_000;
+      connection.recovery = Object.values(this.#ledger.deliveries).values();
+      this.#recoverReceipts(connection);
+      this.#wakeProfile();
       return;
     }
-    if (type === 'ws.pong') this.#lastPong = Date.now();
+    if (type === 'ws.pong') this.#lastPong = performance.now();
     if (type === 'aiclaw.trigger') {
       const input = trigger(payload);
       if (!input || input.targetAiclawId !== this.#identity.aiclawId || input.connectionEpoch !== connection.epoch) return;
@@ -278,7 +433,7 @@ export class Host {
         original.copies++;
         if (JSON.stringify(original.input) !== JSON.stringify(input)) original.conflict = true;
         this.#persist();
-        if (!original.runId && !original.conflict &&
+        if (!original.runId && !original.conflict && !original.notFound &&
             ![...this.#acks.values()].some(item => item.delivery === original))
           this.#receiptRequest(connection, original, true);
       } else {
@@ -292,17 +447,30 @@ export class Host {
       const pending = this.#acks.get(requestId);
       if (!pending || pending.delivery.input.deliveryId !== payload.deliveryId) return;
       this.#acks.delete(requestId);
+      if (pending.recovery) this.#recoverReceipts(connection);
       const { delivery } = pending;
-      if (delivery.conflict || delivery.runId || payload.state !== 'RECEIVED' ||
-          !opaque(payload.runId) || this.#findRun(payload.runId)) return;
+      if (delivery.conflict || delivery.runId || delivery.notFound) return;
+      if (payload.state === 'NOT_FOUND') {
+        delivery.notFound = true;
+        // The original trigger is already durable. Batch tombstones from the recovery scan.
+        if (pending.recovery) this.#receiptDirty = true;
+        else this.#persist();
+        return;
+      }
+      if (payload.state !== 'RECEIVED' || !opaque(payload.runId) || this.#findRun(payload.runId)) return;
+      const deadline = performance.now() + profileBudget;
       delivery.runId = payload.runId;
       delivery.phase = 'queued';
       this.#persist();
-      void this.#execute(delivery);
+      this.#heartbeat(connection, payload.runId, 'QUEUED');
+      const execution = this.#execute(delivery, deadline).catch(error =>
+        this.#fatal(error instanceof ProtocolError ? error : new ProtocolError('ledger', 'Run processing failed')));
+      this.#executions.add(execution);
+      void execution.then(() => this.#executions.delete(execution));
     }
     if (type === 'aiclaw.config.updated' && payload.aiclawId === this.#identity.aiclawId && version(payload.configVersion)) {
       this.#setFloor(payload.configVersion);
-      void this.#refreshProfile().catch(error => this.#authError(error));
+      this.#wakeProfile();
     }
     if (type === 'run.query' && opaque(requestId) && opaque(payload.runId)) {
       const delivery = this.#findRun(payload.runId);
@@ -312,9 +480,8 @@ export class Host {
           delivery?.phase === 'running' ? 'RUNNING' : 'UNKNOWN_AFTER_RESTART', terminal: false,
       }, requestId);
     }
-    if ((type === 'history.sessions.query' || type === 'history.records.query') && opaque(requestId)) {
+    if ((type === 'history.sessions.query' || type === 'history.records.query') && opaque(requestId))
       this.#history(connection, type, payload, requestId);
-    }
   }
 
   #history(connection: Connection, type: string, payload: Record<string, unknown>, requestId: string) {
@@ -338,8 +505,10 @@ export class Host {
   }
 
   #authError(error: unknown) {
-    if (error instanceof HttpError && error.status === 401) {
-      this.#requestAuth = true;
+    if (this.#closed) return;
+    if (error instanceof ProtocolError) this.#fatal(error);
+    if (error instanceof HttpError && error.status === 401 && error.token === this.#token) {
+      this.#requestAuth ??= error;
       this.#connection?.ws.terminate();
     }
   }
@@ -351,38 +520,50 @@ export class Host {
     const outbox = delivery.outbox;
     this.#sending = true;
     try {
-      const reply = await parseJson(await this.#request(`/api/v2/plugin/runs/${encodeURIComponent(delivery.runId!)}/result`,
-        { connectionEpoch: connection.epoch, ...outbox.payload }));
-      if (this.#connection === connection && reply.runId === delivery.runId && reply.terminal === true &&
-          reply.state === outbox.payload.state && reply.roomId === delivery.input.roomId &&
-          reply.inReplyTo === delivery.input.message.messageId &&
-          (reply.state !== 'COMPLETED' || (opaque(reply.replyMessageId) && version(reply.replySeq)))) {
-        outbox.status = 'confirmed';
+      const reply = await parseJson(await this.#request('result',
+        `/api/v2/plugin/runs/${encodeURIComponent(delivery.runId!)}/result`,
+        { body: { connectionEpoch: connection.epoch, ...outbox.payload } }), 'result');
+      if (!this.#isReady(connection)) return;
+      if (reply?.runId !== delivery.runId || reply.terminal !== true ||
+          reply.state !== outbox.payload.state || reply.roomId !== delivery.input.roomId ||
+          reply.inReplyTo !== delivery.input.message.messageId ||
+          (reply.state === 'COMPLETED' && (!opaque(reply.replyMessageId) || !version(reply.replySeq)))) {
+        throw new ProtocolError('result', 'Invalid result acknowledgement');
+      }
+      outbox.status = 'confirmed';
+      this.#retryDelay = 250;
+      this.#persist();
+    } catch (error) {
+      if (!this.#isReady(connection)) return;
+      this.#authError(error);
+      if (error instanceof HttpError && [400, 403, 404, 409, 410, 422].includes(error.status)) {
+        outbox.status = 'rejected';
         this.#retryDelay = 250;
         this.#persist();
-      }
-    } catch (error) {
-      this.#authError(error);
-      if (this.#connection === connection && error instanceof HttpError &&
-          [400, 403, 404, 409, 410, 422].includes(error.status)) {
-        outbox.status = 'rejected';
-        this.#persist();
       } else {
-        await delay(this.#retryDelay);
+        await delay(this.#retryDelay, undefined, { signal: this.#shutdown.signal }).catch(() => {});
         this.#retryDelay = Math.min(10_000, this.#retryDelay * 2);
       }
     } finally { this.#sending = false; }
   }
 
-  #busy = new Set<string>();
-  #settle(delivery: Delivery, session: SessionLock | undefined, payload: Result) {
+  readonly #busy = new Set<string>();
+  readonly #executions = new Set<Promise<void>>();
+  readonly #idle = new Map<string, ManagedExecutor>();
+  readonly #units = new Set<ManagedExecutor>();
+
+  #recordResult(delivery: Delivery, session: SessionLock | undefined, payload: Result) {
     delivery.phase = 'settled';
     delivery.outbox = { payload, digest: resultDigest(payload) };
     if (session && session.slot === delivery.runId) delete session.slot;
+  }
+
+  #settle(delivery: Delivery, session: SessionLock | undefined, payload: Result) {
+    this.#recordResult(delivery, session, payload);
     this.#persist();
   }
 
-  async #execute(delivery: Delivery) {
+  async #execute(delivery: Delivery, deadline: number) {
     const { input, runId } = delivery;
     const room = keyOf(input.roomId);
     let session = this.#ledger.sessions[room];
@@ -393,96 +574,123 @@ export class Host {
     this.#busy.add(room);
     let started = false;
     let materials: string | undefined;
+    let agentInput: Input | undefined;
     try {
-      let profile = this.#profile;
-      for (let retry = 0; retry < 4; retry++) {
-        const floor = BigInt(input.configVersion) > this.#profileFloor ? BigInt(input.configVersion) : this.#profileFloor;
-        if (profile && BigInt(profile.configVersion) >= floor) break;
-        profile = undefined;
-        await this.#refreshProfile();
-        profile = this.#profile;
-        if (!profile || BigInt(profile.configVersion) < floor) { profile = undefined; await delay(100); }
-      }
-      if (!profile) throw Error('Profile below trigger floor');
-      delivery.profileVersion = profile.configVersion;
-      delivery.persona = profile.persona ?? undefined;
-      const settings = readConfig(this.configPath, this.selector);
-      const { agent } = settings.aiclawV2;
-      const explicit = agent.adapterId !== undefined;
-      const address: Address | undefined = session?.config.address ?? (explicit
-        ? { adapterId: agent.adapterId!, frameworkId: agent.frameworkId }
-        : Object.hasOwn(settings.agentDefaults ?? {}, agent.frameworkId) ? settings.agentDefaults?.[agent.frameworkId] : undefined);
-      if (!address || (!session && address.frameworkId !== agent.frameworkId)) throw Error('Adapter selection required');
-      if (session) settings.aiclawV2.agent = { ...session.config, ...address };
-      const { config, ready, source } = await candidate(settings, this.configPath, address, delivery.persona);
-      if (session && (session.version !== source.pin.version || session.config.cwd !== config.cwd ||
-          session.ready.nativeVersion !== ready.nativeVersion || session.ready.installationId !== ready.installationId ||
-          (session.opened && (!session.nativeRef || !ready.capabilities.includes('resume')))))
-        throw Error('Locked session unavailable');
-      session ??= this.#ledger.sessions[room] = { config: { ...config, persona: undefined }, ready, version: source.pin.version,
-        generation: '1', ref: randomUUID() };
-      session.slot = runId;
-      this.#persist();
-      let agentInput: Input;
-      if (input.message.kind === 'TEXT') agentInput = { text: input.message.body.text, images: [] };
-      else {
-        if (input.message.kind !== 'IMAGE' || !ready.capabilities.includes('images'))
-          throw Error('Unsupported input');
-        materials = mkdtempSync(join(this.root, 'input-'));
-        agentInput = await this.#attachment(input, materials);
-      }
-      const key: RunKey = { runId: runId!, generation: session.generation, attempt: randomUUID(), executionId: randomUUID() };
-      const locked = session;
-      const reply = await managed({ type: 'go', config, source, key, ready, input: agentInput,
-        nativeRef: session.nativeRef }, 120_000, {
-        prepared: executor => {
-          if (delivery.conflict || this.#closed || this.#connection?.stop || this.#requestAuth ||
-              BigInt(delivery.profileVersion!) < this.#profileFloor) throw Error('Delivery blocked');
-          delivery.key = key;
-          delivery.executor = executor;
-          this.#persist();
-          delivery.phase = 'go_committed';
-          this.#persist();
-          started = true;
-        },
-        opened: nativeRef => {
-          if (delivery.conflict || this.#closed || this.#connection?.stop || this.#requestAuth)
-            throw Error('Delivery blocked');
-          locked.nativeRef = nativeRef;
-          locked.opened = true;
-          delivery.phase = 'running';
-          this.#persist();
-          const connection = this.#connection;
-          if (connection?.epoch) this.#send(connection, 'run.heartbeat', {
-            runId, connectionEpoch: connection.epoch, state: 'RUNNING', at: new Date().toISOString(),
-          });
-        },
-      });
-      if (reply?.type !== 'ended' || reply.end?.kind === 'unknown' ||
-          reply.end?.evidence?.ref !== JSON.stringify([key.executionId, key.attempt])) throw Error('Unknown attempt');
-      started = false;
-      const { end } = reply;
-      if (end.kind === 'completed') {
-        const text = markdown(end.text);
-        if (Buffer.byteLength(text) > this.#maxText) {
-          delivery.retainedMarkdown = text;
-          delivery.phase = 'settled';
-          delete session.slot;
-          this.#persist();
-          return;
+      while (!this.#closed) {
+        const profile = await this.#awaitProfile(input, deadline);
+        delivery.profileVersion = profile.configVersion;
+        delivery.persona = profile.persona ?? undefined;
+        const settings = readConfig(this.configPath, this.selector);
+        const { agent, origin, aiclawId } = settings.aiclawV2;
+        if (origin !== this.#identity.origin || aiclawId !== this.#identity.aiclawId)
+          throw Error('Instance configuration changed');
+        const address: Address | undefined = session?.config.address ?? (agent.adapterId !== undefined
+          ? { adapterId: agent.adapterId, frameworkId: agent.frameworkId }
+          : Object.hasOwn(settings.agentDefaults ?? {}, agent.frameworkId) ? settings.agentDefaults?.[agent.frameworkId] : undefined);
+        if (!address || (!session && address.frameworkId !== agent.frameworkId)) throw Error('Adapter selection required');
+        if (session) settings.aiclawV2.agent = { ...session.config, ...address };
+        const selection = await candidate(settings, this.configPath, address, delivery.persona).catch(error => {
+          if (this.#meetsFloor(profile.configVersion, input)) throw error;
+        });
+        if (this.#closed) return;
+        if (!selection || !this.#meetsFloor(profile.configVersion, input)) continue;
+        const { config, ready, source } = selection;
+        if (session && (session.version !== source.pin.version || session.config.cwd !== config.cwd ||
+            session.ready.nativeVersion !== ready.nativeVersion || session.ready.installationId !== ready.installationId))
+          throw Error('Locked session unavailable');
+        session ??= this.#ledger.sessions[room] = { config: { ...config, persona: undefined }, ready, version: source.pin.version,
+          generation: '1', ref: randomUUID() };
+        session.slot = runId;
+        this.#persist();
+        if (input.message.kind === 'TEXT') agentInput = { text: input.message.body.text, images: [] };
+        else {
+          if (input.message.kind !== 'IMAGE' || !ready.capabilities.includes('images'))
+            throw Error('Unsupported input');
+          if (!agentInput) {
+            materials = mkdtempSync(join(this.root, 'input-'));
+            agentInput = await this.#attachment(input, materials);
+          }
         }
-        this.#settle(delivery, session, { state: 'COMPLETED', result: { kind: 'TEXT', body: { text } } });
-      } else if (end.kind === 'aborted') this.#settle(delivery, session, { state: 'CANCELLED' });
-      else if (end.kind === 'no_reply') this.#settle(delivery, session, { state: 'NO_REPLY' });
-      else this.#settle(delivery, session, { state: 'FAILED', failureCode: 'ADAPTER_FAILED' });
+        if (!this.#meetsFloor(profile.configVersion, input)) continue;
+        const key: RunKey = { runId: runId!, generation: session.generation, attempt: randomUUID(), executionId: randomUUID() };
+        const command: Go = { type: 'go', config, source, key, ready, input: agentInput, nativeRef: session.nativeRef,
+          scope: { origin, aiclawId, roomId: input.roomId, ref: session.ref, generation: session.generation } };
+        let unit = this.#idle.get(room);
+        if (unit && !unit.matches(command)) {
+          this.#idle.delete(room);
+          const stopped = await unit.close();
+          this.#units.delete(unit);
+          unit = undefined;
+          if (!stopped) throw Error('Old executor stop unverified');
+        }
+        if (session.opened && !unit && (!session.nativeRef || !ready.capabilities.includes('resume')))
+          throw Error('Locked session unavailable');
+        if (this.#closed) return;
+        unit ??= new ManagedExecutor();
+        this.#units.add(unit);
+        const locked = session;
+        const available = () => {
+          if (delivery.conflict || this.#closed || this.#requestAuth) throw Error('Delivery blocked');
+        };
+        try {
+          const reply = await unit.run(command, 120_000, {
+            prepared: executor => {
+              available();
+              if (!this.#meetsFloor(profile.configVersion, input)) throw new ProfileVersionUnavailable();
+              delivery.key = key;
+              delivery.executor = executor;
+              delivery.phase = 'go_committed';
+              this.#persist();
+              started = true;
+            },
+            opened: nativeRef => {
+              available();
+              locked.nativeRef = nativeRef;
+              locked.opened = true;
+              delivery.phase = 'running';
+              this.#persist();
+              const connection = this.#connection;
+              if (connection && this.#isReady(connection)) this.#heartbeat(connection, runId!, 'RUNNING');
+            },
+          });
+          if (reply?.type !== 'ended' || reply.end.kind === 'unknown' || reply.end.evidence.ref !== endRef(key))
+            throw Error('Unknown attempt');
+          if (reply.idle && unit.matches(command)) this.#idle.set(room, unit);
+          started = false;
+          const { end } = reply;
+          if (end.kind === 'completed') {
+            const text = markdown(end.text);
+            if (Buffer.byteLength(text) > this.#maxText) {
+              delivery.retainedMarkdown = text;
+              delivery.phase = 'settled';
+              delete session.slot;
+              this.#persist();
+              return;
+            }
+            this.#settle(delivery, session, { state: 'COMPLETED', result: { kind: 'TEXT', body: { text } } });
+          } else if (end.kind === 'aborted') this.#settle(delivery, session, { state: 'CANCELLED' });
+          else if (end.kind === 'no_reply') this.#settle(delivery, session, { state: 'NO_REPLY' });
+          else this.#settle(delivery, session, { state: 'FAILED', failureCode: 'ADAPTER_FAILED' });
+          return;
+        } catch (error) {
+          if (!(error instanceof ProfileVersionUnavailable)) throw error;
+        } finally {
+          if (!unit.matches(command)) {
+            if (this.#idle.get(room) === unit) this.#idle.delete(room);
+            await unit.close();
+            this.#units.delete(unit);
+          }
+        }
+      }
     } catch (error) {
       this.#authError(error);
       if (this.#closed) return;
-      if (started || !delivery.profileVersion) {
+      if (started) {
         delivery.phase = 'recovering';
         this.#persist();
       } else {
-        this.#settle(delivery, session, { state: 'FAILED', failureCode: 'LOCAL_EXECUTION_UNAVAILABLE' });
+        const failureCode = error instanceof ProfileVersionUnavailable ? 'PROFILE_VERSION_UNAVAILABLE' : 'LOCAL_EXECUTION_UNAVAILABLE';
+        this.#settle(delivery, session, { state: 'FAILED', failureCode });
       }
     } finally {
       if (materials && !started) rmSync(materials, { recursive: true, force: true });
@@ -499,7 +707,7 @@ export class Host {
     let total = 0;
     for (let attempt = 0; attempt < 3 && total < meta.byteSize; attempt++) {
       const offset = total;
-      const response = await this.#request(route, undefined, true, offset ? `bytes=${offset}-` : undefined);
+      const response = await this.#request('attachment', route, { range: offset ? `bytes=${offset}-` : undefined });
       const expectedRange = offset ? `bytes ${offset}-${meta.byteSize - 1}/${meta.byteSize}` : null;
       if (response.status !== (offset ? 206 : 200) || response.headers.get('content-type') !== meta.contentType ||
           response.headers.get('content-range') !== expectedRange ||
@@ -510,11 +718,11 @@ export class Host {
       try {
         for await (const chunk of response.body) {
           total += chunk.byteLength;
-          if (total > meta.byteSize) throw new ProtocolError('Attachment too long');
+          if (total > meta.byteSize) throw Error('Attachment too long');
           chunks.push(chunk);
         }
       } catch (error) {
-        if (error instanceof ProtocolError || total >= meta.byteSize || attempt === 2) throw error;
+        if (total >= meta.byteSize || attempt === 2) throw error;
       }
     }
     const bytes = Buffer.concat(chunks, total);

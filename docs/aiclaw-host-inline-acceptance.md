@@ -4,19 +4,24 @@
 
 ## 干净工作区
 
-在仓库根目录运行。初次安装从 npm registry 预备锁定依赖，编译和运行验收时无需模型账号、真实 Server 或外网。已预缓存依赖时可将安装命令改为 `pnpm install --offline --frozen-lockfile`。本机验证用 Node 24.14.0、pnpm 11.9.0 和 Linux，双候选交互测试使用 util-linux 的 `script`。
+在仓库根目录运行。离线复验使用已预缓存的锁定依赖、Linux、Node 24.14.0 和 pnpm 11.9.0。双候选交互测试使用 util-linux 的 `script`。
 
 ```bash
-pnpm install --frozen-lockfile --ignore-scripts
+git rev-parse HEAD
+pnpm install --offline --frozen-lockfile --ignore-scripts
 pnpm build
+node --check packages/node/dist/cli.js
+node --check packages/claw/dist/index.js
+node --check packages/aiclaw-host/dist/cli.js
 pnpm lint
 pnpm --filter @aiclaw/host test:run
 pnpm --filter @aichat/node --filter aichat-claw test:run
 python3 docs/validate-aiclaw-contract.py
 python3 docs/validate-aiclaw-mock-markdown-result.py
+git diff --check
 ```
 
-测试启动实际编译产物 `packages/aiclaw-host/dist/cli.js`，Host 与执行器分别运行在独立 OS 进程中。HTTP/WS mock 在测试进程监听 `127.0.0.1`，其 ledger 和计数不依赖 Host 源码。OAR 使用公开 registry、Session 和观察入口，假 Runtime 使用 OAR 自带的脚本 Session 生成真实 OAR 记录。直连夹具包装 SDK 示例 echo 来计数。双方安装目录、凭据、用户目录、PATH 和输入材料均为临时数据。mock 时间由测试推进，可在一次实际 WebSocket 交接中命中整 60 秒边界。
+测试启动实际编译产物 `packages/aiclaw-host/dist/cli.js`，Host 与执行器分别运行在独立 OS 进程中。HTTP/WS mock 在测试进程监听 `127.0.0.1`，独立记录授权、执行和结果计数。OAR 使用公开 registry、Session 和观察入口，假 Runtime 使用 OAR 的脚本 Session 生成运行记录。直连夹具包装固定版本的 SDK 示例 echo。两条路径均使用临时目录、合成配对信息和受控环境。mock 时钟可推进到交接的整 60 秒边界，或设置与 Host 相差 120 秒。
 
 ## 独立运行样例
 
@@ -53,12 +58,17 @@ node packages/aiclaw-host/dist/cli.js start
 
 ## 证据及边界
 
+本次复验完成离线冻结安装，5 个包通过 build 和 lint，3 个入口通过语法检查。Host 21 项通过，其中原有 9 项和新增 12 项。Node 回归 1273 项通过、13 项跳过，OpenClaw 回归 33 项通过。静态协议校验通过 53 个 schema、22 个 HTTP 操作及 75 个 fixture。Markdown 结果扩约校验通过 4 个摘要向量、4 个无效编码、3 个线上示例及 15 个场景。
+
 | 验收 | 证据 |
 | --- | --- |
-| 双执行路径 | `exact/run-1` 在两套隔离夹具中各一次执行器 prompt、一次关闭、两次终稿 POST、一个回复指针。丢 ACK、重复 trigger、整 60 秒、过期 ACK、丢 receipt、WS 换连、丢终态响应、Host SIGKILL 重启走真实回环连接。 |
-| 重启与未知占槽 | `crash` 在 prompt 落计数后杀 Host，重启查询 UNKNOWN，同房后续投递以 RUN_BUSY 收尾。另一房的 `unknown` 模拟 Runtime 断流，两房累计两次 prompt、一次关闭、零回复。活 attempt 换连另测，保持同一 RunKey。 |
-| 装载和最小传参 | 两个假包声明 `codex`。覆盖唯一候选交互保存、双候选发现、无终端配置及默认更换、显式覆盖、同会话 resume 和版本漂移。OAR 和直连日志检查环境白名单和独立调用记录。包是主人信任的同 UID 代码。 |
-| 授权、版本和媒体 | 错 profile/ready 身份、未关联 receipt 零 prompt，配置版本任意精度比较后执行。mock 验证错实例、撤销、Range 和有权读取。实际执行器收到只读校验后的 PNG 路径；断流后按实际已读长度发单段 Range 并复核总长及摘要。坏摘要或 echo 不支持时不 prompt。 |
-| INLINE | CRLF 规范化与多字节正文，恰好 262144 字节发 INLINE，多一字节保存在本机且零成功回复。#143 使用独立 Python 校验运行固定摘要、编码、上传引用和恢复样例。超长结果的 HTTP 上传、下载、配额和重启恢复仍需该扩展的独立运行验收。 |
+| 双执行路径 | echo 与 OAR 各完成一次 `exact/run-1`，各有 1 次 prompt、1 次关闭、2 次终稿 POST 和 1 个回复指针。覆盖丢 ACK、重复 trigger、整 60 秒、过期 ACK、丢 receipt、WS 换连、丢终态响应及 Host SIGKILL 重启。 |
+| A · 空闲 echo | 固定的 `@example/aiclaw-echo@1.0.0` 在安装入口、配置及会话身份匹配时复用已确认空闲的执行器。两次同房投递得到 1 次 open、2 次 prompt、2 个独立 attempt 和 2 条回复。同房忙投递返回 `RUN_BUSY`。注入重复 GO、重复 start 和上一轮回调后，计数未增加。SIGTERM 后 close 计数为 1，Linux 进程组退出。重启、安装漂移及活体丢失分别验证了已结束且无法 resume 时，新投递返回 `LOCAL_EXECUTION_UNAVAILABLE`。 |
+| B · 认证 | mock 与 Host 的时钟分别相差 −120 秒和 +120 秒时，均可 ready 并执行。真过期票据在 mock 被拒，初次认证及两次换票共 3 次 `ws.auth`，0 ready、0 prompt。重用已消费的票据收到 `WS_AUTH_FAILED`。profile 与取票 401 共用一次重登，合法 ready 重置预算。wrongProfile 和 wrongReady 均非零退出，0 prompt，日志仅包含已定义的阶段和原因。 |
+| D · Profile 下限 | 触发版本、实例下限及缓存版本使用 BigInt 比较。有通知和丢通知两例均先保持 QUEUED，约 600 毫秒后发布新版并执行。探针期间抬升实例下限会重新锁定人设再提交 GO。持续版本落后及阻塞 GET 分别在本次测得的 5067 ms 和 5085 ms 时落盘 `FAILED/PROFILE_VERSION_UNAVAILABLE`，摘要为 SHA-256(`FAILED\nPROFILE_VERSION_UNAVAILABLE`)，查询返回同一终态，0 open、0 prompt、0 气泡。迟到更新及重启保留该失败，下一条新投递可获许可。 |
+| 重启与占槽 | 重启收敛未提交 GO 的已绑定 QUEUED 为 `LOCAL_EXECUTION_UNAVAILABLE`。GO 已落盘、IPC 发送前杀掉 Host，重启读取 `UNKNOWN_AFTER_RESTART` 并保槽。同房下一投递返回 `RUN_BUSY`。OAR 的 prompt 后崩溃、Runtime 断流与运行中换连仍走原回归。 |
+| 终稿补交、receipt 分批 | 把旧 epoch 的 POST 推迟到新 ready 后，mock 依次返回 404 与 200，载荷及持久摘要一致，1 条回复。当前 epoch 确认运行撤权后返回 404，之后换连仍停止补交。1120 条历史重查受 64 个在途恢复请求限制，新 ACK、丢 receipt 的新绑定及积压末尾的已绑定查询均可执行。NOT_FOUND 保留去重记录，0 prompt。 |
+| 装载和输入 | 双 Codex 假适配器覆盖发现、非交互、默认与显式选择、同会话 resume、版本锁及双实例。实际 OAR 执行器收到只读检验后的 PNG，断流后按实读长度发送单段 Range。超过 50 MiB 的元数据、错误 Content-Length、错误摘要或 echo 不支持的图片均被拦截，0 prompt。 |
+| INLINE | CRLF 规范化后，262144 字节发 INLINE，262145 字节保存在本机。两例共 1 条可见回复。#143 的 Markdown 结果附件协议单独运行静态向量校验。 |
 
-真实 Codex、OpenCode、模型和 Windows 进程树没有本票真机证据。OpenCode 组合暂在探针中关闭，后续可用单一批准的 OpenCode 版本核验完全控制、隔离进程退出和原会话恢复后决定准入。Linux 当前用执行单元创建身份、进程组、观察得到的后代和 OAR 隔离退出记录取证，无法确认时保留槽。echo 示例在一次关闭后的会话不能恢复原上下文。原生停止与人工 reconcile、同轮问答以及真实 Server / HuLa 联调仍有独立待验边界。
+本次验收覆盖 Linux 实际 Host、回环 mock、固定 echo 和 OAR fake。真实 Codex、OpenCode、模型、Server / HuLa 联调、Windows 进程树及超长结果的 HTTP 附件传输仍待各自验收。Linux 可复用范围限于固定的进程内 echo，受管单元检查安装锁、匹配的结束证据和可见后代及进程组。OAR 使用关闭及原 nativeRef 恢复路径。无法确认的执行结果保留槽，原生停止和人工 reconcile 仍有独立验收边界。
