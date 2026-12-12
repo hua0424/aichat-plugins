@@ -16,16 +16,16 @@ Server 将整个 Host 视作持实例凭据的外部客户端。包名、适配�
 
 | 资产 / 信任主体 | #544 可见控制 | 待实施与剩余风险 |
 | --- | --- | --- |
-| 实例凭据、WS 路由 / 真人主人、Server | 主人管理实例。Server 校验实例及 secret 哈希，保存会话 token 哈希，票据单次消费并绑定插件会话。轮换、停用和删除撤销该实例插件会话并清活动连接代次。[登录及撤销](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/AiclawInstances.java#L78-L203) · [票据及连接](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/ChatRoutes.java#L78-L223) | **插件待做**：凭据由 Host 传输层保管，遵守撤权和重登录边界。同 UID 泄露的范围和处置见 [本机边界](aiclaw-host-adapter-design.md#第三方包与-host-信任边界)。继任连接可取得未来授权投递，旧交接保留原绑定。 |
+| 实例凭据、WS 路由 / 真人主人、Server | 主人管理实例。Server 校验实例及 secret 哈希，保存会话 token 哈希。重登录插入新会话，换连只改变活动连接代次，均不吊销旧 Bearer。票据单次消费并绑定插件会话。轮换、停用和删除撤销该实例插件会话并清活动连接代次。[登录及撤销](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/AiclawInstances.java#L78-L203) · [票据及连接](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/ChatRoutes.java#L78-L223) | **插件待做**：凭据由 Host 传输层保管，遵守撤权和重登录边界。同 UID 泄露的范围和处置见 [本机边界](aiclaw-host-adapter-design.md#第三方包与-host-信任边界)。继任连接可取得未来授权投递，旧交接保留原绑定。 |
 | 交接、执行许可、消息顺序 / Server 账本、Host 执行器 | Server 冻结原连接、双方成员代次及截止。首次 ACK 仅原连接且在数据库时钟窗口内可绑定唯一 run，receipt 查询只读。ACK、心跳及结果复核原成员代次及当前权限。refresh 只读询问当前连接，终态同摘要同指针、异摘要冲突，唯一消息与 seq 同事务。[投递、许可与终态](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/AiclawTasks.java#L40-L305) | **插件待做**：先持久化再 ACK，匹配 RECEIVED 后按本机 ledger、配置下限及单槽提交唯一 GO。Server 只证明授权绑定和一次结果提交。持合法凭据的 Host 可在权限范围内谎报执行、心跳、停止或终稿。Server 无法证明运行过指定适配器、只 prompt 一次或确已停止。 |
-| 容量与可用性 / Server、Host | 交接窗口、RPC 8s 超时、登录限速、分页及结果字节上限约束部分消耗。BUSY 是状态投影。[登录](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/AiclawInstances.java#L78-L203) · [RPC](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/ChatRoutes.java#L539-L577) · [结果](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/AiclawTasks.java#L40-L305) | **插件待做**：有界队列、单槽、IPC/输出预算和退避。**Server 待确认或扩约**：若要求强制每实例或房间在途上限及按租户的 RPC、结果、附件速率/容量预算，须明确配额、超限响应与双副本验收。 |
+| 容量与可用性 / Server、Host | 交接窗口、RPC 8s 超时、登录限速、分页及结果字节上限约束部分消耗。BUSY 是状态投影。[登录](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/AiclawInstances.java#L78-L203) · [RPC](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/ChatRoutes.java#L539-L577) · [结果](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/AiclawTasks.java#L40-L305) | **插件待做**：有界队列、单槽、IPC/输出预算和退避。**Server 待确认或扩约**：见 [历史与容量扩约](#历史与容量扩约待签认)。 |
 | 投递输入和结果附件 / 投递双方、Server 存储、Host | 插件读取按认证实例、投递账本、原房间/消息/seq 匹配，复核当前权限及有效期。HEAD/Range 也经授权，撤权前已准入的单次在途读取沿冻结规则。[附件读取](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/AttachmentsController.java#L256-L281) | **插件待做**：限定同 run 的本机材料。**Server/插件/HuLa 扩约**：首发完整 Markdown，上传、封存、结果引用及下载均绑定 run 和当前可见性，定义配额、过期、撤权及回收。冻结真人上传与插件输入读取均未授予插件上传能力。已下载资料无法召回。 |
 | 本机历史、终稿、错误资料 / 真人主人、Server、Host | 主人鉴权代理在线历史，返回前复核实例与连接代次。RPC 关联 socket、requestId 和响应类型。历史入口检查 items 数组，正文来自 Host。终稿按房间可见性发布，失败摘要受长度限制。[历史](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/AiclawHistory.java#L22-L53) · [RPC 回显](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/ChatRoutes.java#L478-L488) · [终态](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/AiclawTasks.java#L40-L305) | **插件待做**：按实例、会话与查询范围限制历史并按白名单脱敏，限制输出大小。正文、附件或错误字符串仍可能含敏感资料，主人批准的任务材料和有权接收者决定披露范围。**Server/插件待签认**：统一记录和错误 schema、字段白名单及响应大小上限，由 Server 验证后中转。结构校验无法证明内容真实或无敏感信息。 |
 
 ## 对外开放顺序
 
 1. 首次对外只开放合法真人与 AIClaw 的私聊，并交付完整最终回复。私聊上线之前，Server、插件、HuLa 必须签认下述最小 Markdown 附件扩约，完成实现并通过跨端验收。
-2. 群聊能力保持关闭，直到主人预设允许群的准入规则落地并验收。冻结 03 的直接邀请能力可在隔离环境验证，不能作为生产群准入。分开验证入口、加入和触发，避免既有群关系或重放旧请求绕过准入。
+2. 私聊首发前由 Server 落实群门禁。在关闭模式拒绝 AIClaw 群邀请及加入，保留存量成员记录但阻断其 @ 触发、新任务入账及旧群交接重投。门禁在两 Pod 使用同一权威策略，群任务在实际分派前复核，关门前已发出的旧交接不得再授予新执行许可。HuLa 隐藏群入口仅用于体验。#544 的直接入群和群 @ 投递可在隔离环境验证，生产群开放另需主人预设准入。[邀请入群](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/GroupRoomsController.java#L108-L144) · [群与私聊任务生成](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/DirectRoomsController.java#L252-L333) · [双副本首发验收](aiclaw-server-v2-verification.md#首次对外开放验收)。
 3. 频道、配置选择、空闲重置、发起人取消、同轮问答、主动社交与图片及实时流随各自扩约推进。冻结 03 的独立 mock、fake 适配器及附件扩约的草案夹具可以先行。
 
 ## 传输和字段
@@ -87,6 +87,17 @@ Host 准备许可 → QUEUED，提交 prompt → RUNNING；已证实本次回合
 
 冻结 03 支持 INLINE 终稿与按投递读取输入附件。下述上传、附件结果引用和真人下载为扩约范围。端点、字段、能力声明、错误映射、存储配额与保留期由 Server、插件、HuLa 签认后写入正式契约。样例只固定行为及字节，不作为线上 wire schema。
 
+三方签认的正式接口清单如下。端点名、字段、数值和错误码由扩约评审定稿，当前仅供工程承接和草案 mock。错误评审可从现有语义出发：401 AUTH_EXPIRED、404 隐藏无权对象、409 冲突、413 超限、429 限流、503 暂不可用。具体错误码、配额耗尽状态及各错误的重试性须三方签认。
+
+| 接口 | 须签认的请求、响应与错误 |
+| --- | --- |
+| 协商能力 | 会话能力声明支持 Markdown 结果，给出对象字节上限；约定混版本及缺能力的明确失败行为。 |
+| 创建、查询、续传、封存上传 | 创建携带 run 绑定、epoch、类型、字节数、内容 SHA-256 和幂等键；返回稳定上传引用、确认偏移及到期时间。查询返回进度，续传确认范围，封存回传附件引用及完整性元数据。签认鉴权、未知引用、偏移/内容冲突、对象超限、配额与限流、临时存储不可用的错误码和重试行为。 |
+| 结果提交与刷新 | HTTP result 和 WS snapshot 共用带类型的附件结果对象及终态指针。签认未封存、错绑定、失权、异摘要的状态码及错误码。摘要由 Server 从已验封存对象求得，对齐同一 run 的两条入口。 |
+| 真人读取 | 以已发布消息绑定下载，签认 HEAD/Range、长度、内容 SHA-256、文件名及到期投影。未知或失权不给元数据；有权但过期用明确错误（待签认是否复用 410 ATTACHMENT_EXPIRED）；支持重试的断流与永久过期分别展示。 |
+
+三方须签认单对象最大字节、每实例与服务总存储额度、待封存/未发布回收期、已发布可下载期限与到期起点、清理频率及引用保留策略。HuLa Windows、Android、H5 在有效期内可打开和保存，已过期或失权时保留可见消息身份并显示对应不可用状态，禁止把旧缓存当作有效下载。摘要签认须提供字节级编码及黄金向量。候选语义字段为 `[COMPLETED, MARKDOWN_ATTACHMENT, byteSize, contentSha256]`，需明确类型标签、字段顺序与分隔或长度编码、整数表示、哈希大小写和 SHA-256 输入字节；INLINE 保留冻结算法。
+
 - 对终稿只做 CRLF→LF，严格编码 UTF-8，按输出字节长度分支。大于 262144 字节时交付完整 `.md`（`text/markdown; charset=utf-8`）。不得截断、重加换行或 BOM、变更 Unicode 规范形态，或以短提示代替完整附件。对象上限须单独签认，不沿用输入附件的 50 MiB 默认值。容量、配额或存储故障须显式处理，不能结为成功但交付不完整。
 - 插件使用实例 Bearer 和当前连接代次发起上传、查进度/续传和完成确认。Server 从已绑定 run 查出所属实例、投递、房间、触发消息与原权限代次，校验当前授权及连接，并将临时对象绑定到该范围。上传权限仅用于本 run 的 Markdown 结果；不得借真人上传权限或把输入附件引用当作结果。禁止跨实例、跨 run、跨投递引用和以旧 epoch 请求。新连接经 ready 并重验同一绑定可恢复，epoch 只用于请求围栏。
 - 插件先持久保存规范化字节、字节数、内容 SHA-256、run 绑定及 outbox，再发起上传。由 Server 返回稳定的上传引用和已持久化的进度。超时、断线或重启后查询确认偏移再续传；重复写入同一范围需一致，偏移不符或同范围异字节须拒绝。完成后 Server 对实际存储的完整字节流计算长度和 SHA-256，匹配后封存并返回稳定附件引用；重复完成返回原引用，未完成对象不可发布。会话和对象需跨 Pod 恢复，部分文件或失权的未发布对象按签认规则回收。
@@ -101,6 +112,12 @@ Host 准备许可 → QUEUED，提交 prompt → RUNNING；已证实本次回合
 附件在每次请求按目标实例、投递、原消息、成员代次及屏蔽校验，先鉴权/权限，再到期，再传输。限可执行前下载到本实例受控目录，校验实际累计大小及 sha256 后原子发布本地文件，按内容与能力选择适配器媒体输入，忽略文件名中的路径语义。断流残片不交给适配器，续传用单段 Range 并校验 Content-Range 和总长。单件 1–52428800 字节；HEAD 总是忽略 Range，有权且对象正常时 200、全长、无正文/Content-Range；GET 正常 200，合法可满足单段含后缀 206，合法不可满足 416，畸形或多段忽略返回全件。统一 private, no-store；有权满 72h 返回 410，无权 404 且不暴露长度；对象暂不可达 503，传输开始后失败中断。目录与内容只按本机授权及消息绑定分配。
 
 Host 的执行入口使用同一个公开本机 SPI。内置 OAR 包装器复用已经适配的框架，第三方可实现 SPI 直接接入，fake 也走同一入口。此决定取代此处旧的 OAR-only 执行路径以及 0.3.5 §6、§6.1 的强制注册要求。配置锁、唯一二元地址、能力探测、原请求作答和停止取证见 [适配器详设](aiclaw-host-adapter-design.md)。适配器不得引入新的线上帧或字段。实时字、工具、同轮问答及远端取消仅能做内部 SPI 和隔离验收，跨端体验按扩约推进。现有 `DriverDescriptor`、`example-fake.ts` 和 OpenClaw exec bridge 可供参考装配与隔离。
+
+### 历史与容量扩约（待签认）
+
+- **历史结构和体积**。插件、Server、HuLa 签认 Session item（不透明 sessionRef、排序锚点和可披露元数据）与 record item（时间、允许的状态/事件类别、脱敏内容及可见标记），确定必选/可选字段、长度、单 item 与整页 UTF-8 字节上限、不透明游标和坏页/未知 Session 错误。Server 对来自 Host 的响应实施结构和体积校验后才返回。已核对的 #544 入口只强制 items 为数组，限制查询分页和参数，未在该入口实现统一 item schema 或按 item/页的 JSON 预算。[历史入口](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/AiclawHistory.java#L22-L53)。
+- **按实例与房间的容量**。Server 工程待定义从认证实例派生、跨 Pod 共享的速率预算，覆盖票据、profile、结果、附件和高频 WS ACK/查询/心跳，给出超限/恢复行为及可观测指标。实例级和房间级在途上限须明确计入交接待绑定与已绑定非终态、何时释放、拒绝如何投影，以及双副本同事务或等效原子计数。存储总额须覆盖在途上传、已封存未发布和已发布对象，定义预留、释放及过期清理竞争。插件并行实现本机有界队列和退避。
+- **已核对的边界**。#544 插件登录按客户端地址限速，RPC 采用 8s 超时，终稿有字节上限；真人附件入口有单对象上限及进程内上传并发限制。所核对的票据、任务入账、RPC 及附件入口未实现上述按实例 API/WS 共享预算、实例/房间在途限额及结果附件存储总额。入口总限或单次超时无法验收租户配额。跨副本门槛见 [信任边界验收](aiclaw-server-v2-verification.md#信任边界验收)。[票据](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/ChatRoutes.java#L78-L108) · [入账](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/AiclawTasks.java#L40-L59) · [真人附件](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/AttachmentsController.java#L49-L107)。
 
 ## 错误行动矩阵
 
