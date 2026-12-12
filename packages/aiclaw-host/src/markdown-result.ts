@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { attachmentLimit, inlineLimit, markdownProtocol, sha } from './protocol.js';
 
-export interface MarkdownFile {
+export interface ResultFile {
   byteSize: number;
   contentSha256: string;
   reference?: { attachmentId: string; stagedExpiresAt: string };
@@ -21,13 +20,15 @@ export function markdownCapability(origin: string, enabled: boolean | undefined,
     return maxAttachmentBytes;
 }
 
-export function verifiedMarkdownPath(root: string, deliveryId: string, runId: string, metadata: MarkdownFile) {
-  const path = join(root, markdownFilename(deliveryId, runId));
+// Hold the checked inode through upload, including when a pathname is replaced.
+export function verifiedFile(path: string, metadata: ResultFile) {
   try {
-    const fd = openSync(path, 'r');
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    let keep = false;
     try {
       const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.size !== metadata.byteSize || stat.size > attachmentLimit) return;
+      if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o777) !== 0o400 ||
+          stat.size !== metadata.byteSize || stat.size > attachmentLimit) return;
       const hash = createHash('sha256');
       const buffer = Buffer.allocUnsafe(64 * 1024);
       let remaining = stat.size;
@@ -37,7 +38,10 @@ export function verifiedMarkdownPath(root: string, deliveryId: string, runId: st
         hash.update(buffer.subarray(0, n));
         remaining -= n;
       }
-      if (fstatSync(fd).size === stat.size && hash.digest('hex') === metadata.contentSha256) return path;
-    } finally { closeSync(fd); }
+      if (fstatSync(fd).size === stat.size && hash.digest('hex') === metadata.contentSha256) {
+        keep = true;
+        return fd;
+      }
+    } finally { if (!keep) closeSync(fd); }
   } catch { return; }
 }

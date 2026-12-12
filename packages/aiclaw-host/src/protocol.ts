@@ -1,3 +1,4 @@
+import { fields } from './questions.js';
 import { createHash } from 'node:crypto';
 
 export const inlineLimit = 262144;
@@ -11,6 +12,8 @@ export const utc = (value: unknown): value is string =>
   typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value) && Number.isFinite(Date.parse(value));
 export const frame = (type: string, payload: object, requestId?: string) => JSON.stringify({ v: 2, type, requestId, payload });
 
+export const imageProtocol = 'aiclaw.mock.images.v1';
+export type ImageMime = 'image/png' | 'image/jpeg';
 export interface Attachment {
   attachmentId: string;
   contentType: string;
@@ -18,6 +21,17 @@ export interface Attachment {
   sha256: string;
   expiresAt: string;
 }
+export interface ReadyImage extends Attachment { contentType: ImageMime; state: 'READY' }
+export function validImage(value: unknown): value is ReadyImage {
+  return fields(value, 'attachmentId', 'contentType', 'byteSize', 'sha256', 'expiresAt', 'state') &&
+    value.state === 'READY' && typeof value.attachmentId === 'string' && /^[a-f0-9-]{36}$/.test(value.attachmentId) &&
+    (value.contentType === 'image/png' || value.contentType === 'image/jpeg') &&
+    typeof value.byteSize === 'number' && Number.isSafeInteger(value.byteSize) &&
+    value.byteSize > 0 && value.byteSize <= attachmentLimit &&
+    typeof value.sha256 === 'string' && /^[a-f0-9]{64}$/.test(value.sha256) &&
+    utc(value.expiresAt) && new Date(value.expiresAt).toISOString() === value.expiresAt;
+}
+
 type Message = {
   messageId: string;
   senderId: string;
@@ -26,7 +40,8 @@ type Message = {
   mentions: string[];
   committedAt: string;
   inReplyTo?: string | null;
-} & ({ kind: 'TEXT'; body: { text: string } } | { kind: 'IMAGE' | 'FILE'; body: Attachment });
+} & ({ kind: 'TEXT'; body: { text: string } } | { kind: 'IMAGE' | 'FILE'; body: Attachment } |
+  { kind: 'IMAGES'; body: { protocol: string; text: string; images: ReadyImage[] } });
 export interface Trigger {
   deliveryId: string;
   roomId: string;
@@ -38,7 +53,7 @@ export interface Trigger {
   message: Message;
 }
 
-export function trigger(value: unknown): Trigger | undefined {
+export function trigger(value: unknown, imagesEnabled = false): Trigger | undefined {
   if (!value || typeof value !== 'object') return;
   const input = value as Trigger;
   const { message } = input;
@@ -49,7 +64,15 @@ export function trigger(value: unknown): Trigger | undefined {
       !Array.isArray(message.mentions) || !message.mentions.every(opaque) ||
       (message.inReplyTo != null && !opaque(message.inReplyTo)) || !message.body) return;
   let body: Message['body'];
-  if (message.kind === 'TEXT') {
+  if (message.kind === 'IMAGES') {
+    const { protocol, text, images } = message.body;
+    if (!imagesEnabled || !fields(message.body, 'protocol', 'text', 'images') || protocol !== imageProtocol ||
+        typeof text !== 'string' || Buffer.byteLength(text) > inlineLimit || !Array.isArray(images) ||
+        !images.length || images.length > 4 || !images.every(validImage) ||
+        new Set(images.map(image => image.attachmentId)).size !== images.length) return;
+    body = { protocol, text, images };
+  } else if (message.kind === 'TEXT') {
+    if (imagesEnabled && !fields(message.body, 'text')) return;
     if (typeof message.body.text !== 'string' || Buffer.byteLength(message.body.text) > inlineLimit) return;
     body = { text: message.body.text };
   } else if (message.kind === 'IMAGE' || message.kind === 'FILE') {
@@ -74,6 +97,12 @@ export type Result =
   | { state: 'COMPLETED'; result: { kind: 'TEXT'; body: { text: string } } }
   | { state: 'FAILED'; failureCode: string }
   | { state: 'NO_REPLY' | 'CANCELLED' };
+
+export type ImageResult = { state: 'COMPLETED'; result: {
+  kind: 'IMAGE'; body: { attachmentId: string };
+} };
+export const imageResultDigest = (mime: ImageMime, size: number, hash: string) =>
+  sha(['COMPLETED', 'IMAGE', mime, size, hash].join('\n'));
 
 export type MarkdownResult = { state: 'COMPLETED'; result: {
   kind: 'MARKDOWN_ATTACHMENT'; body: { attachmentId: string };

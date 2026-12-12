@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { groupApi, groupHeader, groupProtocol, mentionsTarget } from './groups.mjs';
+import { imageHeader, imageProtocol, imageStore, validIds } from './images.mjs';
 import { exact } from './history-rpc.mjs';
 
 export const channelProtocol = 'aiclaw.mock.channels.v1';
@@ -13,7 +14,7 @@ const uuid = value => typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value)
 const choice = value => exact(value, ['runtime', 'model', 'directory']) && Object.values(value).every(alias);
 const scope = ['roomId', 'channelId', 'action'];
 
-export function validCommand(input) {
+export function validCommand(input, images = false) {
   if (!alias(input?.roomId) || !alias(input.channelId)) return false;
   if (input.action === 'read') return exact(input, scope);
   if (!alias(input.commandId)) return false;
@@ -23,7 +24,8 @@ export function validCommand(input) {
   if (!version(input.generation) || !version(input.revision)) return false;
   if (input.action === 'configure') return exact(input, [...keys, 'resources']) && choice(input.resources);
   if (input.action === 'reset') return exact(input, keys);
-  return input.action === 'message' && exact(input, [...keys, 'text']) && typeof input.text === 'string' &&
+  return input.action === 'message' && (exact(input, [...keys, 'text']) ||
+    (images && validIds(input.images) && exact(input, [...keys, 'text', 'images']))) && typeof input.text === 'string' &&
     input.text.isWellFormed() && Buffer.byteLength(input.text) <= 262144;
 }
 
@@ -44,7 +46,7 @@ export function validResult(result, action, operationId, channelId) {
 
 // Membership and message durability belong to the mock. Host alone serializes
 // configuration, admission and reset. A retry can only look up its original decision.
-export function channelApi({ auth, owner, root, instances, sockets, deliveries, current, json, send, trigger, faults, validResources, store, previews }) {
+export function channelApi({ auth, owner, root, instances, sockets, deliveries, current, json, send, trigger, faults, validResources, store, previews, now, counters, attachmentReads }) {
   const users = new Map(Object.entries(auth.users).map(([id, token]) => ['Bearer ' + token, id]));
   if (users.size !== Object.keys(auth.users).length || ![...users.values()].every(alias)) throw Error('Invalid users');
   const db = new DatabaseSync(join(root, 'channels.sqlite'));
@@ -58,6 +60,7 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
     if (row.members) channels.set(row.key, row.members);
     if (row.record && !deliveries.has(row.operationId)) deliveries.set(row.operationId, row.record);
   }
+  const images = auth.images && imageStore({ db, root, now, faults, counters, attachmentReads });
   const groups = auth.server && groupApi({ db, auth, owner, users, instances, faults, json, changed });
   function roomFor(id, roomId) {
     const room = auth.rooms.find(r => r.id === id && r.roomId === roomId);
@@ -73,6 +76,7 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
   }
   function member(record, user) {
     const { targetAiclawId, roomId, channel } = record.input;
+    if (!instances.get(targetAiclawId)?.active) return false;
     if (groups?.link(targetAiclawId, roomId))
       return groups.permitted(record, user);
     return channel && participants(targetAiclawId, roomId, channel.channelId).includes(user);
@@ -138,6 +142,17 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
     return true;
   }
 
+  function mediaScope(id, room, channel, actor) {
+    if (!instances.get(id)?.active || !participants(id, room, channel).includes(actor)) return;
+    return JSON.stringify([id, room, channel, actor, groups.stamp(id, room, channel, actor)]);
+  }
+  async function stage(req, res, id, room, channel, reply) {
+    const actor = req.headersDistinct.authorization?.length === 1 && users.get(req.headers.authorization);
+    if (!actor) return reply(401, 'UNAUTHORIZED');
+    if (!images || !groups || !groupHeader(req) || req.headers['x-aiclaw-channels'] !== channelProtocol ||
+        sockets.get(id)?.token.images !== imageProtocol) return reply(400, 'INVALID_PROTOCOL');
+    return images.stage(req, res, reply, () => mediaScope(id, room, channel, actor));
+  }
   async function handle(req, res, id, reply) {
     res.setHeader('Cache-Control', 'private, no-store');
     const actor = req.headersDistinct.authorization?.length === 1 && users.get(req.headers.authorization);
@@ -150,7 +165,9 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
     if (grouped && !groupHeader(req)) return reply(400, 'INVALID_PROTOCOL');
     const mentions = grouped && input.action === 'message' ? input.mentions : undefined;
     if (mentions !== undefined) delete input.mentions;
-    if (!validCommand(input)) return reply(400, 'INVALID_ARGUMENT');
+    if (input?.action === 'message' && (input.kind === 'VOICE' || input.kind === 'AUDIO' ||
+        Object.hasOwn(input, 'voice') || Object.hasOwn(input, 'transcript'))) return reply(400, 'VOICE_UNSUPPORTED');
+    if (!validCommand(input, !!images && imageHeader(req))) return reply(400, 'INVALID_ARGUMENT');
     const { roomId, channelId, commandId, action, generation = '1', revision = '1' } = input;
     const entry = instances.get(id);
     const room = roomFor(id, roomId);
@@ -197,8 +214,15 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
     const { operationId } = row;
     const channel = { channelId, generation, revision };
     if (action === 'message' && !previous) {
+      if (input.images && connection.token.images !== imageProtocol) return reply(400, 'INVALID_PROTOCOL');
+      const attachments = input.images && images.bind(input.images, mediaScope(id, roomId, channelId, actor), operationId);
+      if (input.images && !attachments) return reply(404, 'ATTACHMENT_NOT_FOUND');
       row.record = trigger({ id, roomId, channel, user: actor, text: input.text, deliveryId: operationId,
         configVersion: entry.configVersion });
+      if (attachments) {
+        row.record.input.message.kind = 'IMAGES';
+        row.record.input.message.body = { protocol: imageProtocol, text: input.text, images: attachments };
+      }
       if (grouped) {
         row.record.input.message.mentions = [id];
         row.record.audience = groups.audience(id, roomId, channelId);
@@ -228,7 +252,10 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
         const published = grouped && record.final?.pointer.replyMessageId && previews.read(record).final;
         if (published && actor !== message.senderId) delete published.runId;
         messages.push({ messageId: message.messageId, generation: channel.generation, senderId: message.senderId,
-          text: message.body.text, ...(item.body === 'RUN_BUSY' ? { unread: true, executed: false, reason: item.body } :
+          text: message.body.text,
+          ...(record.final?.failureCode === 'IMAGES_UNSUPPORTED' && actor === message.senderId &&
+            { failureCode: 'IMAGES_UNSUPPORTED', hint: '当前框架不支持图片，请更换框架后重试。' }),
+          ...(!grouped && record.event?.type === 'IMAGE' && { image: record.event.attachment }), ...(item.body === 'RUN_BUSY' ? { unread: true, executed: false, reason: item.body } :
             grouped ? { state: record.final || record.stopped ? 'DONE' : 'BUSY',
               ...(published && { final: published }), ...(actor === message.senderId && !invalid && { runId: record.runId }) } :
             { runId: record.runId, final: record.final?.pointer, warning: item.body.warning }) });
@@ -240,5 +267,5 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
     save();
     return respond();
   }
-  return { handle, receive, member, reader, groups, revoked, close: () => db.close() };
+  return { handle, stage, images, receive, member, reader, groups, revoked, close: () => db.close() };
 }

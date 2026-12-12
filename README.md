@@ -12,6 +12,8 @@ HuLa-Server 与 AI 助手（openclaw 等）的通讯桥接服务。
 
 [群准入 v1](docs/aiclaw-mock-groups-v1.md)默认仅允许私聊。运行 `node packages/aiclaw-host/examples/groups.mjs` 可查看开关、主人预设、邀请入群、显式点名与退群撤权。[群权限进程验收](docs/aiclaw-host-groups-acceptance.md)列出双路径计数和复跑命令。
 
+[图片 v1](docs/aiclaw-mock-images-v1.md)覆盖授权图文输入、临时文件流式落盘和单图终稿。运行 `node packages/aiclaw-host/examples/images.mjs` 查看两条适配器路径。[图片进程验收](docs/aiclaw-host-images-acceptance.md)记录边界、重试、内存测量和复跑命令。
+
 本机执行与第三方框架接入见 [Host agent 适配器详设](docs/aiclaw-host-adapter-design.md)、[作者最小接入](docs/aiclaw-host-adapter-quickstart.md) 和 [真实插件 Issue 草稿](docs/aiclaw-real-plugin-issue-draft.md)。
 
 ## 架构

@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { AdapterSession, End, HostAdapter, RunKey } from '@aiclaw/host-adapter-sdk';
 
 import { endRef, reusableEcho, runKey, sessionIdentity, type AdapterSource, type Command } from './execution.js';
+import { validOutput } from './images.js';
 import { questionControl } from './question-control.js';
 import type { QuestionCommand } from './questions.js';
 import { observePreview } from './run-preview.js';
@@ -27,12 +28,12 @@ function resolvePackage(source: AdapterSource) {
   throw Error('Missing adapter package');
 }
 
-async function load(source: AdapterSource, questions = false): Promise<{ adapter: HostAdapter; from: string }> {
+async function load(source: AdapterSource, questions = false, images = false): Promise<{ adapter: HostAdapter; from: string }> {
   if (source.pin.id === 'aiclaw.oar') {
     const { oarAdapter } = await import('./oar.js');
     const modules = await Promise.all((source.runtimes ?? []).map(url => import(url)));
     const modes = new Map(modules.map(module => [module.runtime, module.questionMode]));
-    return { adapter: oarAdapter(modules.map(module => module.runtime), modes, questions), from: 'builtin' };
+    return { adapter: oarAdapter(modules.map(module => module.runtime), modes, questions, images), from: 'builtin' };
   }
   const { entry, dir } = resolvePackage(source);
   const { adapter } = await import(pathToFileURL(entry).href);
@@ -99,7 +100,8 @@ async function execute(command: Command) {
   const { config, source } = command;
   let session = idle?.session;
   if (!session) {
-    const { adapter, from } = await load(source, command.type === 'go' && command.questions);
+    const { adapter, from } = await load(source, command.type === 'go' && command.questions,
+      command.type === 'go' && command.images);
     if (adapter.id !== config.address.adapterId) throw Error('Wrong adapter');
     const framework = adapter.frameworks.find(item => item.id === config.address.frameworkId);
     if (!framework) throw Error('Wrong framework');
@@ -132,7 +134,13 @@ async function execute(command: Command) {
     if (nativeRef && (!ready.capabilities.includes('resume') ||
         !session.capabilities.includes('resume') || session.nativeRef !== nativeRef)) throw Error('Resume mismatch');
     if (command.input.images.length && (!ready.capabilities.includes('images') ||
-        !session.capabilities.includes('images'))) throw Error('Images unavailable');
+        !session.capabilities.includes('images'))) {
+      if (!command.images) throw Error('Images unavailable');
+      await session.close();
+      active = undefined;
+      await send({ type: 'unsupported', key });
+      process.exit(0);
+    }
     const attempt = active;
     const started = new Promise<void>(resolve => { attempt.start = resolve; });
     await send({ type: 'opened', key,
@@ -151,6 +159,9 @@ async function execute(command: Command) {
       });
       delete attempt.control;
       end = await control.finish(result);
+      if (end.kind === 'completed' && end.image !== undefined &&
+          (!command.images || !ready.capabilities.includes('images') || !session.capabilities.includes('images') ||
+            !validOutput(end.image, key.attempt))) end = { kind: 'failed', evidence: end.evidence };
     } finally { preview.close(); }
     if (reusableEcho(command) && session.nativeRef === undefined &&
         session.capabilities.length === 1 && session.capabilities[0] === 'textDelta' &&

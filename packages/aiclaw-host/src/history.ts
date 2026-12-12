@@ -4,12 +4,12 @@ import { managementProtocol } from './resources.js';
 
 interface HistoryEntry {
   phase?: string;
-  outbox?: { status?: string; payload?: { state: string }; markdown?: object };
+  outbox?: { status?: string; payload?: { state: string }; image?: object; markdown?: object };
 }
 
 export function historyState({ phase, outbox }: HistoryEntry) {
   if (outbox?.status === 'confirmed')
-    return outbox.markdown ? 'COMPLETED' : outbox.payload?.state ?? 'UNKNOWN_AFTER_RESTART';
+    return outbox.image || outbox.markdown ? 'COMPLETED' : outbox.payload?.state ?? 'UNKNOWN_AFTER_RESTART';
   if (outbox?.status === 'rejected') return 'PUBLISH_FAILED';
   if (outbox) return 'PENDING_PUBLICATION';
   if (phase === 'queued' || phase === 'go_committed') return 'QUEUED';

@@ -7,6 +7,7 @@ import type { QuestionCommand, QuestionUpdate } from './questions.js';
 import type { PreviewUpdate } from './run-preview.js';
 
 type Reply = { type: 'probe'; ready: Ready } |
+  { type: 'unsupported'; key: RunKey } |
   { type: 'opened'; key: RunKey; nativeRef?: string } |
   { type: 'question'; key: RunKey; update: QuestionUpdate } |
   { type: 'preview'; key: RunKey; update: PreviewUpdate } |
@@ -158,6 +159,7 @@ export class ManagedExecutor {
       if (!message || timedOut || reply || this.#closing) return;
       if (command.type === 'probe' && message.type === 'probe') reply = message;
       if (command.type !== 'go' || !('key' in message) || runKey(message.key) !== runKey(command.key)) return;
+      if (message.type === 'unsupported' && !opened && command.input.images.length) reply = message;
       if (message.type === 'opened' && !opened) {
         opened = true;
         try {

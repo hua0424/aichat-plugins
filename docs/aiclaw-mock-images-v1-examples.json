@@ -1,0 +1,143 @@
+{
+  "protocol": "aiclaw.mock.images.v1",
+  "message": {
+    "action": "message",
+    "commandId": "hello",
+    "roomId": "dm",
+    "channelId": "main",
+    "generation": "1",
+    "revision": "2",
+    "text": "caption",
+    "images": [
+      "deadaabb-aaaa-4bbb-9abc-0123456789ab"
+    ]
+  },
+  "rejectMessages": [
+    {
+      "images": []
+    },
+    {
+      "images": [
+        "deadaabb-aaaa-4bbb-9abc-0123456789ab",
+        "deadaabb-aaaa-4bbb-9abc-0123456789ab"
+      ]
+    },
+    {
+      "images": [
+        "file:///tmp/path"
+      ]
+    },
+    {
+      "kind": "VOICE",
+      "transcript": "@first"
+    },
+    {
+      "voice": true
+    },
+    {
+      "text": 42
+    },
+    {
+      "url": "https://example.invalid"
+    }
+  ],
+  "trigger": {
+    "channel": {
+      "channelId": "main",
+      "generation": "1",
+      "revision": "2"
+    },
+    "deliveryId": "delivery",
+    "roomId": "dm",
+    "targetAiclawId": "first",
+    "connectionEpoch": "epoch",
+    "triggerUserId": "alice",
+    "configVersion": "1",
+    "handoverDeadline": "2099-01-01T00:01:00.000Z",
+    "message": {
+      "messageId": "message",
+      "seq": "7",
+      "senderType": "HUMAN",
+      "senderId": "alice",
+      "kind": "IMAGES",
+      "body": {
+        "protocol": "aiclaw.mock.images.v1",
+        "text": "caption",
+        "images": [
+          {
+            "attachmentId": "deadaabb-aaaa-4bbb-9abc-0123456789ab",
+            "contentType": "image/png",
+            "byteSize": 69,
+            "state": "READY",
+            "sha256": "48374ea2a4308b94491f4102e2aea1802d6ccca266ae835679cb00d06099f868",
+            "expiresAt": "2099-01-03T00:00:00.000Z"
+          }
+        ]
+      },
+      "mentions": [],
+      "committedAt": "2099-01-01T00:00:00.000Z"
+    }
+  },
+  "triggerDigest": "09102da820f33e4fb4c5bfd9f59cbaedb3939927861290749e8a0d61506bb52d",
+  "rejectMetadata": [
+    {
+      "state": "PENDING"
+    },
+    {
+      "contentType": "audio/ogg"
+    },
+    {
+      "byteSize": 0
+    },
+    {
+      "byteSize": 52428801
+    },
+    {
+      "byteSize": 1.5
+    },
+    {
+      "expiresAt": "yesterday"
+    },
+    {
+      "sha256": "no"
+    },
+    {
+      "attachmentId": "../some-file"
+    },
+    {
+      "path": "/tmp/file"
+    }
+  ],
+  "output": {
+    "attempt": "attempt",
+    "mime": "image/png",
+    "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQSNgCAAHYATWoZ09tAAAAAElFTkSuQmCC"
+  },
+  "rejectOutput": [
+    {
+      "attempt": "old"
+    },
+    {
+      "mime": "audio/wav"
+    },
+    {
+      "mime": "image/jpeg"
+    },
+    {
+      "path": "/etc/passwd"
+    },
+    {
+      "bytes": "file:///tmp/asset"
+    }
+  ],
+  "result": {
+    "state": "COMPLETED",
+    "result": {
+      "kind": "IMAGE",
+      "body": {
+        "attachmentId": "deadaabb-aaaa-4bbb-9abc-0123456789ac"
+      }
+    }
+  },
+  "resultDigest": "bd6bddb93893ea278091d22feb0f90ccdc0e7605072242306d264754e9f3d16a"
+}

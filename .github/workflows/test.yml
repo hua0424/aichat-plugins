@@ -40,3 +40,4 @@ jobs:
       - run: node docs/validate-aiclaw-mock-management.mjs
       - run: node docs/validate-aiclaw-mock-channels.mjs
       - run: node docs/validate-aiclaw-mock-groups.mjs
+      - run: node docs/validate-aiclaw-mock-images.mjs

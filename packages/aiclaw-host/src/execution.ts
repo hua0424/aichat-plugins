@@ -4,7 +4,7 @@ export interface PackagePin { id: string; package: string; version: string; expo
 export interface AdapterSource { pin: PackagePin; from: string; runtimes?: string[] }
 interface SessionScope { origin: string; aiclawId: string; roomId: string; channelId?: string; ref: string; generation: string }
 export type Go = { type: 'go'; source: AdapterSource; config: Config; ready: Ready; key: RunKey;
-  input: Input; nativeRef?: string; preview?: boolean; questions?: boolean; scope: SessionScope };
+  input: Input; nativeRef?: string; images?: boolean; preview?: boolean; questions?: boolean; scope: SessionScope };
 export type Command = { type: 'probe'; source: AdapterSource; config: Config } | Go;
 export const runKey = (key: RunKey) => JSON.stringify([key.runId, key.generation, key.attempt, key.executionId]);
 export const endRef = (key: RunKey) => JSON.stringify([key.executionId, key.attempt]);
