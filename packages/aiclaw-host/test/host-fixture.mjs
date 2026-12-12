@@ -29,12 +29,12 @@ async function waitFor(check, label) {
   assert.fail(`timed out: ${label}`);
 }
 
-async function world(t, limits, { streaming = false, questions = false } = {}) {
+async function world(t, limits, { streaming = false, questions = false, management } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'aiclaw-host-'));
   const configPath = join(root, 'config.jsonc');
   let clock = Date.now();
   async function server(port) {
-    const mock = await createMock({ now: () => clock, root: join(root, 'server'), port, limits, streaming, questions });
+    const mock = await createMock({ now: () => clock, root: join(root, 'server'), port, limits, streaming, questions, management });
     mock.addInstance('a', secret);
     mock.addInstance('b', 'fixture-b');
     return mock;
@@ -145,7 +145,7 @@ async function world(t, limits, { streaming = false, questions = false } = {}) {
     `);
     return pin('example.echo', '@example/aiclaw-echo');
   }
-  function installCodex(id) {
+  function installCodex(id, framework = 'codex') {
     const dir = join(root, 'node_modules', id);
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'package.json'), JSON.stringify({name: id, version: '1.0.0', type: 'module', exports: { import: './index.js' }}));
@@ -154,7 +154,7 @@ async function world(t, limits, { streaming = false, questions = false } = {}) {
       import { setTimeout as delay } from 'node:timers/promises';
       import { join } from 'node:path';
       export const adapter = {
-        spiVersion: 1, id: ${JSON.stringify(id)}, frameworks: [{ id: 'codex', capabilities: ['resume'] }],
+        spiVersion: 1, id: ${JSON.stringify(id)}, frameworks: [{ id: ${JSON.stringify(framework)}, capabilities: ['resume'] }],
         async probe(config) {
           const gate = join(config.cwd, 'probe-gate');
           if (existsSync(gate)) {

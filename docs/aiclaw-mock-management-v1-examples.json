@@ -1,0 +1,24 @@
+{
+  "protocol": "aiclaw.mock.management.v1",
+  "inventory": {"runtime":["direct","auto"], "model":["small"], "directory":["project"]},
+  "command": {
+    "action":"create", "id":"first", "commandId":"cmd-1", "name":"Desk",
+    "policy":{
+      "defaults":{"runtime":"direct","model":"small","directory":"project"},
+      "allowed":{"runtime":["direct","auto"],"model":["small"],"directory":["project"]}
+    }
+  },
+  "accept":[{}, {"runtime":"auto"}, {"directory":"project","model":"small","runtime":"direct"}],
+  "reject":[null, [], {"model":"large"}, {"directory":"/tmp"}, {"runtime":"foreign"}, {"adapterId":"other"}, {"command":"exec"}, {"package":"plugin"}],
+  "pages":[
+    {"items":[{"runId":"run-1","state":"COMPLETED"},{"runId":"run-2","state":"PENDING_PUBLICATION"}],"nextCursor":null},
+    {"items":[{"runId":"run-1","state":"PUBLISH_FAILED"}],"nextCursor":null}
+  ],
+  "invalidPages":[
+    {"items":[{"runId":"run-1","state":"settled"}],"nextCursor":null},
+    {"items":[{"runId":"run-1","state":"COMPLETED","nativeRef":"private"}],"nextCursor":null},
+    {"items":[{"runId":"run-3","state":"COMPLETED"}],"nextCursor":null},
+    {"items":[],"nextCursor":"forged"},
+    {"items":[],"nextCursor":null,"persona":"private"}
+  ]
+}

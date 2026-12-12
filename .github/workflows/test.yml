@@ -37,3 +37,4 @@ jobs:
       - run: python3 docs/validate-aiclaw-contract.py && python3 docs/validate-aiclaw-mock-markdown-result.py
       - run: node docs/validate-aiclaw-mock-run-preview.mjs
       - run: node docs/validate-aiclaw-mock-questions.mjs
+      - run: node docs/validate-aiclaw-mock-management.mjs

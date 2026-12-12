@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 
 import { markdownStore, protocol, visible } from './markdown-store.mjs';
+import { managementApi, managementProtocol } from './management.mjs';
 import { questionProtocol, questionRpc } from './question-rpc.mjs';
 import { previewProtocol, previewStore } from './preview-store.mjs';
 
@@ -24,7 +25,7 @@ async function json(req, limit = 2 * 1024 * 1024) {
   return JSON.parse(Buffer.concat(chunks).toString());
 }
 
-export async function createMock({ now = Date.now, root, port = 0, limits, streaming = false, questions = false, onGrant } = {}) {
+export async function createMock({ now = Date.now, root, port = 0, limits, streaming = false, questions = false, management, onGrant } = {}) {
   const instances = new Map();
   const tokens = new Map();
   const tickets = new Map();
@@ -70,7 +71,9 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
   const authorized = (record, id) => record && record.input.targetAiclawId === id && visible(record) && instances.get(id)?.active &&
     deliveries.get(record.input.deliveryId) === record;
   const interactions = questions && questionRpc({ runs, sockets, authorized, instances, now, send, json, faults });
-  function trigger({ id = 'a', deliveryId, roomId = 'room', text = 'hello', configVersion = '1',
+  const admin = management && managementApi({ auth: management, root, instances, sockets, runs, faults,
+    now, send, json, trigger });
+  function trigger({ resources = {}, id = 'a', deliveryId, roomId = 'room', text = 'hello', configVersion = '1',
     deadline = now() + 60_000, media, kind = 'IMAGE' }) {
     const connection = sockets.get(id);
     if (!connection || connection.ws.readyState !== WebSocket.OPEN) throw Error('missing connection');
@@ -84,6 +87,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       contentType: media.mime ?? 'image/png', byteSize: media.bytes.length, sha256: media.hash ?? sha(media.bytes),
       expiresAt: new Date(now() + 72 * 3600_000).toISOString() };
     const input = {
+      ...(connection.token.management && { protocol: managementProtocol, resources }),
       deliveryId, roomId, targetAiclawId: id, connectionEpoch: connection.epoch, triggerUserId: 'human',
       configVersion, handoverDeadline: new Date(deadline).toISOString(),
       message: { messageId: `message-${deliveryId}`, seq: '9007199254740993', senderType: 'HUMAN', senderId: 'human',
@@ -157,11 +161,15 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
     };
     try {
       const url = new URL(req.url, 'http://mock');
+      if (admin && (url.pathname.startsWith('/api/v2/mock/management/') || url.pathname.startsWith('/api/v2/aiclaw/')))
+        return await admin.handle(req, res, url, reply);
       if (req.method === 'POST' && url.pathname === '/api/v2/plugin/session') {
         counters.logins++;
         const { aiclawId, instanceSecret } = await json(req);
         const instance = instances.get(aiclawId);
         if (!instance?.active || instance.secret !== instanceSecret) return reply(401, 'UNAUTHORIZED');
+        const managed = instance.managed && req.headers['x-aiclaw-management'] === managementProtocol;
+        if (instance.managed && !managed) return reply(400, 'INVALID_PROTOCOL');
         const accessToken = randomUUID();
         const expiry = now() + 24 * 3600_000;
         const markdownResult = Object.hasOwn(faults, 'capability') ? faults.capability :
@@ -170,9 +178,10 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
           ? (Object.hasOwn(faults, 'previewCapability') ? faults.previewCapability : { protocol: previewProtocol }) : undefined;
         const negotiated = questions && req.headers['x-aiclaw-questions'] === questionProtocol
           ? { protocol: faults.questionProtocol ?? questionProtocol } : undefined;
-        tokens.set(accessToken, { id: aiclawId, revision: instance.revision, expiry, markdownResult, runPreview, questions: negotiated });
+        tokens.set(accessToken, { management: managed && managementProtocol, id: aiclawId, revision: instance.revision, expiry, markdownResult, runPreview, questions: negotiated });
         return reply(200, { aiclawId, accessToken, expiresAt: new Date(expiry).toISOString(),
-          capabilities: { maxTextBytes: MAX_TEXT, markdownResult, runPreview, questions: negotiated } });
+          capabilities: { management: managed ? { protocol: faults.loginManagementProtocol ?? managementProtocol } : undefined,
+            maxTextBytes: MAX_TEXT, markdownResult, runPreview, questions: negotiated } });
       }
       const download = /^\/api\/v2\/mock\/messages\/([^/]+)\/attachments\/([^/]+)\/content$/.exec(url.pathname);
       if (download) return await store.download(req, res, decodeURIComponent(download[1]), decodeURIComponent(download[2]), reply);
@@ -197,8 +206,11 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       }
       const token = tokens.get(req.headers.authorization?.slice(7));
       const instance = instances.get(token?.id);
-      const validToken = () => req.headers.authorization?.startsWith('Bearer ') && instance?.active &&
-        token.revision === instance.revision && token.expiry > now();
+      const validToken = () => {
+        const current = instances.get(token?.id);
+        return req.headers.authorization?.startsWith('Bearer ') && current?.active &&
+          current.revision === token.revision && token.expiry > now();
+      };
       if (!validToken()) return reply(401, 'UNAUTHORIZED');
       function authorize(record, epoch) {
         if (!validToken()) return [401, 'UNAUTHORIZED'];
@@ -217,13 +229,15 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
         if (faults.profile401 > 0) { faults.profile401--; return reply(401, 'UNAUTHORIZED'); }
         await faults.beforeProfile?.();
         if (res.destroyed) return;
+        if (!validToken()) return reply(401, 'UNAUTHORIZED');
         return reply(200, { aiclawId: faults.wrongProfile ? 'bad-profile-private-value' : instance.id,
-          configVersion: instance.configVersion, displayName: instance.id, persona: instance.persona ?? null });
+          configVersion: instance.configVersion, displayName: instance.name ?? instance.id, persona: instance.persona ?? null });
       }
       if (req.method === 'POST' && url.pathname === '/api/v2/realtime/tickets') {
         counters.tickets++;
         if (faults.ticket401 > 0) { faults.ticket401--; return reply(401, 'UNAUTHORIZED'); }
         if ((await json(req)).channel !== 'plugin') return reply(400, 'INVALID_ARGUMENT');
+        if (!validToken()) return reply(401, 'UNAUTHORIZED');
         const ticket = randomUUID();
         const expiry = now() + (faults.ticketLifetimeMs ?? 30_000);
         if (faults.rejectTickets > 0) { faults.rejectTickets--; tickets.set(ticket, { token, expiry: now() }); }
@@ -337,6 +351,9 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
           actorType: 'AICLAW', connectionEpoch: connection.epoch, serverTime: new Date(now()).toISOString(), heartbeatIntervalMs: 25000 });
       }
       if (sockets.get(connection.id) !== connection || !instances.get(connection.id)?.active) return;
+      if (connection.token.management && (connection.token.revision !== instances.get(connection.id).revision ||
+          connection.token.expiry <= now())) return;
+      if (admin?.receive(connection, data, raw.length)) return;
       if (interactions && type === 'mock.questions.response') return interactions.receive(connection, requestId, payload);
       if (type === 'mock.preview.update' || type === 'mock.preview.fence') {
         const receive = (value = payload) => {
@@ -421,6 +438,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       for (const ws of wss.clients) ws.terminate();
       wss.close();
       await new Promise(resolve => server.close(resolve));
+      admin?.close();
       store.close();
     },
   };
