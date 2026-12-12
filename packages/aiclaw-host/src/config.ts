@@ -9,6 +9,7 @@ interface InstanceSettings {
   origin: string;
   aiclawId: string;
   instanceSecret: string;
+  mockMarkdownResult?: boolean;
   agent: Omit<Config, 'address' | 'persona'> & { frameworkId: string; adapterId?: string };
   oarRuntimes?: string[];
 }

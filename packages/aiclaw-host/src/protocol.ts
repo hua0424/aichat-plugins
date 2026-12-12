@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 
 export const inlineLimit = 262144;
 export const attachmentLimit = 52428800;
+export const markdownProtocol = 'aiclaw.mock.markdown-result.v1';
+export const markdownContentType = 'text/markdown; charset=utf-8';
 export const sha = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 export const opaque = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 512;
 export const version = (value: unknown): value is string => typeof value === 'string' && /^\d+$/.test(value);
@@ -72,6 +74,13 @@ export type Result =
   | { state: 'COMPLETED'; result: { kind: 'TEXT'; body: { text: string } } }
   | { state: 'FAILED'; failureCode: string }
   | { state: 'NO_REPLY' | 'CANCELLED' };
+
+export type MarkdownResult = { state: 'COMPLETED'; result: {
+  kind: 'MARKDOWN_ATTACHMENT'; body: { attachmentId: string };
+} };
+
+export const markdownResultDigest = (byteSize: number, contentSha256: string) =>
+  sha(`COMPLETED\nMARKDOWN_ATTACHMENT\n${byteSize}\n${contentSha256}`);
 
 export function resultDigest(payload: Result): string {
   return sha(payload.state + '\n' + (payload.state === 'COMPLETED' ? payload.result.body.text :
