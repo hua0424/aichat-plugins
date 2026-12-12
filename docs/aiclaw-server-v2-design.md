@@ -26,7 +26,7 @@ Server 将整个 Host 视作持实例凭据的外部客户端。包名、适配�
 
 1. 首次对外只开放合法真人与 AIClaw 的私聊，并交付完整最终回复。私聊上线之前，Server、插件、HuLa 必须签认下述最小 Markdown 附件扩约，完成实现并通过跨端验收。
 2. 私聊首发前由 Server 落实群门禁。在关闭模式拒绝 AIClaw 群邀请及加入，保留存量成员记录但阻断其 @ 触发、新任务入账及旧群交接重投。门禁在两 Pod 使用同一权威策略，群任务在实际分派前复核，关门前已发出的旧交接不得再授予新执行许可。HuLa 隐藏群入口仅用于体验。#544 的直接入群和群 @ 投递可在隔离环境验证，生产群开放另需主人预设准入。[邀请入群](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/GroupRoomsController.java#L108-L144) · [群与私聊任务生成](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/DirectRoomsController.java#L252-L333) · [双副本首发验收](aiclaw-server-v2-verification.md#首次对外开放验收)。
-3. 频道、配置选择、空闲重置、发起人取消、同轮问答、主动社交与图片及实时流随各自扩约推进。冻结 03 的独立 mock、fake 适配器及附件扩约的草案夹具可以先行。
+3. 频道、配置选择、空闲重置、发起人取消、同轮问答、主动社交与图片及实时流随各自扩约推进。本轮用独立回环 mock 对接冻结 03，并按[插件/mock Markdown 结果附件 v1](aiclaw-mock-markdown-result-v1.md)验证完整回复。实际后端重构完成后再协商映射。
 
 ## 传输和字段
 
@@ -85,13 +85,7 @@ Host 准备许可 → QUEUED，提交 prompt → RUNNING；已证实本次回合
 
 ### 首发 Markdown 结果附件最小扩约（待跨端签认）
 
-冻结 03 支持 INLINE 终稿与按投递读取输入附件。首发要求完整 Markdown，结果附件接口须经 Server、插件和 HuLa 签认、实现和验收。以下**单步流式整件上传是本 PR 优先提案**，用于草案 mock，和 [#545 协调中的分段方案](aiclaw-server-v2-handoff.md#结果附件协调状态) 并列。可复用 #544 真人附件的流式传输模式，其真人接口只接受真人权限；插件上传须新增独立认证和 run 绑定。[#544 上传实现](https://github.com/hua0424/HuLa-Server/blob/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2/api/AttachmentsController.java#L69-L149)。
-
-- **终稿与上传**。CRLF→LF 后严格编码 UTF-8。262144 字节以内保持 INLINE，262145 字节起交付完整 `.md`，MIME 为 `text/markdown; charset=utf-8`。Host 先持久保存完整字节、长度、内容 SHA-256 和 run 绑定，再凭实例 Bearer、当前连接代次和原 run 单请求流式上传整件。Server 从账本派生原实例、投递、房间、消息和成员代次，复核当前授权，校验实际长度与 SHA-256 后登记并回稳定附件引用。断流、丢响应或换 Pod 时从同一持久终稿按原绑定整件重传。相同 run、相同元数据的有效重试收敛至同一引用；同 run 异内容拒绝，未验证对象不得发布。临时对象失败清理或到期回收。
-- **结果与摘要**。主动 HTTP result 与 refresh/run.snapshot 使用同一持久结果；提案沿用协调稿回报中的 `{kind:"MARKDOWN_ATTACHMENT",body:{attachmentId}}`，Server 从已经校验的不可变附件记录取实际长度及内容 SHA-256。在同一事务中复核权限和 run 绑定，写终态、唯一 FILE 回复、seq、附件发布引用与 Outbox。同摘要重试返回原指针，异摘要冲突；引用未验证或失权时零新回复。提交、上传重试与恢复均不重跑 prompt。
-- **单步草案 resultDigest 公式**。附件摘要候选为 `lowerhex(SHA256(UTF8("COMPLETED\nMARKDOWN_ATTACHMENT\n" + decimal(byteSize) + "\n" + contentSha256)))`。`decimal` 为无前导零的 ASCII 十进制，内容哈希为 64 位小写十六进制，无尾换行。摘要与 epoch、附件引用、上传重试和下载 URL 无关。冻结 INLINE 保留原公式。草案向量只验证本提案；正式 `resultDigest` 须对齐 #545 协调稿的域编码和黄金向量后由三方签认。
-- **下载与撤权**。HuLa 按消息 ID 合并 WS、历史和刷新，提供完整 `.md` 的打开与保存。Server 以已发布消息绑定重新鉴权下载；客户端验证实际字节数和 SHA-256 后才标记完整。发布与撤权按同一授权边界裁决，撤权先发生则零新发布；发布先发生则保留原终态及指针，失权后拒绝新读及旧缓存复用。已准入流沿签认边界处理。
-- **三方待签认**。能力声明、正式端点和字段、摘要域、重试/冲突及错误码、单件上限、实例及服务存储总额、临时对象回收期和已发布访问期限均待定。约定错域/失权、超限、临时配额、校验不符、存储不可用和过期对应的公开状态。Windows、Android、H5 区分断流可重试、失权和过期不可用，保留应显示的消息身份；验证缓存隔离、字节完整性与双 Pod 故障恢复。真人输入附件的 50 MiB 和 72 h 只作现状对照。
+冻结 03 支持 INLINE 终稿和投递输入附件读取。本轮插件侧 [Markdown 结果附件 v1](aiclaw-mock-markdown-result-v1.md)以 #142 的单步整件上传提案为基础，固定回环 mock 的协议、摘要、权限、配额和恢复行为。[#545 分段方案](aiclaw-server-v2-handoff.md#结果附件协调状态)保留为未来对照。生产首发继续按[首次对外开放验收](aiclaw-server-v2-verification.md#首次对外开放验收)处理。
 
 ## 历史、附件和适配器
 

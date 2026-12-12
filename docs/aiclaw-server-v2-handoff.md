@@ -29,7 +29,7 @@
 
 - 首次对外开放私聊，必须同时交付超过 256 KiB 的完整 Markdown 回复附件。CRLF→LF 后严格按 UTF-8 计数，262144 字节仍 INLINE，262145 字节起走附件。
 - 群聊保持关闭。私聊首发前，Server 群门禁须在双副本覆盖邀请、加入、存量成员 @ 与旧交接，验收私聊可用和群零投递。群开放另须主人预设群准入验收；其余体验随各自扩约推进。
-- 03 保持冻结。最小结果附件扩约由 Server、插件和 HuLa 签认，完成三方实现并通过验收后才能首次对外开放。冻结 03 的独立测试和扩约草案夹具可以先做。
+- 03 保持冻结。最小结果附件扩约由 Server、插件和 HuLa 签认，完成三方实现并通过验收后才能首次对外开放。本轮插件侧使用冻结 03 与[固定附件协议](aiclaw-mock-markdown-result-v1.md)进行独立 mock 验收。
 
 ## 待签认及能先做的工作
 
@@ -39,15 +39,15 @@
 | 主人 + Server + HuLa | 落实并验收主人预设群准入；逐项扩约频道、配置、重置、发起人取消、同轮问答、主动联系人/发消息/图片、实时流。忙时维持未执行，签认 FAILED/RUN_BUSY 和文案。 | 测本机槽、禁止忙时重置、配置快照、原发起人归属；隔离环境验证冻结 03 群投递。 |
 | 阿杰 + Server/插件/前端 | 批准历史真实 Session/record item、游标错误、未知 session 的 HTTP 映射；决定 profile 永远落后、附件不可读、无原始终稿且有停止证据时的对外失败码、重试期限和文案。运行期撤权是否增加已准入 STOP 通知一并明确。 | 测最小成功分页、隔离/脱敏、低版本不给 GO、UNKNOWN 与本机恢复；错误投影先用固定测试断言。 |
 | #543 维护方 + 阿杰 | 校正 HEAD+Range 夹具，更新固定证据；明确反向 ping 属夹具探针。 | 对向 mock 按现行 Server 正向保活和 HEAD。 |
-| 插件 + 测试 | 锁定 OAR 及原生版本，验证公开 SPI 显式加载、无 OAR 直连、OAR Runtime Registry、Codex 原生同轮、OpenCode 会话级能力和 Windows Job/POSIX 进程树证据，使用隔离数据根与实例；协调 #544 双副本、Windows/Android/H5、T10 负载环境和 #545 前端验收。 | 同一个 mock Server 和双适配器契约、事务边界强杀与零 prompt、连接恢复/超时/双实例、静态样例。 |
+| 插件 + 测试 | 锁定 OAR 及原生版本，验证公开 SPI 显式加载、无 OAR 直连、OAR Runtime Registry、Codex 原生同轮、OpenCode 会话级能力和 Windows Job/POSIX 进程树证据，使用隔离数据根与实例；真实后端重构完成后再对接双副本、Windows/Android/H5、T10 负载和前端验收。 | 同一个 mock Server 和双适配器契约、事务边界强杀与零 prompt、连接恢复/超时/双实例、静态样例。 |
 
-独立复核允许在冻结 03 上先做双适配器、回环 mock 和草案夹具。插件和测试负责 [原子配置保存、固定包版本与最小环境](aiclaw-host-adapter-design.md#加载寻址和配置锁)。首发仍须 Server、插件和 HuLa 签认并交付完整 Markdown，完成双 Pod 和三端实测，由 Server 和 HuLa 同时验收私聊可用与群零投递。首发容量聚焦 [结果附件单件/存储配额及历史响应体大小](aiclaw-server-v2-design.md#历史与容量扩约待签认)。
+[双适配器 #552](https://github.com/huaaichat/aichatoverview/issues/552)以独立回环 mock 为本轮执行门槛。附件协议独立交付，#552 可先完成 INLINE。插件和测试负责 [原子配置保存、固定包版本与最小环境](aiclaw-host-adapter-design.md#加载寻址和配置锁)。首发仍须 Server、插件和 HuLa 签认并交付完整 Markdown，完成双 Pod 和三端实测，由 Server 和 HuLa 同时验收私聊可用与群零投递。首发容量聚焦 [结果附件单件/存储配额及历史响应体大小](aiclaw-server-v2-design.md#历史与容量扩约待签认)。
 
 ## 结果附件协调状态
 
 [#545](https://github.com/huaaichat/aichatoverview/issues/545) 仍开放，公开验收依据冻结 03 与现行最终回复。本次查见 Server 对阿杰增补稿（SHA-256 `dda743a98affe89ef32ec54ac8cfa86bf173c35140f55fd05c5cb18de101446d`）的有条件签认记录，记录载明复算附件正文一致。Server 认可 A1–A4 分段、持久偏移及独立封存的方案，也认可 D4 同一引用、摘要与唯一发布。该记录不足以确认三方定稿、实施授权、保留/补交承诺或结果附件实测。当前可见 #544 具备真人单步流式输入附件、插件授权读取和 TEXT 唯一终态，结果附件写入尚需扩约。
 
-本 PR 的优先建议借鉴真人上传的流式模式，改用插件按 run 单请求整件上传并整件重传，省去偏移查询和独立封存会话。该建议需要 Server 重新确认上传方案，也须插件及 HuLa 对能力、正式摘要、配额、保留、下载和 UI 共同签认。三方确定采用哪条方案前，两者均作为协调记录保留，草案 mock 仅验证本 PR 提案。[单步提案](aiclaw-server-v2-design.md#首发-markdown-结果附件最小扩约待跨端签认)。
+本轮插件按 [Markdown 结果附件 v1](aiclaw-mock-markdown-result-v1.md)实施 mock，固定单步流式整件上传及整件重传。插件自行维护该协议，三方签认和真实双副本属于后端重构完成后的生产工作。#545 的分段、持久偏移和封存用于届时比较差异。
 
 ## 证据状态
 
