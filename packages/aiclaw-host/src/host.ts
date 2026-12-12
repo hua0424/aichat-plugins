@@ -23,7 +23,11 @@ interface Delivery {
   outbox?: { payload: Result; digest: string; status?: 'confirmed' | 'rejected' };
   retainedMarkdown?: string;
 }
-interface Ledger { deliveries: Record<string, Delivery>; sessions: Record<string, SessionLock> }
+interface Ledger {
+  deliveries: Record<string, Delivery>;
+  sessions: Record<string, SessionLock>;
+  profileFloor?: string;
+}
 interface Profile { aiclawId: string; configVersion: string; persona?: string | null }
 interface Connection { ws: WebSocket; epoch?: string; retry?: number; stop?: boolean; authFailed?: boolean }
 class ProtocolError extends Error {}
@@ -31,6 +35,19 @@ class HttpError extends Error {
   constructor(readonly status: number) { super(`HTTP ${status}`); }
 }
 const keyOf = (id: string) => '#' + id;
+
+async function parseJson(response: Response) {
+  if (!response.body) throw new ProtocolError('Missing JSON response');
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  for await (const chunk of response.body) {
+    bytes += chunk.byteLength;
+    if (bytes > 1024 * 1024) throw new ProtocolError('Response too large');
+    chunks.push(chunk);
+  }
+  try { return JSON.parse(Buffer.concat(chunks, bytes).toString('utf8')); }
+  catch { throw new ProtocolError('Malformed JSON response'); }
+}
 
 export class Host {
   readonly #identity: Settings['aiclawV2'];
@@ -48,8 +65,8 @@ export class Host {
   #profileFloor = 0n;
   #maxText = inlineLimit;
 
-  constructor(readonly configPath: string, readonly root: string) {
-    this.#identity = readConfig(configPath).aiclawV2;
+  constructor(readonly configPath: string, readonly root: string, readonly selector?: string) {
+    this.#identity = readConfig(configPath, selector).aiclawV2;
     this.#file = join(root, 'ledger.json');
     let ledger: Ledger;
     try { ledger = JSON.parse(readFileSync(this.#file, 'utf8')); }
@@ -58,6 +75,7 @@ export class Host {
       ledger = { deliveries: {}, sessions: {} };
     }
     this.#ledger = ledger;
+    this.#profileFloor = BigInt(ledger.profileFloor ?? '0');
     for (const delivery of Object.values(ledger.deliveries)) {
       const session = ledger.sessions[keyOf(delivery.input.roomId)];
       if (delivery.phase === 'go_committed' || delivery.phase === 'running') delivery.phase = 'recovering';
@@ -82,10 +100,11 @@ export class Host {
       connection.ws.send(frame(type, payload, requestId));
   }
 
-  async #request(path: string, body?: object, authenticated = true) {
+  async #request(path: string, body?: object, authenticated = true, range?: string) {
     const headers = new Headers();
     if (authenticated) headers.set('Authorization', `Bearer ${this.#token}`);
     if (body) headers.set('Content-Type', 'application/json');
+    if (range) headers.set('Range', range);
     const response = await fetch(this.#identity.origin + path, {
       method: body ? 'POST' : 'GET', headers, body: body && JSON.stringify(body),
       redirect: 'error', signal: AbortSignal.timeout(8_000),
@@ -99,19 +118,30 @@ export class Host {
 
   async #refreshProfile() {
     this.#profileRead ??= (async () => {
-      const profile: Profile = await (await this.#request('/api/v2/plugin/profile')).json();
+      const profile: Profile = await parseJson(await this.#request('/api/v2/plugin/profile'));
       if (profile.aiclawId !== this.#identity.aiclawId || !version(profile.configVersion) ||
           (profile.persona != null && (typeof profile.persona !== 'string' || profile.persona.length > 65536)))
         throw new ProtocolError('Invalid profile');
-      if (!this.#profile || BigInt(profile.configVersion) >= BigInt(this.#profile.configVersion)) this.#profile = profile;
+      const revision = BigInt(profile.configVersion);
+      if (this.#profile && revision === BigInt(this.#profile.configVersion) &&
+          (this.#profile.persona ?? '') !== (profile.persona ?? '')) throw new ProtocolError('Profile version changed in place');
+      if (!this.#profile || revision > BigInt(this.#profile.configVersion)) this.#profile = profile;
+      this.#setFloor(profile.configVersion);
     })().finally(() => { this.#profileRead = undefined; });
     return this.#profileRead;
+  }
+
+  #setFloor(revision: string) {
+    if (BigInt(revision) <= this.#profileFloor) return;
+    this.#profileFloor = BigInt(revision);
+    this.#ledger.profileFloor = revision;
+    this.#persist();
   }
 
   async #connect() {
     if (!this.#token || Date.now() >= this.#expires) {
       const { aiclawId, instanceSecret } = this.#identity;
-      const reply = await (await this.#request('/api/v2/plugin/session', { aiclawId, instanceSecret }, false)).json();
+      const reply = await parseJson(await this.#request('/api/v2/plugin/session', { aiclawId, instanceSecret }, false));
       if (reply.aiclawId !== aiclawId || !opaque(reply.accessToken) || !utc(reply.expiresAt) ||
           !Number.isSafeInteger(reply.capabilities?.maxTextBytes) || reply.capabilities.maxTextBytes < 1)
         throw new ProtocolError('Invalid plugin login');
@@ -120,7 +150,7 @@ export class Host {
       this.#maxText = Math.min(inlineLimit, reply.capabilities.maxTextBytes);
     }
     await this.#refreshProfile();
-    const ticket = await (await this.#request('/api/v2/realtime/tickets', { channel: 'plugin' })).json();
+    const ticket = await parseJson(await this.#request('/api/v2/realtime/tickets', { channel: 'plugin' }));
     if (!opaque(ticket.ticket) || !utc(ticket.expiresAt) || Date.parse(ticket.expiresAt) <= Date.now())
       throw new ProtocolError('Invalid WS ticket');
     const url = new URL('/ws/plugin', this.#identity.origin);
@@ -271,7 +301,7 @@ export class Host {
       void this.#execute(delivery);
     }
     if (type === 'aiclaw.config.updated' && payload.aiclawId === this.#identity.aiclawId && version(payload.configVersion)) {
-      this.#profileFloor = BigInt(payload.configVersion) > this.#profileFloor ? BigInt(payload.configVersion) : this.#profileFloor;
+      this.#setFloor(payload.configVersion);
       void this.#refreshProfile().catch(error => this.#authError(error));
     }
     if (type === 'run.query' && opaque(requestId) && opaque(payload.runId)) {
@@ -321,8 +351,8 @@ export class Host {
     const outbox = delivery.outbox;
     this.#sending = true;
     try {
-      const reply = await (await this.#request(`/api/v2/plugin/runs/${encodeURIComponent(delivery.runId!)}/result`,
-        { connectionEpoch: connection.epoch, ...outbox.payload })).json();
+      const reply = await parseJson(await this.#request(`/api/v2/plugin/runs/${encodeURIComponent(delivery.runId!)}/result`,
+        { connectionEpoch: connection.epoch, ...outbox.payload }));
       if (this.#connection === connection && reply.runId === delivery.runId && reply.terminal === true &&
           reply.state === outbox.payload.state && reply.roomId === delivery.input.roomId &&
           reply.inReplyTo === delivery.input.message.messageId &&
@@ -376,7 +406,7 @@ export class Host {
       if (!profile) throw Error('Profile below trigger floor');
       delivery.profileVersion = profile.configVersion;
       delivery.persona = profile.persona ?? undefined;
-      const settings = readConfig(this.configPath);
+      const settings = readConfig(this.configPath, this.selector);
       const { agent } = settings.aiclawV2;
       const explicit = agent.adapterId !== undefined;
       const address: Address | undefined = session?.config.address ?? (explicit
@@ -464,18 +494,28 @@ export class Host {
     if (input.message.kind !== 'IMAGE') throw Error('Unsupported input');
     const meta = input.message.body;
     if (meta.contentType !== 'image/png' && meta.contentType !== 'image/jpeg') throw Error('Unsupported media');
-    const response = await this.#request(`/api/v2/plugin/deliveries/${encodeURIComponent(input.deliveryId)}/attachments/${encodeURIComponent(meta.attachmentId)}/content`);
-    if (response.status !== 200 || response.headers.get('content-type') !== meta.contentType ||
-        Number(response.headers.get('content-length')) !== meta.byteSize || !response.body) {
-      await response.body?.cancel();
-      throw Error('Attachment metadata mismatch');
-    }
+    const route = `/api/v2/plugin/deliveries/${encodeURIComponent(input.deliveryId)}/attachments/${encodeURIComponent(meta.attachmentId)}/content`;
     const chunks: Uint8Array[] = [];
     let total = 0;
-    for await (const chunk of response.body) {
-      total += chunk.byteLength;
-      if (total > meta.byteSize) throw Error('Attachment too long');
-      chunks.push(chunk);
+    for (let attempt = 0; attempt < 3 && total < meta.byteSize; attempt++) {
+      const offset = total;
+      const response = await this.#request(route, undefined, true, offset ? `bytes=${offset}-` : undefined);
+      const expectedRange = offset ? `bytes ${offset}-${meta.byteSize - 1}/${meta.byteSize}` : null;
+      if (response.status !== (offset ? 206 : 200) || response.headers.get('content-type') !== meta.contentType ||
+          response.headers.get('content-range') !== expectedRange ||
+          Number(response.headers.get('content-length')) !== meta.byteSize - offset || !response.body) {
+        await response.body?.cancel();
+        throw Error('Attachment metadata mismatch');
+      }
+      try {
+        for await (const chunk of response.body) {
+          total += chunk.byteLength;
+          if (total > meta.byteSize) throw new ProtocolError('Attachment too long');
+          chunks.push(chunk);
+        }
+      } catch (error) {
+        if (error instanceof ProtocolError || total >= meta.byteSize || attempt === 2) throw error;
+      }
     }
     const bytes = Buffer.concat(chunks, total);
     const signature = meta.contentType === 'image/png' ? '89504e470d0a1a0a' : 'ffd8ff';

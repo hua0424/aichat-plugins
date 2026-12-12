@@ -3,6 +3,12 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { scriptedRuntime } from '@botiverse/oar/testing';
 
+const audit = new URL(import.meta.url).searchParams.get('audit');
+function checkpoint(event) {
+  if (audit) appendFileSync(join(audit, 'oar.jsonl'), JSON.stringify({ event, env: Object.keys(process.env) }) + '\n');
+}
+checkpoint('import');
+
 const scripted = scriptedRuntime({
   id: 'fixture', model: 'fixture',
   async turn({ input, images, options, say, exit }) {
@@ -25,6 +31,7 @@ const scripted = scriptedRuntime({
 function audited(base) {
   return {
     ...base,
+    installation(options) { checkpoint('probe'); return base.installation(options); },
     sessionCapabilities(installation) { return { ...base.sessionCapabilities(installation), images: true }; },
     withPlacement(placement) { return audited(base.withPlacement(placement)); },
     async session(installation, options) {

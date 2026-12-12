@@ -14,7 +14,10 @@ async function main() {
   const configArg = args.indexOf('--config');
   const configPath = configArg < 0 ? resolve(process.env.AICHAT_HOME ?? join(homedir(), '.aichat'), 'config.jsonc')
     : resolve(args[configArg + 1]);
-  const settings = readConfig(configPath);
+  const instanceArg = args.indexOf('--instance');
+  if (instanceArg >= 0 && !opaque(args[instanceArg + 1])) throw Error('Instance ID required');
+  const selector = instanceArg < 0 ? undefined : args[instanceArg + 1];
+  const settings = readConfig(configPath, selector);
   const { aiclawId, instanceSecret, agent } = settings.aiclawV2;
   if (command === 'discover') {
     console.log(JSON.stringify(await discover(settings, configPath, agent.frameworkId), null, 2));
@@ -58,7 +61,7 @@ async function main() {
   const lock = new DatabaseSync(join(root, 'host.lock'), { timeout: 0 });
   try {
     lock.exec('BEGIN IMMEDIATE');
-    const host = new Host(configPath, root);
+    const host = new Host(configPath, root, selector);
     // Exit directly on stop. Any committed attempt is recovered from the ledger on restart.
     process.once('SIGTERM', () => process.exit(0));
     process.once('SIGINT', () => process.exit(0));

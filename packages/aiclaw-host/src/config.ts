@@ -5,30 +5,42 @@ import type { AdapterSource, PackagePin } from './executor.js';
 import { managed } from './managed.js';
 import { save } from './storage.js';
 
-export interface Settings {
+interface InstanceSettings {
+  origin: string;
+  aiclawId: string;
+  instanceSecret: string;
+  agent: Omit<Config, 'address' | 'persona'> & { frameworkId: string; adapterId?: string };
+  oarRuntimes?: string[];
+}
+interface LocalSettings {
   enabledAdapters?: PackagePin[];
   agentDefaults?: Record<string, Address>;
-  aiclawV2: {
-    origin: string;
-    aiclawId: string;
-    instanceSecret: string;
-    agent: Omit<Config, 'address' | 'persona'> & { frameworkId: string; adapterId?: string };
-    oarRuntimes?: string[];
-  };
+  aiclawV2?: InstanceSettings;
+  aiclawV2Instances?: Record<string, InstanceSettings>;
 }
+export type Settings = LocalSettings & { aiclawV2: InstanceSettings };
 const id = /^[a-z][a-z0-9._-]{0,127}$/;
-export function readConfig(path: string): Settings {
+
+function readLocal(path: string): LocalSettings {
   return JSON.parse(readFileSync(path, 'utf8').replace(/^\s*\/\/.*$/gm, ''));
+}
+
+export function readConfig(path: string, selector?: string): Settings {
+  const settings = readLocal(path);
+  const instances = settings.aiclawV2Instances ?? {};
+  const instance = selector === undefined ? settings.aiclawV2 :
+    Object.hasOwn(instances, selector) ? instances[selector] : undefined;
+  if (!instance || (selector !== undefined && instance.aiclawId !== selector)) throw Error('Unknown configured instance');
+  return { ...settings, aiclawV2: instance };
 }
 export function sources(settings: Settings, from: string): AdapterSource[] {
   const builtin = { id: 'aiclaw.oar', package: '@botiverse/oar', version: '0.147.0' };
-  const seen = new Set([builtin.id]);
-  const extra = (settings.enabledAdapters ?? []).map(pin => {
-    if (!id.test(pin.id) || seen.has(pin.id) || !/^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/.test(pin.package) ||
+  const pins = settings.enabledAdapters ?? [];
+  const extra = pins.flatMap(pin => {
+    if (!pin || !id.test(pin.id) || pin.id === builtin.id || pins.filter(other => other?.id === pin.id).length > 1 || !/^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/.test(pin.package) ||
         !/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(pin.version) ||
-        (pin.export !== undefined && pin.export !== 'adapter')) throw Error('Invalid adapter pin');
-    seen.add(pin.id);
-    return { pin, from };
+        (pin.export !== undefined && pin.export !== 'adapter')) return [];
+    return [{ pin, from }];
   });
   return [{ pin: builtin, from, runtimes: settings.aiclawV2.oarRuntimes }, ...extra];
 }
@@ -56,7 +68,7 @@ export async function discover(settings: Settings, from: string, frameworkId: st
   }));
 }
 export function saveDefault(path: string, address: Address) {
-  const settings = readConfig(path);
+  const settings = readLocal(path);
   save(path, { ...settings, agentDefaults: { ...settings.agentDefaults, [address.frameworkId]: address } });
 }
 export interface SessionLock {

@@ -14,6 +14,11 @@ const pin = (id, pkg = id) => ({ id, package: pkg, version: '1.0.0', export: 'ad
 const read = path => JSON.parse(readFileSync(path, 'utf8'));
 const sha = value => createHash('sha256').update(value).digest('hex');
 const secret = 'fixture-instance-secret-not-for-executors';
+const fixtureRuntime = root => {
+  const url = new URL('./fake-runtime.mjs', import.meta.url);
+  url.searchParams.set('audit', root);
+  return url.href;
+};
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRxoAAAAASUVORK5CYII=', 'base64');
 async function waitFor(check, label) {
   const until = Date.now() + 12_000;
@@ -44,7 +49,7 @@ async function world(t) {
     const childArgs = [...args, '--config', path];
     const nodeArgs = [cli, ...childArgs];
     const child = spawn(command, tty ? ['-qec', [process.execPath, ...nodeArgs].map(arg => JSON.stringify(arg)).join(' '), '/dev/null'] : nodeArgs, {
-      env: { ...process.env, PATH: root, HOME: root, AICHAT_HOME: root, HOST_SYNTHETIC_SECRET: secret, OPENAI_API_KEY: 'fixture-key' },
+      env: { PATH: root, HOME: root, LANG: 'C.UTF-8', AICHAT_HOME: root, HOST_SYNTHETIC_SECRET: secret, OPENAI_API_KEY: 'fixture-key' },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const done = once(child, 'exit');
@@ -56,9 +61,9 @@ async function world(t) {
     child.once('exit', () => children.delete(child));
     return { child, done, output: () => stdout, error: () => stderr };
   }
-  function start({ path = configPath, id = 'a' } = {}) {
+  function start({ path = configPath, id = 'a', selector } = {}) {
     const previous = mock.sockets.get(id);
-    const proc = launch(['start'], { path });
+    const proc = launch(selector ? ['start', '--instance', selector] : ['start'], { path });
     return { ...proc, ready: () => waitFor(() => mock.sockets.get(id) !== previous && mock.sockets.get(id),
       `ready ${id}: ${proc.error()}`) };
   }
@@ -77,6 +82,8 @@ async function world(t) {
       import { adapter as echo } from ${JSON.stringify(import.meta.resolve('@example/aiclaw-echo'))};
       import { appendFileSync } from 'node:fs';
       import { join } from 'node:path';
+      appendFileSync(${JSON.stringify(join(root, 'echo.jsonl'))},
+        JSON.stringify({ event: 'import', env: Object.keys(process.env) }) + '\\n');
       function log(cwd, event, data = {}) {
         appendFileSync(join(cwd, 'echo.jsonl'), JSON.stringify({ event, ...data }) + '\\n');
       }
@@ -132,7 +139,7 @@ async function world(t) {
   }
   return {
     root, configPath, config, mock, launch, start, settings, ledger, installEcho, installCodex, events,
-    now: () => clock, tick: ms => { clock += ms; },
+    tick: ms => { clock += ms; },
     base: agent => ({ origin: mock.origin, aiclawId: 'a', instanceSecret: secret,
       agent: { cwd: root, permission: 'full', ...agent } }),
     waitDelivery: (id, predicate) => waitFor(() => {
@@ -150,7 +157,7 @@ for (const path of ['echo', 'oar']) {
       ? { adapterId: 'example.echo', frameworkId: 'echo', model: 'echo' }
       : { adapterId: 'aiclaw.oar', frameworkId: 'fixture', model: 'fixture' }) };
     if (isEcho) settings.enabledAdapters = [w.installEcho()];
-    else settings.aiclawV2.oarRuntimes = [new URL('./fake-runtime.mjs', import.meta.url).href];
+    else settings.aiclawV2.oarRuntimes = [fixtureRuntime(w.root)];
     w.config(w.configPath, settings);
     const host = w.start();
     const epoch = (await host.ready()).epoch;
@@ -163,7 +170,8 @@ for (const path of ['echo', 'oar']) {
     assert.equal(w.events(path, 'prompt').length, 0);
     assert.equal(mock.counters.grants, 0);
 
-    mock.trigger({ deliveryId: 'late', deadline: w.now() - 1 });
+    mock.trigger({ deliveryId: 'late' });
+    w.tick(60_001);
     await waitFor(() => mock.counters.acks >= 2, 'late ACK');
     assert.equal(mock.deliveries.get('late').runId, undefined);
     mock.faults.dropReceipt = 1;
@@ -189,6 +197,8 @@ for (const path of ['echo', 'oar']) {
     assert.equal(bound.copies, 2);
     assert.equal(bound.outbox.status, undefined);
     assert.equal(w.events(path, 'open').length, 1);
+    assert.ok(w.events(path, 'import').length >= 2);
+    assert.ok(w.events(path, 'probe').length >= 2);
     for (const row of w.events(path)) {
       assert.ok(!JSON.stringify(row).includes(secret));
       assert.ok(!row.env?.includes('OPENAI_API_KEY'));
@@ -215,7 +225,7 @@ for (const path of ['echo', 'oar']) {
 test('OAR: crash after prompt and unknown termination keep their execution slots', async t => {
   const w = await world(t);
   const settings = { aiclawV2: w.base({ adapterId: 'aiclaw.oar', frameworkId: 'fixture', model: 'fixture' }) };
-  settings.aiclawV2.oarRuntimes = [new URL('./fake-runtime.mjs', import.meta.url).href];
+  settings.aiclawV2.oarRuntimes = [fixtureRuntime(w.root)];
   w.config(w.configPath, settings);
   const host = w.start();
   await host.ready();
@@ -243,7 +253,7 @@ test('OAR: crash after prompt and unknown termination keep their execution slots
 test('OAR: profile floor, authorized input bytes, integrity, and revoke', async t => {
   const w = await world(t);
   const settings = { aiclawV2: w.base({ adapterId: 'aiclaw.oar', frameworkId: 'fixture', model: 'fixture' }) };
-  settings.aiclawV2.oarRuntimes = [new URL('./fake-runtime.mjs', import.meta.url).href];
+  settings.aiclawV2.oarRuntimes = [fixtureRuntime(w.root)];
   w.config(w.configPath, settings);
   const host = w.start();
   await host.ready();
@@ -257,10 +267,13 @@ test('OAR: profile floor, authorized input bytes, integrity, and revoke', async 
   await w.waitDelivery('profile', entry => entry.outbox?.status === 'confirmed');
   assert.equal(w.ledger().deliveries['#profile'].profileVersion, high);
 
+  mock.faults.dropAttachment = 1;
   mock.trigger({ deliveryId: 'picture', roomId: 'picture', configVersion: high, media: { bytes: png } });
   await w.waitDelivery('picture', entry => entry.outbox?.status === 'confirmed');
   const [image] = w.events('oar', 'prompt').at(-1).images;
   assert.equal(image.bytes, png.toString('hex'));
+  assert.deepEqual(mock.attachmentReads.filter(item => item.deliveryId === 'picture').map(item => item.range),
+    [undefined, 'bytes=2-']);
   assert.equal(existsSync(image.path), false);
   mock.trigger({ deliveryId: 'corrupt', roomId: 'bad', configVersion: high, media: { bytes: png, hash: '0'.repeat(64) } });
   const corrupt = await w.waitDelivery('corrupt', entry => entry.outbox?.status === 'confirmed');
@@ -368,7 +381,7 @@ test('identity mismatch and unsolicited receipt cannot launch echo', async t => 
 test('running OAR attempt survives WS replacement without new open or prompt', async t => {
   const w = await world(t);
   const settings = { aiclawV2: w.base({ adapterId: 'aiclaw.oar', frameworkId: 'fixture', model: 'fixture' }) };
-  settings.aiclawV2.oarRuntimes = [new URL('./fake-runtime.mjs', import.meta.url).href];
+  settings.aiclawV2.oarRuntimes = [fixtureRuntime(w.root)];
   w.config(w.configPath, settings);
   const connection = await w.start().ready();
   const trigger = w.mock.trigger({ deliveryId: 'migrate', text: 'hold' });
@@ -390,7 +403,7 @@ test('running OAR attempt survives WS replacement without new open or prompt', a
 test('INLINE enforces canonical UTF-8 byte size and retains a longer Markdown result', async t => {
   const w = await world(t);
   const settings = { aiclawV2: w.base({ adapterId: 'aiclaw.oar', frameworkId: 'fixture', model: 'fixture' }) };
-  settings.aiclawV2.oarRuntimes = [new URL('./fake-runtime.mjs', import.meta.url).href];
+  settings.aiclawV2.oarRuntimes = [fixtureRuntime(w.root)];
   w.config(w.configPath, settings);
   await w.start().ready();
   // Keep the input itself below the wire limit. The fixture expands one specific input.
@@ -404,4 +417,26 @@ test('INLINE enforces canonical UTF-8 byte size and retains a longer Markdown re
   assert.equal(over.outbox, undefined);
   assert.equal(w.mock.counters.replies, 1);
   assert.deepEqual(w.events('oar', 'open').map(item => item.target), ['create', 'resume']);
+});
+
+test('one config supports two instances with distinct explicit Codex selections', async t => {
+  const w = await world(t);
+  const a = w.installCodex('fake.codex-a');
+  const b = w.installCodex('fake.codex-b');
+  w.config(w.configPath, {
+    enabledAdapters: [a, b],
+    agentDefaults: { codex: { adapterId: b.id, frameworkId: 'codex' } },
+    aiclawV2Instances: {
+      a: w.base({ frameworkId: 'codex', model: 'fixture', adapterId: a.id }),
+      b: { ...w.base({ frameworkId: 'codex', model: 'fixture', adapterId: b.id }), aiclawId: 'b', instanceSecret: 'fixture-b' },
+    },
+  });
+  await Promise.all([w.start({ selector: 'a' }).ready(), w.start({ id: 'b', selector: 'b' }).ready()]);
+  const first = w.mock.trigger({ deliveryId: 'multi-a' });
+  const second = w.mock.trigger({ id: 'b', deliveryId: 'multi-b' });
+  await waitFor(() => first.final && second.final, 'both instances publish');
+  assert.equal(w.events(a.id, 'prompt').length, 1);
+  assert.equal(w.events(b.id, 'prompt').length, 1);
+  assert.equal(w.ledger('a').deliveries['#multi-b'], undefined);
+  assert.equal(w.ledger('b').deliveries['#multi-a'], undefined);
 });

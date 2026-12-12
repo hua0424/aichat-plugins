@@ -29,8 +29,9 @@ export async function createMock({ now = Date.now } = {}) {
   const sockets = new Map();
   const counters = { acks: 0, receiptQueries: 0, grants: 0, resultPosts: 0, replies: 0, downloads: 0, connections: 0 };
   const rooms = new Map();
+  const attachmentReads = [];
   const frames = [];
-  const faults = { dropAck: 0, dropReceipt: 0, dropResult: 0, wrongReady: false, wrongProfile: false };
+  const faults = { dropAck: 0, dropReceipt: 0, dropResult: 0, dropAttachment: 0, wrongReady: false, wrongProfile: false };
   const rpc = new Map();
 
   function addInstance(id, secret, configVersion = '1') {
@@ -168,6 +169,13 @@ export async function createMock({ now = Date.now } = {}) {
         res.writeHead(status, { ...headers, 'Content-Length': end - start + 1 });
         if (req.method === 'HEAD') return res.end();
         counters.downloads++;
+        attachmentReads.push({ deliveryId: record.input.deliveryId, range: req.headers.range });
+        if (faults.dropAttachment > 0 && end > start) {
+          faults.dropAttachment--;
+          res.write(bytes.subarray(start, start + 2));
+          setTimeout(() => res.destroy(), 100);
+          return;
+        }
         return res.end(bytes.subarray(start, end + 1));
       }
       reply(404, 'NOT_FOUND');
@@ -245,7 +253,7 @@ export async function createMock({ now = Date.now } = {}) {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   return {
-    origin: `http://127.0.0.1:${server.address().port}`, instances, sockets, deliveries, counters, frames, faults,
+    origin: `http://127.0.0.1:${server.address().port}`, instances, sockets, deliveries, counters, frames, faults, attachmentReads,
     addInstance, revoke, trigger,
     disconnect(id) { sockets.get(id)?.ws.terminate(); },
     send(id, type, payload, requestId) { send(sockets.get(id), type, payload, requestId); },

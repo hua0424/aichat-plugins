@@ -4,7 +4,7 @@ export const inlineLimit = 262144;
 export const attachmentLimit = 52428800;
 export const sha = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 export const opaque = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 512;
-export const version = (value: unknown): value is string => typeof value === 'string' && /^\d{1,128}$/.test(value);
+export const version = (value: unknown): value is string => typeof value === 'string' && /^\d+$/.test(value);
 export const utc = (value: unknown): value is string =>
   typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value) && Number.isFinite(Date.parse(value));
 export const frame = (type: string, payload: object, requestId?: string) => JSON.stringify({ v: 2, type, requestId, payload });
