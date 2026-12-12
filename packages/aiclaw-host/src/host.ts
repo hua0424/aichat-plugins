@@ -1,16 +1,20 @@
 import WebSocket from 'ws';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, mkdirSync, mkdtempSync, openAsBlob, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Address, Input, RunKey } from '@aiclaw/host-adapter-sdk';
 import { candidate, readConfig, type SessionLock, type Settings } from './config.js';
 import { ManagedExecutor, type ExecutorIdentity } from './managed.js';
 import { endRef, type Go } from './execution.js';
-import { frame, inlineLimit, markdown, opaque, resultDigest, sha, trigger, utc, version, type Result, type Trigger } from './protocol.js';
-import { save } from './storage.js';
+import { frame, inlineLimit, markdown, markdownContentType, markdownProtocol, markdownResultDigest, opaque,
+  resultDigest, sha, trigger, utc, version, type MarkdownResult, type Result, type Trigger } from './protocol.js';
+import { markdownCapability, markdownFilename, verifiedMarkdownPath, type MarkdownFile } from './markdown-result.js';
+import { save, saveBytes } from './storage.js';
 
 type Phase = 'queued' | 'go_committed' | 'running' | 'recovering' | 'settled';
+type Outbox = { digest: string; status?: 'confirmed' | 'rejected'; reason?: string } &
+  ({ payload: Result; markdown?: never } | { markdown: MarkdownFile; payload?: never });
 interface Delivery {
   input: Trigger;
   copies: number;
@@ -22,7 +26,7 @@ interface Delivery {
   executor?: ExecutorIdentity;
   profileVersion?: string;
   persona?: string;
-  outbox?: { payload: Result; digest: string; status?: 'confirmed' | 'rejected' };
+  outbox?: Outbox;
   retainedMarkdown?: string;
 }
 interface Ledger {
@@ -33,20 +37,24 @@ interface Ledger {
 interface Profile { aiclawId: string; configVersion: string; persona?: string | null }
 interface Connection {
   ws: WebSocket;
+  sending?: Outbox;
+  requests: AbortController;
   epoch?: string;
   retry?: number;
   closing?: boolean;
   authFailed?: boolean;
   recovery?: Iterator<Delivery>;
 }
-type Stage = 'login' | 'profile' | 'ticket' | 'ws.auth' | 'ws.ready' | 'ws' | 'result' | 'attachment' | 'ledger';
+type Stage = 'login' | 'profile' | 'ticket' | 'ws.auth' | 'ws.ready' | 'ws' | 'result' | 'markdown' | 'attachment' | 'ledger';
 export class ProtocolError extends Error {
   constructor(readonly stage: Stage, reason: string) { super(reason); }
 }
 class HttpError extends Error {
-  constructor(readonly status: number, readonly stage: Stage, readonly token?: string) { super(`HTTP ${status}`); }
+  constructor(readonly status: number, readonly stage: Stage, readonly token?: string,
+    readonly retryAfter?: string | null) { super(`HTTP ${status}`); }
 }
 class ProfileVersionUnavailable extends Error {}
+class MarkdownDeliveryError extends Error {}
 const keyOf = (id: string) => '#' + id;
 const profileBudget = 5_000;
 const pendingLimit = 1024;
@@ -77,13 +85,13 @@ export class Host {
   readonly #shutdown = new AbortController();
   #failure?: ProtocolError;
   #acks = new Map<string, { delivery: Delivery; expires: number; retries: number; recovery: boolean }>();
-  #sending = false;
   #receiptDirty = false;
   #requestAuth?: HttpError;
   #authFailures = 0;
   #relogin = false;
   #profileFloor = 0n;
   #maxText = inlineLimit;
+  #maxMarkdown?: number;
 
   constructor(readonly configPath: string, readonly root: string, readonly selector?: string,
     identity: Settings['aiclawV2'] = readConfig(configPath, selector).aiclawV2) {
@@ -106,6 +114,12 @@ export class Host {
       }
     }
     mkdirSync(root, { recursive: true, mode: 0o700 });
+    const committed = new Set(Object.values(ledger.deliveries).filter(item => item.outbox?.markdown && item.runId)
+      .map(item => markdownFilename(item.input.deliveryId, item.runId!)));
+    for (const file of readdirSync(root)) {
+      if (/^result-[a-f0-9]{64}\.md(?:\.[a-f0-9-]{36}\.tmp)?$/.test(file) && !committed.has(file))
+        rmSync(join(root, file), { force: true });
+    }
     this.#persist();
   }
 
@@ -121,20 +135,26 @@ export class Host {
       connection.ws.send(frame(type, payload, requestId));
   }
 
-  async #request(stage: Stage, path: string, { body, range, timeout = 8_000 }:
-    { body?: object; range?: string; timeout?: number } = {}) {
-    const headers = new Headers();
+  async #request(stage: Stage, path: string, { body, range, timeout = 8_000, upload, headers: extra }:
+    { body?: object; range?: string; timeout?: number; upload?: Blob; headers?: Record<string, string> } = {}) {
+    const headers = new Headers(extra);
     const token = stage === 'login' ? undefined : this.#token;
     if (token) headers.set('Authorization', `Bearer ${token}`);
     if (body) headers.set('Content-Type', 'application/json');
     if (range) headers.set('Range', range);
+    const signals = [this.#shutdown.signal, AbortSignal.timeout(timeout)];
+    if ((stage === 'result' || stage === 'markdown') && this.#connection) signals.push(this.#connection.requests.signal);
     const response = await fetch(this.#identity.origin + path, {
-      method: body ? 'POST' : 'GET', headers, body: body && JSON.stringify(body),
-      redirect: 'error', signal: AbortSignal.any([this.#shutdown.signal, AbortSignal.timeout(timeout)]),
+      method: upload ? 'PUT' : body ? 'POST' : 'GET', headers, body: upload ?? (body && JSON.stringify(body)),
+      redirect: 'error', signal: AbortSignal.any(signals),
     });
     if (!response.ok) {
       await response.body?.cancel();
-      throw new HttpError(response.status, stage, token);
+      throw new HttpError(response.status, stage, token, response.headers.get('Retry-After'));
+    }
+    if ((stage === 'markdown' || extra?.['X-AIClaw-Protocol']) && response.status !== 200) {
+      await response.body?.cancel();
+      throw new MarkdownDeliveryError('RESULT_ATTACHMENT_ACK_MISMATCH');
     }
     return response;
   }
@@ -228,6 +248,8 @@ export class Host {
         throw new ProtocolError('login', 'Invalid plugin login');
       this.#token = reply.accessToken;
       this.#maxText = Math.min(inlineLimit, reply.capabilities.maxTextBytes);
+      this.#maxMarkdown = markdownCapability(this.#identity.origin, this.#identity.mockMarkdownResult,
+        reply.capabilities.markdownResult);
     }
     await this.#refreshProfile();
     const ticket = await parseJson(await this.#request('ticket', '/api/v2/realtime/tickets',
@@ -237,7 +259,7 @@ export class Host {
     const url = new URL('/ws/plugin', this.#identity.origin);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(url, { maxPayload: 1024 * 1024, handshakeTimeout: 5000 });
-    const connection: Connection = { ws };
+    const connection: Connection = { ws, requests: new AbortController() };
     this.#connection = connection;
     const timer = setTimeout(() => { if (!connection.epoch) ws.terminate(); }, 5000);
     ws.on('open', () => this.#send(connection, 'ws.auth', { ticket: ticket.ticket }));
@@ -253,6 +275,7 @@ export class Host {
     });
     await new Promise<void>(resolve => ws.once('close', () => resolve()));
     clearTimeout(timer);
+    connection.requests.abort();
     this.#connection = undefined;
     this.#acks.clear();
     this.#wakeProfile();
@@ -381,7 +404,7 @@ export class Host {
         this.#heartbeat(connection, runId!, phase === 'running' ? 'RUNNING' : 'QUEUED');
       }
     }
-    if (!this.#sending) void this.#flush(connection).catch(error =>
+    if (!connection.sending) void this.#flush(connection).catch(error =>
       this.#fatal(error instanceof ProtocolError ? error : new ProtocolError('ledger', 'Result processing failed')));
   }
 
@@ -474,7 +497,7 @@ export class Host {
     }
     if (type === 'run.query' && opaque(requestId) && opaque(payload.runId)) {
       const delivery = this.#findRun(payload.runId);
-      const terminal = delivery?.outbox?.payload;
+      const terminal = delivery?.outbox?.payload ?? (delivery && this.#markdownSnapshot(delivery));
       this.#send(connection, 'run.snapshot', terminal ? { runId: payload.runId, ...terminal, terminal: true } : {
         runId: payload.runId, state: delivery?.phase === 'queued' || delivery?.phase === 'go_committed' ? 'QUEUED' :
           delivery?.phase === 'running' ? 'RUNNING' : 'UNKNOWN_AFTER_RESTART', terminal: false,
@@ -490,7 +513,7 @@ export class Host {
     const records = type === 'history.records.query';
     const items = records ? Object.values(this.#ledger.deliveries)
       .filter(delivery => session && this.#ledger.sessions[keyOf(delivery.input.roomId)] === session && delivery.runId)
-      .map(delivery => ({ runId: delivery.runId, state: delivery.outbox?.payload.state ?? delivery.phase }))
+      .map(delivery => ({ runId: delivery.runId, state: delivery.outbox?.payload?.state ?? delivery.phase }))
       : sessions.map(item => ({ sessionRef: item.ref, frameworkId: item.config.address.frameworkId }));
     const tag = sha(JSON.stringify([this.#identity.aiclawId, type, payload.sessionRef ?? null])).slice(0, 24);
     const cursor = typeof payload.cursor === 'string' ? payload.cursor : '';
@@ -513,38 +536,97 @@ export class Host {
     }
   }
 
-  #retryDelay = 250;
+  #retry = new WeakMap<Outbox, { delay: number; at: number }>();
+
+  #markdownSnapshot(delivery: Delivery): MarkdownResult | undefined {
+    const outbox = delivery.outbox;
+    if (!outbox?.markdown?.reference || outbox.status === 'rejected' || !this.#maxMarkdown ||
+        outbox.markdown.byteSize > this.#maxMarkdown || !this.#verifiedMarkdown(delivery, outbox.markdown)) return;
+    return this.#markdownPayload(outbox.markdown.reference.attachmentId);
+  }
+
+  #markdownPayload(attachmentId: string): MarkdownResult {
+    return { state: 'COMPLETED', result: { kind: 'MARKDOWN_ATTACHMENT', body: { attachmentId } } };
+  }
+
+  #verifiedMarkdown(delivery: Delivery, file: MarkdownFile) {
+    if (file.reference && (!opaque(file.reference.attachmentId) || !utc(file.reference.stagedExpiresAt))) return;
+    if (file.byteSize > inlineLimit && delivery.outbox?.digest === markdownResultDigest(file.byteSize, file.contentSha256))
+      return verifiedMarkdownPath(this.root, delivery.input.deliveryId, delivery.runId!, file);
+  }
+
+  async #prepareMarkdown(connection: Connection, delivery: Delivery, file: MarkdownFile, owns: () => boolean) {
+    if (!this.#maxMarkdown) throw new MarkdownDeliveryError('RESULT_ATTACHMENT_UNSUPPORTED');
+    if (file.byteSize > this.#maxMarkdown) throw new MarkdownDeliveryError('RESULT_ATTACHMENT_TOO_LARGE');
+    const path = this.#verifiedMarkdown(delivery, file);
+    if (!path) throw new MarkdownDeliveryError('RESULT_ATTACHMENT_LOCAL_INTEGRITY');
+    if (!file.reference) {
+      const upload = await openAsBlob(path).catch(() => {
+        throw new MarkdownDeliveryError('RESULT_ATTACHMENT_LOCAL_INTEGRITY');
+      });
+      if (!owns()) return;
+      if (upload.size !== file.byteSize) throw new MarkdownDeliveryError('RESULT_ATTACHMENT_LOCAL_INTEGRITY');
+      const reply = await parseJson(await this.#request('markdown',
+        `/api/v2/mock/plugin/runs/${encodeURIComponent(delivery.runId!)}/markdown-result`, {
+          upload, timeout: 65_000, headers: { 'X-AIClaw-Protocol': markdownProtocol,
+            'X-Connection-Epoch': connection.epoch!, 'Content-Type': markdownContentType,
+            'X-Content-SHA256': file.contentSha256 },
+        }), 'markdown');
+      if (!owns()) return;
+      if (!opaque(reply?.attachmentId) || reply.byteSize !== file.byteSize ||
+          reply.contentSha256 !== file.contentSha256 || !utc(reply.stagedExpiresAt))
+        throw new MarkdownDeliveryError('RESULT_ATTACHMENT_ACK_MISMATCH');
+      if (!this.#verifiedMarkdown(delivery, file)) throw new MarkdownDeliveryError('RESULT_ATTACHMENT_LOCAL_INTEGRITY');
+      file.reference = { attachmentId: reply.attachmentId, stagedExpiresAt: reply.stagedExpiresAt };
+      this.#persist();
+    }
+    return this.#markdownPayload(file.reference.attachmentId);
+  }
+
   async #flush(connection: Connection) {
-    const delivery = Object.values(this.#ledger.deliveries).find(item => item.outbox && !item.outbox.status);
+    const now = performance.now();
+    const delivery = Object.values(this.#ledger.deliveries).find(item => item.outbox && !item.outbox.status &&
+      (this.#retry.get(item.outbox)?.at ?? 0) <= now);
     if (!delivery?.outbox) return;
     const outbox = delivery.outbox;
-    this.#sending = true;
+    // A socket owns at most one immutable outbox entry. Its replacement can claim immediately.
+    connection.sending = outbox;
+    const owns = () => this.#isReady(connection) && connection.sending === outbox && delivery.outbox === outbox;
     try {
+      const payload = outbox.markdown ? await this.#prepareMarkdown(connection, delivery, outbox.markdown, owns) : outbox.payload;
+      if (!payload || !owns()) return;
+      const headers = outbox.markdown ? { 'X-AIClaw-Protocol': markdownProtocol } : undefined;
       const reply = await parseJson(await this.#request('result',
         `/api/v2/plugin/runs/${encodeURIComponent(delivery.runId!)}/result`,
-        { body: { connectionEpoch: connection.epoch, ...outbox.payload } }), 'result');
-      if (!this.#isReady(connection)) return;
+        { headers, body: { connectionEpoch: connection.epoch, ...payload } }), 'result');
+      if (!owns()) return;
       if (reply?.runId !== delivery.runId || reply.terminal !== true ||
-          reply.state !== outbox.payload.state || reply.roomId !== delivery.input.roomId ||
+          reply.state !== payload.state || reply.roomId !== delivery.input.roomId ||
           reply.inReplyTo !== delivery.input.message.messageId ||
           (reply.state === 'COMPLETED' && (!opaque(reply.replyMessageId) || !version(reply.replySeq)))) {
         throw new ProtocolError('result', 'Invalid result acknowledgement');
       }
       outbox.status = 'confirmed';
-      this.#retryDelay = 250;
       this.#persist();
     } catch (error) {
-      if (!this.#isReady(connection)) return;
-      this.#authError(error);
-      if (error instanceof HttpError && [400, 403, 404, 409, 410, 422].includes(error.status)) {
+      if (!owns()) return;
+      const rejectedHttp = error instanceof HttpError && [400, 403, 404, 405, 409, 410, 413, 422].includes(error.status);
+      if (error instanceof MarkdownDeliveryError || rejectedHttp || (outbox.markdown && error instanceof ProtocolError)) {
         outbox.status = 'rejected';
-        this.#retryDelay = 250;
+        if (outbox.markdown) {
+          if (error instanceof MarkdownDeliveryError) outbox.reason = error.message;
+          else if (rejectedHttp) outbox.reason = (error.stage === 'markdown' ? 'UPLOAD_HTTP_' : 'RESULT_HTTP_') + error.status;
+          else outbox.reason = 'RESULT_ATTACHMENT_ACK_MISMATCH';
+        }
         this.#persist();
       } else {
-        await delay(this.#retryDelay, undefined, { signal: this.#shutdown.signal }).catch(() => {});
-        this.#retryDelay = Math.min(10_000, this.#retryDelay * 2);
+        this.#authError(error);
+        const backoff = this.#retry.get(outbox)?.delay ?? 250;
+        const retryAfter = error instanceof HttpError && error.status === 429 && /^\d+$/.test(error.retryAfter ?? '')
+          ? Number(error.retryAfter) * 1000 : 0;
+        this.#retry.set(outbox, { delay: Math.min(10_000, backoff * 2), at: performance.now() + Math.max(backoff, retryAfter) });
       }
-    } finally { this.#sending = false; }
+    } finally { delete connection.sending; }
   }
 
   readonly #busy = new Set<string>();
@@ -560,6 +642,23 @@ export class Host {
 
   #settle(delivery: Delivery, session: SessionLock | undefined, payload: Result) {
     this.#recordResult(delivery, session, payload);
+    this.#persist();
+  }
+
+  #recordMarkdown(delivery: Delivery, session: SessionLock, text: string) {
+    const bytes = Buffer.from(text);
+    const { length: byteSize } = bytes;
+    const contentSha256 = sha(bytes);
+    const path = join(this.root, markdownFilename(delivery.input.deliveryId, delivery.runId!));
+    try { saveBytes(path, bytes, 0o400); }
+    catch {
+      const error = new ProtocolError('ledger', 'Markdown file write failed');
+      this.#fatal(error);
+      throw error;
+    }
+    delivery.outbox = { markdown: { byteSize, contentSha256 }, digest: markdownResultDigest(byteSize, contentSha256) };
+    delivery.phase = 'settled';
+    if (session.slot === delivery.runId) delete session.slot;
     this.#persist();
   }
 
@@ -660,14 +759,15 @@ export class Host {
           const { end } = reply;
           if (end.kind === 'completed') {
             const text = markdown(end.text);
-            if (Buffer.byteLength(text) > this.#maxText) {
+            const byteSize = Buffer.byteLength(text);
+            if (byteSize > inlineLimit) {
+              this.#recordMarkdown(delivery, session, text);
+            } else if (byteSize > this.#maxText) {
               delivery.retainedMarkdown = text;
               delivery.phase = 'settled';
               delete session.slot;
               this.#persist();
-              return;
-            }
-            this.#settle(delivery, session, { state: 'COMPLETED', result: { kind: 'TEXT', body: { text } } });
+            } else this.#settle(delivery, session, { state: 'COMPLETED', result: { kind: 'TEXT', body: { text } } });
           } else if (end.kind === 'aborted') this.#settle(delivery, session, { state: 'CANCELLED' });
           else if (end.kind === 'no_reply') this.#settle(delivery, session, { state: 'NO_REPLY' });
           else this.#settle(delivery, session, { state: 'FAILED', failureCode: 'ADAPTER_FAILED' });

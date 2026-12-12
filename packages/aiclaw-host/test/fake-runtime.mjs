@@ -19,6 +19,7 @@ const scripted = scriptedRuntime({
     if (input === 'hold') {
       while (!existsSync(join(options.cwd, 'release'))) await delay(20);
     }
+    if (input === 'scripted-result') return say(JSON.parse(readFileSync(join(options.cwd, 'result.json'), 'utf8')));
     if (input === 'unknown') return exit();
     if (input === 'inline-max' || input === 'inline-over') {
       say('猫'.repeat(87381) + (input === 'inline-max' ? '\r\n' : 'x\r\n'));

@@ -1,6 +1,6 @@
 # AIClaw 插件/mock Markdown 结果附件 v1
 
-插件维护此版本，供本轮独立回环 mock 对接和验收。登录、投递、执行许可、输入附件、INLINE 和其他终态继续走[冻结 03 的 V2 基线](aiclaw-server-v2-design.md)。附件扩展采用 [#142](https://github.com/hua0424/aichat-plugins/pull/142) 的单步整件上传；[#545](https://github.com/huaaichat/aichatoverview/issues/545) 的分段、偏移和封存只供将来的差异比较。双适配器与 Host 实施见 [#552](https://github.com/huaaichat/aichatoverview/issues/552)，可先验收 INLINE。插件侧按本页固定版本交付，跨端映射在后端重构完成后协商。
+插件维护此版本，供本轮独立回环 mock 对接和验收。登录、投递、执行许可、输入附件、INLINE 和其他终态继续走[冻结 03 的 V2 基线](aiclaw-server-v2-design.md)。附件扩展采用 [#142](https://github.com/hua0424/aichat-plugins/pull/142) 的单步整件上传；[#545](https://github.com/huaaichat/aichatoverview/issues/545) 的分段、偏移和封存只供将来的差异比较。双适配器与 Host 实施见 [#552](https://github.com/huaaichat/aichatoverview/issues/552)，长终稿的回环实测见 [#554 验收记录](aiclaw-host-markdown-acceptance.md)。插件侧按本页固定版本交付，跨端映射在后端重构完成后协商。
 
 ## 版本与编码
 
@@ -8,6 +8,8 @@
 - Host 将每个 CRLF 替换成 LF，拒绝剩余单独 CR、开头 U+FEFF 和无法严格编码成 UTF-8 的输入。保留其他码点、空格及末尾换行；无需 Unicode 归一化。上传端只接受这样生成的规范字节，收到非法 UTF-8、BOM 或任意 CR 直接拒绝。长度按正文字节计，与 JSON 转义或字符数无关。
 - `byteSize <= 262144` 使用冻结的 `{kind:"TEXT",body:{text}}`；`byteSize >= 262145` 且在声明上限内使用完整的 Markdown 附件。超过单件限额记录本机 `RESULT_ATTACHMENT_TOO_LARGE` 并保留完整终稿，停止该次投递，零成功回复、零 seq 增量。
 - `contentSha256 = lowerhex(SHA256(bytes))`。INLINE 的 `resultDigest = lowerhex(SHA256(UTF8("COMPLETED\n") || bytes))`。附件的 `resultDigest = lowerhex(SHA256(UTF8("COMPLETED\nMARKDOWN_ATTACHMENT\n" + decimal(byteSize) + "\n" + contentSha256)))`。十进制用 ASCII 无前导零，哈希用 64 位小写十六进制，附件摘要前像无末尾换行。`||` 表示字节拼接。凭据、代次、引用 ID 和请求 ID 均不进入摘要。其他终态继续按冻结公式计算。
+
+Host 本机约定为实例配置 `mockMarkdownResult: true` 且 origin 使用回环 IP 字面量。未开启或能力不匹配时记录 `RESULT_ATTACHMENT_UNSUPPORTED`。本机文件缺失或校验失败时记录 `RESULT_ATTACHMENT_LOCAL_INTEGRITY`。mock 通过测试接口为特定房间及成员代次签发真人 Bearer。上述选项、诊断及测试接口只供插件/mock 使用。
 
 ## 上传与认证
 

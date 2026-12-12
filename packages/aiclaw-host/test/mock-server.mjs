@@ -5,6 +5,8 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 
+import { markdownStore, protocol, visible } from './markdown-store.mjs';
+
 const MAX_TEXT = 262144;
 const sha = data => createHash('sha256').update(data).digest('hex');
 const encode = (type, payload, requestId) => JSON.stringify({ v: 2, type, requestId, payload });
@@ -20,7 +22,7 @@ async function json(req) {
   return JSON.parse(Buffer.concat(chunks).toString());
 }
 
-export async function createMock({ now = Date.now } = {}) {
+export async function createMock({ now = Date.now, root, port = 0, limits } = {}) {
   const instances = new Map();
   const tokens = new Map();
   const tickets = new Map();
@@ -35,6 +37,17 @@ export async function createMock({ now = Date.now } = {}) {
   const frames = [];
   const faults = { dropAck: 0, dropReceipt: 0, dropResult: 0, dropAttachment: 0, wrongReady: false, wrongProfile: false };
   const rpc = new Map();
+  const store = markdownStore({ root, now, limits, runs, faults });
+  for (const record of runs.values()) {
+    deliveries.set(record.input.deliveryId, record);
+    counters.grants++;
+    const pointer = record.final?.pointer;
+    if (pointer?.replySeq) {
+      counters.replies++;
+      const seq = BigInt(pointer.replySeq);
+      if ((rooms.get(pointer.roomId) ?? 0n) < seq) rooms.set(pointer.roomId, seq);
+    }
+  }
 
   function addInstance(id, secret, configVersion = '1') {
     instances.set(id, { id, secret, configVersion, active: true, revision: 1 });
@@ -50,7 +63,8 @@ export async function createMock({ now = Date.now } = {}) {
     }
   }
   const send = (connection, type, payload, requestId) => connection.ws.send(encode(type, payload, requestId));
-  const authorized = (record, id) => record?.input.targetAiclawId === id && !record.revoked && instances.get(id)?.active;
+  const authorized = (record, id) => record?.input.targetAiclawId === id && visible(record) && instances.get(id)?.active &&
+    deliveries.get(record.input.deliveryId) === record;
   function trigger({ id = 'a', deliveryId, roomId = 'room', text = 'hello', configVersion = '1',
     deadline = now() + 60_000, media, kind = 'IMAGE' }) {
     const connection = sockets.get(id);
@@ -70,16 +84,25 @@ export async function createMock({ now = Date.now } = {}) {
       message: { messageId: `message-${deliveryId}`, seq: '9007199254740993', senderType: 'HUMAN', senderId: 'human',
         kind: media ? kind : 'TEXT', body: attachment ?? { text }, mentions: [], committedAt: time },
     };
-    const record = { input, deadline, media, attachment, revoked: false };
+    const record = { input, deadline, media, attachment, revoked: false, memberEpoch: 1, originalMemberEpoch: 1 };
     deliveries.set(deliveryId, record);
     send(connection, 'aiclaw.trigger', input);
     return record;
   }
 
-  function settle(record, payload) {
+  function settle(record, payload, enabled) {
+    const markdown = payload.result?.kind === 'MARKDOWN_ATTACHMENT';
+    if (payload.result && payload.state !== 'COMPLETED') return [400, 'INVALID_ARGUMENT'];
+    store.collect();
     const { state, result, failureCode } = payload;
     let body = '';
-    if (state === 'COMPLETED') {
+    if (markdown) {
+      if (!enabled || state !== 'COMPLETED' || Object.keys(payload).length !== 2 ||
+          Object.keys(result).length !== 2 || typeof result.body?.attachmentId !== 'string' ||
+          !result.body.attachmentId || Object.keys(result.body).length !== 1) return [400, 'INVALID_ARGUMENT'];
+      if (record.file?.attachmentId !== result.body.attachmentId) return [404, 'ATTACHMENT_NOT_FOUND'];
+      body = ['MARKDOWN_ATTACHMENT', record.file.byteSize, record.file.contentSha256].join('\n');
+    } else if (state === 'COMPLETED') {
       if (result?.kind !== 'TEXT' || typeof result.body?.text !== 'string') return [400, 'INVALID_ARGUMENT'];
       body = result.body.text;
       if (Buffer.byteLength(body) > MAX_TEXT || body.includes('\r') || body.startsWith('\uFEFF') ||
@@ -89,22 +112,40 @@ export async function createMock({ now = Date.now } = {}) {
       body = failureCode;
     } else if (state !== 'CANCELLED' && state !== 'NO_REPLY') return [400, 'INVALID_ARGUMENT'];
     const digest = sha(state + '\n' + body);
-    if (record.final) return record.final.digest === digest ? [200, record.final.pointer] : [409, 'RUN_RESULT_CONFLICT'];
+    if (record.final) return record.final.digest === digest && markdown === Boolean(record.event)
+      ? [200, record.final.pointer] : [409, 'RUN_RESULT_CONFLICT'];
+    if (markdown && (record.cleaned || store.expired(record))) return [410, 'ATTACHMENT_EXPIRED'];
+    if (markdown && !store.available(record.file)) return [503, 'ATTACHMENT_UNAVAILABLE'];
     const { roomId, message } = record.input;
     const pointer = { runId: record.runId, state, roomId, inReplyTo: message.messageId, terminal: true };
     if (state === 'COMPLETED') {
       const seq = (rooms.get(roomId) ?? 0n) + 1n;
-      rooms.set(roomId, seq);
       pointer.replySeq = String(seq);
-      pointer.replyMessageId = 'reply-' + ++counters.replies;
+      pointer.replyMessageId = 'reply-' + (counters.replies + 1);
     }
-    record.final = { digest, pointer, text: body };
+    const final = { digest, pointer, ...(markdown ? {} : { text: body }) };
+    try { store.commit(record, { final, ...(markdown ? { event: store.event(record, pointer) } : {}) }); }
+    catch { return [503, 'ATTACHMENT_UNAVAILABLE']; }
+    if (pointer.replySeq) {
+      rooms.set(roomId, BigInt(pointer.replySeq));
+      counters.replies++;
+    }
     return [200, pointer];
   }
 
   const server = createServer(async (req, res) => {
     const requestId = randomUUID();
     const reply = (status, data) => {
+      if (status === 429) res.setHeader('Retry-After', '1');
+      // Let the HTTP parser discard rejected uploads. Resetting a socket mid-write
+      // can hide a 429 (including Retry-After) behind a client-side transport error.
+      if (!req.complete) {
+        req.resume();
+        if (status === 408 || status === 413) {
+          res.setHeader('Connection', 'close');
+          res.once('finish', () => req.destroy());
+        }
+      }
       res.writeHead(status, { 'Content-Type': 'application/json', 'X-Request-Id': requestId });
       res.end(JSON.stringify(status >= 400 ? { requestId, error: { code: data, message: data } } : data));
     };
@@ -117,13 +158,30 @@ export async function createMock({ now = Date.now } = {}) {
         if (!instance?.active || instance.secret !== instanceSecret) return reply(401, 'UNAUTHORIZED');
         const accessToken = randomUUID();
         const expiry = now() + 24 * 3600_000;
-        tokens.set(accessToken, { id: aiclawId, revision: instance.revision, expiry });
-        return reply(200, { aiclawId, accessToken, expiresAt: new Date(expiry).toISOString(), capabilities: { maxTextBytes: MAX_TEXT } });
+        const markdownResult = Object.hasOwn(faults, 'capability') ? faults.capability :
+          { protocol, maxAttachmentBytes: store.config.maxAttachmentBytes };
+        tokens.set(accessToken, { id: aiclawId, revision: instance.revision, expiry, markdownResult });
+        return reply(200, { aiclawId, accessToken, expiresAt: new Date(expiry).toISOString(), capabilities: { maxTextBytes: MAX_TEXT, markdownResult } });
       }
+      const download = /^\/api\/v2\/mock\/messages\/([^/]+)\/attachments\/([^/]+)\/content$/.exec(url.pathname);
+      if (download) return await store.download(req, res, decodeURIComponent(download[1]), decodeURIComponent(download[2]), reply);
       const token = tokens.get(req.headers.authorization?.slice(7));
       const instance = instances.get(token?.id);
-      if (!req.headers.authorization?.startsWith('Bearer ') || !instance?.active || token.revision !== instance.revision ||
-          token.expiry <= now()) return reply(401, 'UNAUTHORIZED');
+      const validToken = () => req.headers.authorization?.startsWith('Bearer ') && instance?.active &&
+        token.revision === instance.revision && token.expiry > now();
+      if (!validToken()) return reply(401, 'UNAUTHORIZED');
+      function authorize(record, epoch) {
+        if (!validToken()) return [401, 'UNAUTHORIZED'];
+        const socket = sockets.get(instance.id);
+        if (!authorized(record, instance.id) || socket?.ws.readyState !== WebSocket.OPEN || socket.epoch !== epoch)
+          return [404, 'RUN_NOT_FOUND'];
+      }
+      const upload = /^\/api\/v2\/mock\/plugin\/runs\/([^/]+)\/markdown-result$/.exec(url.pathname);
+      if (upload) {
+        if (token.markdownResult?.protocol !== protocol) return reply(400, 'INVALID_ARGUMENT');
+        const record = runs.get(decodeURIComponent(upload[1]));
+        return await store.upload(req, res, record, () => authorize(record, req.headers['x-connection-epoch']), reply);
+      }
       if (req.method === 'GET' && url.pathname === '/api/v2/plugin/profile') {
         counters.profiles++;
         if (faults.profile401 > 0) { faults.profile401--; return reply(401, 'UNAUTHORIZED'); }
@@ -150,12 +208,16 @@ export async function createMock({ now = Date.now } = {}) {
         const attempt = { runId: record?.runId, connectionEpoch, payload };
         resultAttempts.push(attempt);
         await faults.beforeResult?.(attempt);
-        if (!authorized(record, instance.id) || body.connectionEpoch !== sockets.get(instance.id)?.epoch) {
-          attempt.status = 404;
-          return reply(404, 'RUN_NOT_FOUND');
+        const denial = authorize(record, connectionEpoch);
+        if (denial) {
+          attempt.status = denial[0];
+          return reply(...denial);
         }
         counters.resultPosts++;
-        const [status, data] = settle(record, body);
+        const [status, data] = settle(record, payload, token.markdownResult?.protocol === protocol &&
+          req.headers['x-aiclaw-protocol'] === protocol &&
+          req.headersDistinct.authorization.length === 1 && req.headers['content-type'] === 'application/json');
+        await faults.afterResult?.(attempt);
         attempt.status = status;
         if (status === 200 && faults.dropResult > 0) { faults.dropResult--; return res.destroy(); }
         return reply(status, data);
@@ -237,7 +299,8 @@ export async function createMock({ now = Date.now } = {}) {
           send(old, 'ws.reconnect', { reason: 'CONNECTION_REPLACED', retryAfterMs: 0 });
           old.ws.close();
         }
-        connection = { id, ws, epoch: 'epoch-' + ++counters.connections };
+        counters.connections++;
+        connection = { id, ws, epoch: randomUUID(), token: ticket.token };
         sockets.set(id, connection);
         return send(connection, 'ws.ready', { actorId: faults.wrongReady ? 'bad-ready-private-value' : id,
           actorType: 'AICLAW', connectionEpoch: connection.epoch, serverTime: new Date(now()).toISOString(), heartbeatIntervalMs: 25000 });
@@ -252,6 +315,7 @@ export async function createMock({ now = Date.now } = {}) {
           if (authorized(record, connection.id) && !record.runId && connection.epoch === record.input.connectionEpoch &&
               payload.connectionEpoch === connection.epoch && now() <= record.deadline) {
             record.runId = `run-${++counters.grants}`;
+            store.commit(record);
             runs.set(record.runId, record);
           }
           if (faults.dropReceipt > 0) { faults.dropReceipt--; return; }
@@ -271,11 +335,22 @@ export async function createMock({ now = Date.now } = {}) {
       }
     });
   });
-  server.listen(0, '127.0.0.1');
+  server.listen(port, '127.0.0.1');
   await once(server, 'listening');
   return {
     origin: `http://127.0.0.1:${server.address().port}`, instances, sockets, deliveries, counters, frames, faults, attachmentReads, resultAttempts,
-    addInstance, revoke, trigger,
+    addInstance, revoke, trigger, store,
+    async refresh(id, runId) {
+      const connection = sockets.get(id);
+      if (!authorized(runs.get(runId), id) || connection?.ws.readyState !== WebSocket.OPEN)
+        return [404, 'RUN_NOT_FOUND'];
+      const { terminal, runId: returned, ...payload } = await this.query(id, 'run.query', { runId });
+      const record = runs.get(runId);
+      if (sockets.get(id) !== connection || connection.ws.readyState !== WebSocket.OPEN ||
+          !authorized(record, id) || returned !== runId) return [404, 'RUN_NOT_FOUND'];
+      if (!terminal) return [200, { runId, ...payload, terminal }];
+      return settle(record, payload, connection.token.markdownResult?.protocol === protocol);
+    },
     disconnect(id) { sockets.get(id)?.ws.terminate(); },
     send(id, type, payload, requestId) { send(sockets.get(id), type, payload, requestId); },
     query(id, type, payload) {
@@ -294,6 +369,7 @@ export async function createMock({ now = Date.now } = {}) {
       for (const ws of wss.clients) ws.terminate();
       wss.close();
       await new Promise(resolve => server.close(resolve));
+      store.close();
     },
   };
 }
