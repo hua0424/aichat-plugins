@@ -1,0 +1,196 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { exact } from './history-rpc.mjs';
+
+export const channelProtocol = 'aiclaw.mock.channels.v1';
+const alias = value => typeof value === 'string' && /^[a-z][a-z0-9._-]{0,63}$/.test(value);
+const version = value => typeof value === 'string' && /^[1-9]\d{0,63}$/.test(value);
+const members = list => Array.isArray(list) && list.length > 0 && list.length <= 64 &&
+  list.every(alias) && new Set(list).size === list.length;
+const uuid = value => typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value);
+const choice = value => exact(value, ['runtime', 'model', 'directory']) && Object.values(value).every(alias);
+const scope = ['roomId', 'channelId', 'action'];
+
+export function validCommand(input) {
+  if (!alias(input?.roomId) || !alias(input.channelId)) return false;
+  if (input.action === 'read') return exact(input, scope);
+  if (!alias(input.commandId)) return false;
+  if (input.action === 'create') return exact(input, [...scope, 'commandId', 'members']) &&
+    input.channelId !== 'main' && members(input.members);
+  const keys = [...scope, 'commandId', 'generation', 'revision'];
+  if (!version(input.generation) || !version(input.revision)) return false;
+  if (input.action === 'configure') return exact(input, [...keys, 'resources']) && choice(input.resources);
+  if (input.action === 'reset') return exact(input, keys);
+  return input.action === 'message' && exact(input, [...keys, 'text']) && typeof input.text === 'string' &&
+    input.text.isWellFormed() && Buffer.byteLength(input.text) <= 262144;
+}
+
+export function validResult(result, action, operationId, channelId) {
+  if (exact(result, ['error'])) return ['STALE_CHANNEL', 'RUN_BUSY', 'SESSION_LOCKED', 'INVALID_SELECTION',
+    'CONFIGURATION_REQUIRED', 'REQUEST_CONFLICT', 'INVALID_ARGUMENT', 'UNKNOWN_REQUEST'].includes(result.error);
+  if (action === 'message') return result?.deliveryId === operationId && uuid(operationId) && uuid(result.sessionRef) &&
+    (exact(result, ['deliveryId', 'sessionRef']) ||
+      (exact(result, ['deliveryId', 'sessionRef', 'warning']) && result.warning === 'SHARED_DIRECTORY'));
+  if (!exact(result, ['state'])) return false;
+  const s = result.state;
+  const keys = ['channelId', 'generation', 'revision', 'locked'];
+  if (s?.channelId !== channelId || !version(s.generation) || !version(s.revision) || typeof s.locked !== 'boolean')
+    return false;
+  return exact(s, keys) ? !s.locked && action !== 'configure' :
+    action !== 'reset' && exact(s, [...keys, 'resources', 'sessionRef']) && choice(s.resources) && uuid(s.sessionRef);
+}
+
+// Membership and message durability belong to the mock. Host alone serializes
+// configuration, admission and reset. A retry can only look up its original decision.
+export function channelApi({ auth, root, instances, sockets, deliveries, current, json, send, trigger, faults, validResources, store, previews }) {
+  const users = new Map(Object.entries(auth.users).map(([id, token]) => ['Bearer ' + token, id]));
+  if (users.size !== Object.keys(auth.users).length || ![...users.values()].every(alias)) throw Error('Invalid users');
+  const db = new DatabaseSync(join(root, 'channels.sqlite'));
+  db.exec('CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY, data TEXT NOT NULL)');
+  const put = db.prepare('INSERT INTO commands VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data');
+  const commands = new Map(db.prepare('SELECT * FROM commands ORDER BY rowid').all().map(row => [row.id, JSON.parse(row.data)]));
+  const channels = new Map();
+  const pending = new Map();
+  const key = (id, room, channel) => JSON.stringify([id, room, channel]);
+  for (const row of commands.values()) {
+    if (row.members) channels.set(row.key, row.members);
+    if (row.record && !deliveries.has(row.operationId)) deliveries.set(row.operationId, row.record);
+  }
+  function roomFor(id, roomId) {
+    return auth.rooms.find(r => r.id === id && r.roomId === roomId &&
+      ((r.kind === 'private' && r.members.length === 1) || (r.kind === 'group' && r.admitted === true)));
+  }
+  function participants(id, roomId, channelId) {
+    const room = roomFor(id, roomId);
+    if (!room) return [];
+    return channelId === 'main' ? room.members :
+      (channels.get(key(id, roomId, channelId)) ?? []).filter(user => room.members.includes(user));
+  }
+  function member(record, user) {
+    const { targetAiclawId, roomId, channel } = record.input;
+    return channel && participants(targetAiclawId, roomId, channel.channelId).includes(user);
+  }
+  function reader(id, roomId, channelId, token) {
+    const actor = users.get('Bearer ' + token);
+    if (!participants(id, roomId, channelId).includes(actor)) throw Error('Not a channel member');
+    return store.reader(roomId, 1, { id, channelId, allowed: record => member(record, actor) });
+  }
+  function request(connection, payload) {
+    const requestId = randomUUID();
+    return new Promise(resolve => {
+      function finish(value) {
+        clearTimeout(timer);
+        pending.delete(requestId);
+        connection.ws.off('close', close);
+        resolve(value);
+      }
+      const close = () => finish();
+      const timer = setTimeout(close, 3000);
+      connection.ws.once('close', close);
+      pending.set(requestId, { connection, finish, payload });
+      send(connection, 'mock.channel.request', payload, requestId);
+    });
+  }
+  function receive(connection, frame) {
+    const call = pending.get(frame.requestId);
+    if (!call || call.connection !== connection) return false;
+    const { payload, finish } = call;
+    const response = frame.payload;
+    const fields = ['protocol', 'connectionEpoch', 'aiclawId', 'operationId'];
+    if (frame.type !== 'mock.channel.response' || !exact(response, [...fields, 'result']) ||
+        !fields.every(k => response[k] === payload[k])) finish();
+    else {
+      const record = deliveries.get(payload.operationId);
+      if (record && validResult(response.result, 'message', payload.operationId, payload.channel.channelId) &&
+          !response.result.error) record.sessionRef = response.result.sessionRef;
+      if (payload.action === 'reset' && response.result?.state) {
+        for (const old of deliveries.values()) {
+          const { targetAiclawId, roomId, channel } = old.input;
+          if (targetAiclawId === payload.aiclawId && roomId === payload.roomId &&
+              channel?.channelId === payload.channel.channelId && channel.generation === payload.channel.generation)
+            previews.release(old, true);
+        }
+      }
+      if (faults.dropChannelResponse > 0) { faults.dropChannelResponse--; finish(); }
+      else finish(response.result);
+    }
+    return true;
+  }
+
+  async function handle(req, res, id, reply) {
+    res.setHeader('Cache-Control', 'private, no-store');
+    const actor = req.headersDistinct.authorization?.length === 1 && users.get(req.headers.authorization);
+    if (!actor) return reply(401, 'UNAUTHORIZED');
+    if (req.method !== 'POST' || req.headers['content-type'] !== 'application/json' ||
+        req.headersDistinct['x-aiclaw-channels']?.length !== 1 || req.headers['x-aiclaw-channels'] !== channelProtocol)
+      return reply(400, 'INVALID_PROTOCOL');
+    const input = await json(req, 300000);
+    if (!validCommand(input)) return reply(400, 'INVALID_ARGUMENT');
+    const { roomId, channelId, commandId, action, generation = '1', revision = '1' } = input;
+    const entry = instances.get(id);
+    const room = roomFor(id, roomId);
+    const group = key(id, roomId, channelId);
+    const permitted = () => roomFor(id, roomId)?.members.includes(actor) &&
+      (action === 'create' || participants(id, roomId, channelId).includes(actor));
+    if (!entry?.active || !entry.managed || !permitted()) return reply(404, 'CHANNEL_NOT_FOUND');
+    const command = JSON.stringify([id, actor, commandId]);
+    const digest = createHash('sha256').update(JSON.stringify(input)).digest('hex');
+    const previous = commands.get(command);
+    if (previous && previous.digest !== digest) return reply(409, 'REQUEST_CONFLICT');
+    const row = previous ?? { key: group, digest, operationId: randomUUID() };
+    const save = () => {
+      put.run(command, JSON.stringify(row));
+      commands.set(command, row);
+    };
+    const respond = () => reply(row.status, row.body);
+    if (row.status) return respond();
+    if (action === 'create') {
+      if (channels.has(group)) return reply(409, 'CHANNEL_EXISTS');
+      if (!input.members.includes(actor) || !input.members.every(user => room.members.includes(user)))
+        return reply(403, 'INVALID_MEMBERS');
+      row.members = input.members;
+      row.status = 201;
+      row.body = { channelId, members: row.members };
+      save();
+      channels.set(group, row.members);
+      return respond();
+    }
+    if (action === 'configure' && !validResources(input.resources, entry.policy)) return reply(400, 'INVALID_SELECTION');
+    const connection = sockets.get(id);
+    if (!current(connection) || connection.token.channels !== channelProtocol) return reply(503, 'CHANNELS_OFFLINE');
+    if (pending.size >= 64) return reply(429, 'BUSY');
+    const { operationId } = row;
+    const channel = { channelId, generation, revision };
+    if (action === 'message' && !previous) {
+      row.record = trigger({ id, roomId, channel, user: actor, text: input.text, deliveryId: operationId,
+        configVersion: entry.configVersion });
+    }
+    if (!previous && action !== 'read') save();
+    const result = await request(connection, { protocol: channelProtocol, connectionEpoch: connection.epoch,
+      aiclawId: id, operationId, roomId, action: previous ? 'lookup' : action, channel,
+      ...(!previous && action === 'configure' && { resources: input.resources }),
+      ...(!previous && row.record && { trigger: row.record.input }) });
+    if (!permitted()) return reply(404, 'CHANNEL_NOT_FOUND');
+    if (!current(connection)) return reply(503, 'CHANNELS_OFFLINE');
+    if (!validResult(result, action, operationId, channelId)) return reply(502, 'CHANNEL_RESPONSE_MISSING');
+    if (result.error === 'UNKNOWN_REQUEST') return reply(409, result.error);
+    if (action === 'read') {
+      const messages = [];
+      for (const item of commands.values()) {
+        if (item.key !== group || !item.record || !(item.status === 202 || item.body === 'RUN_BUSY')) continue;
+        const record = deliveries.get(item.operationId);
+        const { message, channel } = record.input;
+        messages.push({ messageId: message.messageId, generation: channel.generation, senderId: message.senderId,
+          text: message.body.text, ...(item.body === 'RUN_BUSY' ? { unread: true, executed: false, reason: item.body } :
+            { runId: record.runId, final: record.final?.pointer, warning: item.body.warning }) });
+      }
+      return reply(200, { ...result, members: participants(id, roomId, channelId), messages });
+    }
+    row.status = result.error ? 409 : action === 'message' ? 202 : 200;
+    row.body = result.error ?? result;
+    save();
+    return respond();
+  }
+  return { handle, receive, member, reader, close: () => db.close() };
+}

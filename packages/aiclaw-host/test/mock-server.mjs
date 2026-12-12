@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 
 import { markdownStore, protocol, visible } from './markdown-store.mjs';
-import { managementApi, managementProtocol } from './management.mjs';
+import { channelApi, channelProtocol } from './channels.mjs';
+import { managementApi, managementProtocol, validResources } from './management.mjs';
 import { questionProtocol, questionRpc } from './question-rpc.mjs';
 import { previewProtocol, previewStore } from './preview-store.mjs';
 
@@ -25,7 +26,7 @@ async function json(req, limit = 2 * 1024 * 1024) {
   return JSON.parse(Buffer.concat(chunks).toString());
 }
 
-export async function createMock({ now = Date.now, root, port = 0, limits, streaming = false, questions = false, management, onGrant } = {}) {
+export async function createMock({ now = Date.now, root, port = 0, limits, streaming = false, questions = false, management, channels, onGrant } = {}) {
   const instances = new Map();
   const tokens = new Map();
   const tickets = new Map();
@@ -69,11 +70,14 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
   }
   const send = (connection, type, payload, requestId) => connection.ws.send(encode(type, payload, requestId));
   const authorized = (record, id) => record && record.input.targetAiclawId === id && visible(record) && instances.get(id)?.active &&
-    deliveries.get(record.input.deliveryId) === record;
+    deliveries.get(record.input.deliveryId) === record &&
+    (!record.input.channel || (record.sessionRef && channelService?.member(record, record.input.triggerUserId)));
   const interactions = questions && questionRpc({ runs, sockets, authorized, instances, now, send, json, faults });
   const admin = management && managementApi({ auth: management, root, instances, sockets, runs, faults,
     now, send, json, trigger });
-  function trigger({ resources = {}, id = 'a', deliveryId, roomId = 'room', text = 'hello', configVersion = '1',
+  const channelService = channels && admin && channelApi({ auth: channels, root, instances, sockets, deliveries,
+    current: admin.current, json, send, trigger, faults, validResources, store, previews });
+  function trigger({ channel, user = 'human', resources = {}, id = 'a', deliveryId, roomId = 'room', text = 'hello', configVersion = '1',
     deadline = now() + 60_000, media, kind = 'IMAGE' }) {
     const connection = sockets.get(id);
     if (!connection || connection.ws.readyState !== WebSocket.OPEN) throw Error('missing connection');
@@ -87,15 +91,15 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       contentType: media.mime ?? 'image/png', byteSize: media.bytes.length, sha256: media.hash ?? sha(media.bytes),
       expiresAt: new Date(now() + 72 * 3600_000).toISOString() };
     const input = {
-      ...(connection.token.management && { protocol: managementProtocol, resources }),
-      deliveryId, roomId, targetAiclawId: id, connectionEpoch: connection.epoch, triggerUserId: 'human',
+      ...(channel ? { channel } : connection.token.management && { protocol: managementProtocol, resources }),
+      deliveryId, roomId, targetAiclawId: id, connectionEpoch: connection.epoch, triggerUserId: user,
       configVersion, handoverDeadline: new Date(deadline).toISOString(),
-      message: { messageId: `message-${deliveryId}`, seq: '9007199254740993', senderType: 'HUMAN', senderId: 'human',
+      message: { messageId: `message-${deliveryId}`, seq: '9007199254740993', senderType: 'HUMAN', senderId: user,
         kind: media ? kind : 'TEXT', body: attachment ?? { text }, mentions: [], committedAt: time },
     };
     const record = { input, deadline, media, attachment, revoked: false, memberEpoch: 1, originalMemberEpoch: 1 };
     deliveries.set(deliveryId, record);
-    send(connection, 'aiclaw.trigger', input);
+    if (!channel) send(connection, 'aiclaw.trigger', input);
     return record;
   }
 
@@ -161,6 +165,8 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
     };
     try {
       const url = new URL(req.url, 'http://mock');
+      const channelPath = /^\/api\/v2\/mock\/channels\/([^/]+)$/.exec(url.pathname);
+      if (channelService && channelPath) return await channelService.handle(req, res, channelPath[1], reply);
       if (admin && (url.pathname.startsWith('/api/v2/mock/management/') || url.pathname.startsWith('/api/v2/aiclaw/')))
         return await admin.handle(req, res, url, reply);
       if (req.method === 'POST' && url.pathname === '/api/v2/plugin/session') {
@@ -170,6 +176,8 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
         if (!instance?.active || instance.secret !== instanceSecret) return reply(401, 'UNAUTHORIZED');
         const managed = instance.managed && req.headers['x-aiclaw-management'] === managementProtocol;
         if (instance.managed && !managed) return reply(400, 'INVALID_PROTOCOL');
+        const selected = managed && channelService && req.headers['x-aiclaw-channels'] === channelProtocol;
+        if (managed && Boolean(channelService) !== Boolean(selected)) return reply(400, 'INVALID_PROTOCOL');
         const accessToken = randomUUID();
         const expiry = now() + 24 * 3600_000;
         const markdownResult = Object.hasOwn(faults, 'capability') ? faults.capability :
@@ -178,9 +186,10 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
           ? (Object.hasOwn(faults, 'previewCapability') ? faults.previewCapability : { protocol: previewProtocol }) : undefined;
         const negotiated = questions && req.headers['x-aiclaw-questions'] === questionProtocol
           ? { protocol: faults.questionProtocol ?? questionProtocol } : undefined;
-        tokens.set(accessToken, { management: managed && managementProtocol, id: aiclawId, revision: instance.revision, expiry, markdownResult, runPreview, questions: negotiated });
+        tokens.set(accessToken, { channels: selected && channelProtocol, management: managed && managementProtocol, id: aiclawId, revision: instance.revision, expiry, markdownResult, runPreview, questions: negotiated });
         return reply(200, { aiclawId, accessToken, expiresAt: new Date(expiry).toISOString(),
-          capabilities: { management: managed ? { protocol: faults.loginManagementProtocol ?? managementProtocol } : undefined,
+          capabilities: { channels: selected ? { protocol: faults.channelProtocol ?? channelProtocol } : undefined,
+            management: managed ? { protocol: faults.loginManagementProtocol ?? managementProtocol } : undefined,
             maxTextBytes: MAX_TEXT, markdownResult, runPreview, questions: negotiated } });
       }
       const download = /^\/api\/v2\/mock\/messages\/([^/]+)\/attachments\/([^/]+)\/content$/.exec(url.pathname);
@@ -201,7 +210,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
           if (record) previews.release(record, true);
           return reply(404, 'RUN_NOT_FOUND');
         }
-        if (human.roomId !== record.input.roomId || human.memberEpoch !== record.memberEpoch) return reply(404, 'RUN_NOT_FOUND');
+        if (!store.inScope(human, record) || human.roomId !== record.input.roomId || human.memberEpoch !== record.memberEpoch) return reply(404, 'RUN_NOT_FOUND');
         return reply(200, previews.read(record));
       }
       const token = tokens.get(req.headers.authorization?.slice(7));
@@ -353,6 +362,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       if (sockets.get(connection.id) !== connection || !instances.get(connection.id)?.active) return;
       if (connection.token.management && (connection.token.revision !== instances.get(connection.id).revision ||
           connection.token.expiry <= now())) return;
+      if (channelService?.receive(connection, data)) return;
       if (admin?.receive(connection, data, raw.length)) return;
       if (interactions && type === 'mock.questions.response') return interactions.receive(connection, requestId, payload);
       if (type === 'mock.preview.update' || type === 'mock.preview.fence') {
@@ -407,7 +417,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
   await once(server, 'listening');
   return {
     origin: `http://127.0.0.1:${server.address().port}`, instances, sockets, deliveries, counters, frames, faults, attachmentReads, resultAttempts,
-    addInstance, revoke, trigger, store, previews, interactions,
+    addInstance, revoke, trigger, store, previews, interactions, channelReader: channelService?.reader,
     async refresh(id, runId) {
       const connection = sockets.get(id);
       if (!authorized(runs.get(runId), id) || connection?.ws.readyState !== WebSocket.OPEN)
@@ -438,6 +448,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       for (const ws of wss.clients) ws.terminate();
       wss.close();
       await new Promise(resolve => server.close(resolve));
+      channelService?.close();
       admin?.close();
       store.close();
     },

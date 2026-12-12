@@ -14,7 +14,7 @@ export const policy = (runtime = 'direct') => ({
 });
 
 export async function example(t, options = {}) {
-  const w = await world(t, options.limits, { management: auth, questions: true });
+  const w = await world(t, options.limits, { management: auth, questions: true, channels: options.channels, streaming: !!options.channels });
   const direct = w.installCodex('fixture.direct', 'fixture');
   const runtime = { direct: { adapterId: direct.id, frameworkId: 'fixture' },
     builtin: { adapterId: 'aiclaw.oar', frameworkId: 'fixture' }, auto: { frameworkId: 'fixture' },
@@ -28,6 +28,7 @@ export async function example(t, options = {}) {
       catalogs: { first: catalog, second: catalog },
       oarRuntimes: [fixtureRuntime(w.root), new URL('../test/question-runtime.mjs', import.meta.url).href] },
   };
+  options.prepare?.(w, settings, catalog);
   w.config(w.configPath, settings);
   const request = async (path, token = auth.owner, body, version = protocol) => {
     const response = await fetch(w.mock.origin + path, { method: body ? 'POST' : 'GET',

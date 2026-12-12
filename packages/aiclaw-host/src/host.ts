@@ -11,17 +11,21 @@ import { frame, inlineLimit, markdown, markdownContentType, markdownProtocol, ma
   resultDigest, sha, trigger, utc, version, type MarkdownResult, type Result, type Trigger } from './protocol.js';
 import { markdownCapability, markdownFilename, verifiedMarkdownPath, type MarkdownFile } from './markdown-result.js';
 import { previewLimits, previewOffered, previewProtocol, type PreviewUpdate } from './run-preview.js';
-import { questionProtocol } from './questions.js';
+import { fields, questionProtocol } from './questions.js';
 import { invalidateQuestions, LiveQuestions, type QuestionLedger } from './live-questions.js';
 import { save, saveBytes } from './storage.js';
 import { historyPage, historyState } from './history.js';
-import { managementProtocol, resolveAgent, validChoice, type Choice } from './resources.js';
+import { channelKey, channelProtocol, completeChoice, configure, directory, resetState, sameVersion,
+  sessionKey, validChannel, type ChannelLedger, type ChannelResult, type ChannelVersion } from './channels.js';
+import { alias, managementProtocol, resolveAgent, validChoice, type Choice } from './resources.js';
 
 type Phase = 'queued' | 'go_committed' | 'running' | 'waiting_input' | 'recovering' | 'settled';
 type Outbox = { digest: string; status?: 'confirmed' | 'rejected'; reason?: string } &
   ({ payload: Result; markdown?: never } | { markdown: MarkdownFile; payload?: never });
 interface Delivery extends QuestionLedger {
-  input: Trigger & { resources?: Partial<Choice> };
+  input: Trigger & { resources?: Partial<Choice>; channel?: ChannelVersion };
+  directory?: string;
+  sessionRef?: string;
   copies: number;
   conflict?: boolean;
   notFound?: boolean;
@@ -37,6 +41,7 @@ interface Delivery extends QuestionLedger {
 interface Ledger {
   deliveries: Record<string, Delivery>;
   sessions: Record<string, SessionLock>;
+  channels?: ChannelLedger;
   profileFloor?: string;
 }
 interface Profile { aiclawId: string; configVersion: string; persona?: string | null }
@@ -119,10 +124,14 @@ export class Host {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       ledger = { deliveries: {}, sessions: {} };
     }
+    // Never recover a pending channel delivery through an unnegotiated socket.
+    if (ledger.channels && !identity.managed?.channels) throw Error('Channel ledger requires channel negotiation');
+    if (identity.managed?.channels && Object.values(ledger.deliveries).some(d => !d.input.channel))
+      throw Error('Channel mode requires a separate instance');
     this.#ledger = ledger;
     this.#profileFloor = BigInt(ledger.profileFloor ?? '0');
     for (const delivery of Object.values(ledger.deliveries)) {
-      const session = ledger.sessions[keyOf(delivery.input.roomId)];
+      const session = ledger.sessions[sessionKey(delivery.input)];
       invalidateQuestions(delivery);
       if (delivery.phase === 'go_committed' || delivery.phase === 'running' || delivery.phase === 'waiting_input')
         delivery.phase = 'recovering';
@@ -264,6 +273,7 @@ export class Host {
       if (this.#identity.managed) {
         if (!previewOffered(this.#identity.origin, true)) throw new ProtocolError('login', 'Loopback host required');
         headers['X-AIClaw-Management'] = managementProtocol;
+        if (this.#identity.managed.channels) headers['X-AIClaw-Channels'] = channelProtocol;
       }
       if (offer) headers['X-AIClaw-Run-Preview'] = previewProtocol;
       if (questions) headers['X-AIClaw-Questions'] = questionProtocol;
@@ -275,6 +285,8 @@ export class Host {
         throw new ProtocolError('login', 'Invalid plugin login');
       if (this.#identity.managed && reply.capabilities.management?.protocol !== managementProtocol)
         throw new ProtocolError('login', 'Management protocol unavailable');
+      if (this.#identity.managed?.channels && reply.capabilities.channels?.protocol !== channelProtocol)
+        throw new ProtocolError('login', 'Channels protocol unavailable');
       this.#token = reply.accessToken;
       this.#maxText = Math.min(inlineLimit, reply.capabilities.maxTextBytes);
       this.#maxMarkdown = markdownCapability(this.#identity.origin, this.#identity.mockMarkdownResult,
@@ -490,6 +502,80 @@ export class Host {
     });
   }
 
+  #occupied(key: string) {
+    return this.#busy.has(key) || !!this.#ledger.sessions[key]?.slot ||
+      Object.values(this.#ledger.deliveries).some(item => sessionKey(item.input) === key &&
+        !item.notFound && item.phase !== 'settled');
+  }
+
+  // All decisions run synchronously on the same writer as receipt binding. Store the
+  // decision and any new delivery together before either the RPC result or ACK.
+  #channel(connection: Connection, requestId: string, payload: Record<string, unknown>) {
+    const managed = this.#identity.managed;
+    const { protocol, connectionEpoch, aiclawId, operationId, roomId, action, channel, resources } = payload;
+    if (!managed?.channels || protocol !== channelProtocol || connectionEpoch !== connection.epoch ||
+        aiclawId !== this.#identity.aiclawId || !opaque(operationId) || !alias(roomId) || !validChannel(channel)) return;
+    const respond = (result: ChannelResult) => this.#send(connection, 'mock.channel.response',
+      { protocol, connectionEpoch, aiclawId, operationId, result }, requestId);
+    const base = ['protocol', 'connectionEpoch', 'aiclawId', 'operationId', 'roomId', 'action', 'channel'];
+    if (!fields(payload, ...base, ...(action === 'configure' ? ['resources'] : action === 'message' ? ['trigger'] : [])))
+      return respond({ error: 'INVALID_ARGUMENT' });
+    const ledger = this.#ledger.channels ??= { states: {}, receipts: {}, nativeOwners: {} };
+    const scope = channelKey(roomId, channel.channelId);
+    const current = ledger.states[scope] ?? { channelId: channel.channelId, generation: '1', revision: '1', locked: false };
+    if (action === 'read') return respond({ state: current });
+    const digest = sha(JSON.stringify([roomId, action, channel, resources, payload.trigger]));
+    const previous = ledger.receipts[keyOf(operationId)];
+    if (action === 'lookup') return respond(previous?.scope === scope ? previous.result : { error: 'UNKNOWN_REQUEST' });
+    if (previous) return respond(previous.digest === digest ? previous.result : { error: 'REQUEST_CONFLICT' });
+    const finish = (result: ChannelResult) => {
+      ledger.receipts[keyOf(operationId)] = { scope, digest, result };
+      this.#persist();
+      respond(result);
+    };
+    if (!sameVersion(current, channel)) return finish({ error: 'STALE_CHANNEL' });
+    const key = sessionKey({ roomId, channel });
+    if (this.#occupied(key)) return finish({ error: 'RUN_BUSY' });
+    if (action === 'reset') {
+      const unit = this.#idle.get(key);
+      if (unit) {
+        // Only verified idle echo units can be cached. Detach before acknowledging.
+        this.#idle.delete(key);
+        void unit.close().finally(() => this.#units.delete(unit));
+      }
+      const old = this.#ledger.sessions[key];
+      if (old) delete old.nativeRef;
+      const state = ledger.states[scope] = resetState(current);
+      return finish({ state });
+    }
+    if (action === 'configure') {
+      if (current.locked) return finish({ error: 'SESSION_LOCKED' });
+      if (!completeChoice(resources, managed.policy)) return finish({ error: 'INVALID_SELECTION' });
+      const state = ledger.states[scope] = configure(current, resources);
+      return finish({ state });
+    }
+    const input = trigger(payload.trigger);
+    const nested = (payload.trigger as { channel?: unknown })?.channel;
+    if (!validChannel(nested) || nested.channelId !== channel.channelId || !sameVersion(channel, nested) ||
+        action !== 'message' || !input || input.roomId !== roomId || input.targetAiclawId !== aiclawId ||
+        input.connectionEpoch !== connection.epoch || input.deliveryId !== operationId ||
+        this.#ledger.deliveries[keyOf(operationId)] || input.message.kind !== 'TEXT')
+      return finish({ error: 'INVALID_ARGUMENT' });
+    if (!completeChoice(current.resources, managed.policy) || !current.sessionRef)
+      return finish({ error: 'CONFIGURATION_REQUIRED' });
+    const cwd = directory(managed.catalog.directory[current.resources.directory]);
+    if (!cwd) return finish({ error: 'INVALID_SELECTION' });
+    const shared = Object.values(this.#ledger.deliveries).some(item =>
+      item.input.channel && !item.notFound && item.phase !== 'settled' &&
+      (this.#ledger.sessions[sessionKey(item.input)]?.config.cwd ?? item.directory) === cwd);
+    const delivery: Delivery = { input: { ...input, channel, resources: current.resources },
+      directory: cwd, copies: 1, sessionRef: current.sessionRef };
+    this.#ledger.deliveries[keyOf(operationId)] = delivery;
+    ledger.states[scope] = { ...current, locked: true };
+    finish({ deliveryId: input.deliveryId, sessionRef: current.sessionRef, ...(shared && { warning: 'SHARED_DIRECTORY' }) });
+    this.#receiptRequest(connection, delivery, false);
+  }
+
   #handle(connection: Connection, incoming: { v: unknown; type: string; payload: Record<string, unknown>; requestId?: string }) {
     if (incoming?.v !== 2 || !incoming.payload || typeof incoming.payload !== 'object' || typeof incoming.type !== 'string')
       throw new ProtocolError('ws', 'Invalid WS envelope');
@@ -539,7 +625,9 @@ export class Host {
         connectionEpoch: connection.epoch, ...result }, requestId);
       return;
     }
+    if (type === 'mock.channel.request' && opaque(requestId)) return this.#channel(connection, requestId, payload);
     if (type === 'aiclaw.trigger') {
+      if (this.#identity.managed?.channels) return;
       const input: Delivery['input'] | undefined = trigger(payload);
       if (!input || input.targetAiclawId !== this.#identity.aiclawId || input.connectionEpoch !== connection.epoch) return;
       if (this.#identity.managed) {
@@ -608,7 +696,7 @@ export class Host {
     const session = sessions.find(item => item.ref === payload.sessionRef);
     const records = type === 'history.records.query';
     const items = records ? Object.values(this.#ledger.deliveries)
-      .filter(delivery => session && this.#ledger.sessions[keyOf(delivery.input.roomId)] === session && delivery.runId)
+      .filter(delivery => session && this.#ledger.sessions[sessionKey(delivery.input)] === session && delivery.runId)
       .map(delivery => ({ runId: delivery.runId, state: historyState(delivery) }))
       : sessions.map(item => ({ sessionRef: item.ref, frameworkId: item.config.address.frameworkId }));
     if (this.#identity.managed) {
@@ -766,7 +854,7 @@ export class Host {
 
   async #execute(delivery: Delivery, deadline: number) {
     const { input, runId } = delivery;
-    const room = keyOf(input.roomId);
+    const room = sessionKey(input);
     let session = this.#ledger.sessions[room];
     if (session?.slot || this.#busy.has(room)) {
       this.#settle(delivery, undefined, { state: 'FAILED', failureCode: 'RUN_BUSY' });
@@ -792,12 +880,13 @@ export class Host {
         if (this.#closed) return;
         if (!selection || !this.#meetsFloor(profile.configVersion, input)) continue;
         const { config, ready, source } = selection;
+        if (delivery.directory && config.cwd !== delivery.directory) throw Error('Directory changed');
         if (session && (session.version !== source.pin.version ||
             (session.packageName !== undefined && session.packageName !== source.pin.package) || session.config.cwd !== config.cwd ||
             session.ready.nativeVersion !== ready.nativeVersion || session.ready.installationId !== ready.installationId))
           throw Error('Locked session unavailable');
         session ??= this.#ledger.sessions[room] = { config: { ...config, persona: undefined }, ready, version: source.pin.version,
-          choice, packageName: source.pin.package, generation: '1', ref: randomUUID() };
+          choice, packageName: source.pin.package, generation: input.channel?.generation ?? '1', ref: delivery.sessionRef ?? randomUUID() };
         session.slot = runId;
         this.#persist();
         if (input.message.kind === 'TEXT') agentInput = { text: input.message.body.text, images: [] };
@@ -812,7 +901,7 @@ export class Host {
         if (!this.#meetsFloor(profile.configVersion, input)) continue;
         const key: RunKey = { runId: runId!, generation: session.generation, attempt: randomUUID(), executionId: randomUUID() };
         const command: Go = { type: 'go', config, source, key, ready, input: agentInput, nativeRef: session.nativeRef,
-          scope: { origin, aiclawId, roomId: input.roomId, ref: session.ref, generation: session.generation } };
+          scope: { origin, aiclawId, roomId: input.roomId, channelId: input.channel?.channelId, ref: session.ref, generation: session.generation } };
         let unit = this.#idle.get(room);
         if (unit && !unit.matches(command)) {
           this.#idle.delete(room);
@@ -856,6 +945,14 @@ export class Host {
             opened: nativeRef => {
               available();
               if (command.questions && ready.questionMode === 'same_run') this.#questions.set(key.runId, questions);
+              if (input.channel && nativeRef) {
+                // Retain only a fingerprint across reset. A create returning another
+                // generation's context must never reach the executor's start signal.
+                const owners = this.#ledger.channels!.nativeOwners;
+                const id = sha(JSON.stringify([address.adapterId, address.frameworkId, nativeRef]));
+                if (owners[id] && owners[id] !== locked.ref) throw Error('Native context already bound');
+                owners[id] = locked.ref;
+              }
               locked.nativeRef = nativeRef;
               locked.opened = true;
               delivery.phase = 'running';

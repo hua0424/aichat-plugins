@@ -177,9 +177,14 @@ export function markdownStore({ root, now, limits, runs, faults }) {
     }
   }
 
-  function reader(roomId, memberEpoch = 1) {
+  function inScope(human, record) {
+    const { channel, targetAiclawId } = record.input;
+    return channel ? human.scope?.id === targetAiclawId && human.scope.channelId === channel.channelId &&
+      human.scope.allowed?.(record) : !human.scope;
+  }
+  function reader(roomId, memberEpoch = 1, scope) {
     const token = randomUUID();
-    humanTokens.set(token, { roomId, memberEpoch });
+    humanTokens.set(token, { roomId, memberEpoch, scope });
     return token;
   }
 
@@ -200,7 +205,7 @@ export function markdownStore({ root, now, limits, runs, faults }) {
       return reply(400, 'INVALID_ARGUMENT');
     collect();
     const record = Array.from(runs.values()).find(r => r.event?.messageId === messageId);
-    if (!record || record.file.attachmentId !== attachmentId || human.roomId !== record.input.roomId ||
+    if (!record || !inScope(human, record) || record.file.attachmentId !== attachmentId || human.roomId !== record.input.roomId ||
         human.memberEpoch !== record.memberEpoch || !visible(record)) return reply(404, 'ATTACHMENT_NOT_FOUND');
     if (expired(record) || record.cleaned) return reply(410, 'ATTACHMENT_EXPIRED');
     readers.set(record, (readers.get(record) ?? 0) + 1);
@@ -230,7 +235,7 @@ export function markdownStore({ root, now, limits, runs, faults }) {
       attachment: { attachmentId, fileName: 'result.md', contentType, byteSize, contentSha256,
         expiresAt: new Date(now() + config.publishedTtlSeconds * 1000).toISOString() } };
   }
-  return { config, dir, attempts, used, commit, upload, reader, readerIdentity, download, collect, expired, available, event,
+  return { config, dir, inScope, attempts, used, commit, upload, reader, readerIdentity, download, collect, expired, available, event,
     close() { db.close(); if (!root) rmSync(dir, { recursive: true, force: true }); } };
 }
 

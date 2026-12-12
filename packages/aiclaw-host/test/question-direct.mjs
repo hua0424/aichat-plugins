@@ -80,6 +80,7 @@ export const adapter = {
       async cancel(key) {
         if (waiting?.key !== key) return 'not_active';
         log('cancel', { key });
+        if (waiting.scenario === 'slow-cancel') return 'requested';
         waiting.resolve(null);
         waiting = undefined;
         return 'requested';
