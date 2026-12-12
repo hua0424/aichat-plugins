@@ -106,6 +106,17 @@ node packages/aiclaw-host/dist/cli.js reconcile --instance first --run run-1 --s
 node --test --test-concurrency=1 --test-name-pattern='oar only the initiator|direct stalled publication|mixed group input' packages/aiclaw-host/test/{recovery,images}.test.mjs
 ```
 
+### 尚未完成的回归
+
+上述定向测试结束后，串行验证脚本在等候窗口内未获得低负载。16 核机器上，本次选择在一分钟负载低于 40 且 memory full avg10 低于 1% 时才启动下一套长回归。2026-12-13 01:48:40（上海）结束等候时负载 384.07，命令会话恢复时 02:01:23 仍为 456.34。未启动 #152 基线单轮 social.test.mjs、social.mjs 示例及旧 Node 全套，也未启动本分支 Host 183 项整套或旧 Node 全套。不能以开发定向结果、前序验收或不同轮次的并集判为通过。
+
+旧 Node 的 [native-driver conflict 既有波动](aiclaw-host-social-acceptance.md#失败与复跑) 本次未验证，不能归为本次新增失败或已消除。低负载时按开头命令完整补跑。若该项失败，保留该轮日志，同目录依次执行以下两条。
+
+```bash
+pnpm --filter @aichat/node test:run --no-file-parallelism src/agent/codex/native-driver.test.ts
+pnpm --filter @aichat/node test:run --no-file-parallelism
+```
+
 ## 范围
 
 仅单机 Linux、单写者、受信本机安装和可控 Runtime。未验证真实 Server、HuLa、真人社交、真实模型或 agent、生产凭据、Windows、多副本、断电、容器、部署及发布。未更改旧 Node、OpenClaw 或依赖锁。
