@@ -106,6 +106,8 @@ node packages/aiclaw-host/dist/cli.js reconcile --instance first --run run-1 --s
 node --test --test-concurrency=1 --test-name-pattern='oar only the initiator|direct stalled publication|mixed group input' packages/aiclaw-host/test/{recovery,images}.test.mjs
 ```
 
+同一干净导出再次完整执行 recovery.test.mjs，负载从 152.17 到 227.37，用时 351.15 秒，14/17。首次失败的两项本轮通过。本轮普通末段通知成功例、OAR 的 GO 替换用例、直连早期取消用例都在等待 Host ready 时超时。两轮均未取得单轮 17/17，未放宽测试时限或五秒配置预算。
+
 ### 尚未完成的回归
 
 上述定向测试结束后，串行验证脚本在等候窗口内未获得低负载。16 核机器上，本次选择在一分钟负载低于 40 且 memory full avg10 低于 1% 时才启动下一套长回归。2026-12-13 01:48:40（上海）结束等候时负载 384.07，命令会话恢复时 02:01:23 仍为 456.34。未启动 #152 基线单轮 social.test.mjs、social.mjs 示例及旧 Node 全套，也未启动本分支 Host 183 项整套或旧 Node 全套。不能以开发定向结果、前序验收或不同轮次的并集判为通过。
