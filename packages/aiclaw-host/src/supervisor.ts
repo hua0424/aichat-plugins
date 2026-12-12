@@ -31,7 +31,7 @@ export async function supervise(home: string, path: string, signal: AbortSignal)
   if (!local || !alias(local.hostId) || !opaque(local.hostKey) ||
       !/^http:\/\/(127\.0\.0\.1|\[::1\]):[1-9]\d{0,4}$/.test(local.origin) ||
       new URL(local.origin).origin !== local.origin) throw Error('Loopback host required');
-  const { origin, hostId, hostKey, catalogs, oarRuntimes } = local;
+  const { origin, hostId, hostKey, catalogs, oarRuntimes, channels } = local;
   const inventory = Object.entries(catalogs).map(([id, catalog]) => {
     if (!alias(id)) throw Error('Invalid instance slot');
     return { id, resources: catalogIds(catalog) };
@@ -68,7 +68,8 @@ export async function supervise(home: string, path: string, signal: AbortSignal)
       const settings = (): Settings => {
         const { enabledAdapters, agentDefaults } = readLocal(path);
         return { enabledAdapters, agentDefaults, aiclawV2: { origin, aiclawId: id, instanceSecret: secret,
-          oarRuntimes, mockMarkdownResult: true, mockQuestions: true, managed: { policy, catalog },
+          oarRuntimes, mockMarkdownResult: true, mockQuestions: true, mockRunPreview: channels === true,
+          managed: { policy, catalog, channels: channels === true },
           agent: localAgent(catalog, policy.defaults) } };
       };
       try {

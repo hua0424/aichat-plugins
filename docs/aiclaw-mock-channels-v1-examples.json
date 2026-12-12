@@ -1,0 +1,30 @@
+{
+  "protocol": "aiclaw.mock.channels.v1",
+  "accept": [
+    {"roomId":"dm","channelId":"main","action":"read"},
+    {"roomId":"team","channelId":"plan","action":"create","commandId":"a","members":["alice","bob"]},
+    {"roomId":"team","channelId":"plan","action":"configure","commandId":"b","generation":"1","revision":"1","resources":{"runtime":"questions","model":"small","directory":"project"}},
+    {"roomId":"team","channelId":"plan","action":"message","commandId":"c","generation":"1","revision":"2","text":"route"},
+    {"roomId":"team","channelId":"plan","action":"reset","commandId":"d","generation":"1","revision":"2"}
+  ],
+  "reject": [
+    {"roomId":"team","channelId":"main","action":"create","commandId":"a","members":["alice"]},
+    {"roomId":"team","channelId":"plan","action":"create","commandId":"b","members":["bob","bob"]},
+    {"roomId":"team","channelId":"plan","action":"configure","commandId":"c","generation":"1","revision":"1","resources":{"runtime":"questions","model":"small","directory":"/tmp"}},
+    {"roomId":"team","channelId":"plan","action":"message","commandId":"d","generation":"1","revision":"1","text":"go","triggerUserId":"alice"},
+    {"roomId":"dm","channelId":"main","action":"reset","commandId":"e","generation":1,"revision":"2"},
+    {"roomId":"dm","channelId":"main","action":"reset","commandId":"f","generation":"01","revision":"2"},
+    {"roomId":"dm","channelId":"main","action":"reset","commandId":"g","generation":"1","revision":"2","force":true},
+    {"roomId":"dm","channelId":"main","action":"cancel","commandId":"h","generation":"1","revision":"2"}
+  ],
+  "results": [
+    ["reset",true,{"state":{"channelId":"plan","generation":"2","revision":"3","locked":false}}],
+    ["reset",true,{"error":"RUN_BUSY"}],
+    ["configure",true,{"error":"STALE_CHANNEL"}],
+    ["message",true,{"deliveryId":"6cd197e4-7a93-44c5-bbba-6af963ecc5ac","sessionRef":"fcc79472-b28e-44af-aea3-0e2a4c1ad91b","warning":"SHARED_DIRECTORY"}],
+    ["reset",false,{"state":{"channelId":"main","generation":"2","revision":"3","locked":false}}],
+    ["reset",false,{"state":{"channelId":"plan","generation":"2","revision":"3","locked":false,"nativeRef":"private"}}],
+    ["message",false,{"deliveryId":"stale","sessionRef":"fcc79472-b28e-44af-aea3-0e2a4c1ad91b"}],
+    ["configure",false,{"error":"OK"}]
+  ]
+}

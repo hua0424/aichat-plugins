@@ -143,6 +143,7 @@ export function managementApi({ auth, root, instances, sockets, runs, faults, no
       if (!entry?.managed || !entry.active) return reply(404, 'INSTANCE_NOT_FOUND');
       if (match[2] === 'resources' && req.method === 'GET') return reply(200, entry.policy);
       if (match[2] === 'messages' && post) {
+        if (sockets.get(id)?.token.channels) return reply(409, 'CHANNEL_REQUIRED');
         if (!exact(input, ['roomId', 'text', 'resources']) || !alias(input.roomId) ||
             typeof input.text !== 'string' || !validResources(input.resources, entry.policy))
           return reply(400, 'INVALID_SELECTION');
@@ -154,5 +155,5 @@ export function managementApi({ auth, root, instances, sockets, runs, faults, no
     }
     return reply(403, 'FORBIDDEN');
   }
-  return { handle, receive: history.receive, close: () => db.close() };
+  return { handle, current, receive: history.receive, close: () => db.close() };
 }

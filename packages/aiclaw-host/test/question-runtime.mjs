@@ -93,6 +93,7 @@ export const runtime = defineRuntime({
       abort() {
         return kernel.control({ kind: 'abort' }, () => {
           log('cancel');
+          if (pending?.input === 'slow-cancel') return { kind: 'accepted' };
           pending?.resolve(null);
           pending = undefined;
           return { kind: 'accepted' };

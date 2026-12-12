@@ -72,7 +72,10 @@ export function historyRpc({ protocol, sockets, runs, current, faults, send }) {
       return bad();
     }
     if (!exact(body, [...Object.keys(scope), 'page']) ||
-        !validPage(body.page, records, Number(limit), runId => runs.get(runId)?.input.targetAiclawId === id)) return bad();
+        !validPage(body.page, records, Number(limit), runId => {
+          const record = runs.get(runId);
+          return record?.input.targetAiclawId === id && (!record.input.channel || record.sessionRef === sessionRef);
+        })) return bad();
     return reply(200, body.page);
   }
   return { handle, receive };
