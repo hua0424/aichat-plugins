@@ -23,4 +23,4 @@
 | 公开 SDK 最小权限及 Server 围栏 | [本机边界](aiclaw-host-adapter-design.md#第三方包与-host-信任边界) · [Server 证据](aiclaw-server-v2-design.md#第三方-host-的-server-信任边界) | [信任边界验收](aiclaw-server-v2-verification.md#信任边界验收) | 插件和安全审查人确认同账户信任及凭据处置，Server 和插件确认历史/错误 schema、容量和披露边界 |
 | 首发私聊完整 Markdown | [最小扩约](aiclaw-server-v2-design.md#首发-markdown-结果附件最小扩约待跨端签认) | [首次对外开放验收](aiclaw-server-v2-verification.md#首次对外开放验收) | Server、插件、HuLa 签认并实现，测试完成双副本和跨端验收 |
 
-冻结协议的独立回环 mock、双 Codex fake、SDK/SPI 及附件扩约草案夹具可先行。首次对外开放仍以完整 Markdown 私聊能力三方签认、实现与跨端验收通过为门槛。
+冻结协议的独立回环 mock、双 Codex fake、SDK/SPI 及附件扩约草案夹具可先行。完整 Markdown 私聊的单步整件上传为待确认建议，和 #545 分段方案的协调状态见 [交接](aiclaw-server-v2-handoff.md#结果附件协调状态)。首次对外开放须通过三方签认、实现与跨端验收，并验证 Server 群门禁。首发容量聚焦结果附件单件/存储配额及历史响应体大小。

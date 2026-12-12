@@ -750,6 +750,7 @@
   ],
   "markdownResultExtension": {
     "status": "DRAFT_BEHAVIOR_ONLY",
+    "uploadProposal": "SINGLE_STREAM_WHOLE_FILE_RETRY_PENDING_SIGNOFF",
     "vectors": [
       {
         "id": "exact-limit",
@@ -771,6 +772,7 @@
         },
         "normalizedBytes": 262145,
         "contentSha256": "1de16322654936d820a1c848bd1d1e3b3568ad8db016aa9af28aaaa0fb1a524a",
+        "resultDigest": "b915c562d48a4146ff9ebe6c0f8df1a3ecec8a4d56fb13c1ce2699746ea5bf03",
         "delivery": "MARKDOWN_ATTACHMENT",
         "fileName": "reply.md",
         "contentType": "text/markdown; charset=utf-8"
@@ -784,6 +786,7 @@
         },
         "normalizedBytes": 262145,
         "contentSha256": "1de16322654936d820a1c848bd1d1e3b3568ad8db016aa9af28aaaa0fb1a524a",
+        "resultDigest": "b915c562d48a4146ff9ebe6c0f8df1a3ecec8a4d56fb13c1ce2699746ea5bf03",
         "delivery": "MARKDOWN_ATTACHMENT",
         "fileName": "reply.md",
         "contentType": "text/markdown; charset=utf-8"
