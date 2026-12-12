@@ -10,6 +10,7 @@ interface InstanceSettings {
   aiclawId: string;
   instanceSecret: string;
   mockMarkdownResult?: boolean;
+  mockRunPreview?: boolean;
   agent: Omit<Config, 'address' | 'persona'> & { frameworkId: string; adapterId?: string };
   oarRuntimes?: string[];
 }

@@ -1,17 +1,20 @@
 import { createRuntimeRegistry, defaultRuntimes, promptAndWait } from '@botiverse/oar';
 import type { Runtime, Event, AvailableInstallation } from '@botiverse/oar';
-import type { Capability, Config, End, HostAdapter } from '@aiclaw/host-adapter-sdk';
+import type { Capability, Config, End, HostAdapter, PublicEventBody } from '@aiclaw/host-adapter-sdk';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { realpath } from 'node:fs/promises';
+import { previewLimits } from './run-preview.js';
 
 export const oarVersion = '0.147.0';
 
 export function oarAdapter(extra: readonly Runtime[] = []): HostAdapter {
   const registry = createRuntimeRegistry([...defaultRuntimes.list(), ...extra]);
   const capabilities: Capability[] = ['resume', 'textDelta', 'images'];
+  const runtimeCapabilities = (id: string): Capability[] => extra.some(runtime => runtime.id === id)
+    ? [...capabilities, 'thinkingSummary', 'tools'] : capabilities;
   const frameworks = ['codex', 'opencode', ...extra.map(runtime => runtime.id)]
-    .map(id => ({ id, capabilities }));
+    .map(id => ({ id, capabilities: runtimeCapabilities(id) }));
 
   async function inspect(config: Config) {
     const runtime = registry.require(config.address.frameworkId);
@@ -36,7 +39,7 @@ export function oarAdapter(extra: readonly Runtime[] = []): HostAdapter {
       ? { ...installation, command: binary } : installation;
     return { runtime, installation: resolved, ready: {
       ok: true as const, nativeVersion, installationId,
-      capabilities: capabilities.filter(cap => cap !== 'images' || declaration?.images === true),
+      capabilities: runtimeCapabilities(runtime.id).filter(cap => cap !== 'images' || declaration?.images === true),
     } };
   }
 
@@ -65,6 +68,36 @@ export function oarAdapter(extra: readonly Runtime[] = []): HostAdapter {
         capabilities: ready.capabilities.filter(cap => cap !== 'images' || session.capabilities.images === true),
         async run(key, input, emit): Promise<End> {
           const ended: Extract<Event, { kind: 'turn_ended' }>[] = [];
+          let seq = 0;
+          let span: string | undefined;
+          let lastRecord = -1;
+          let finished = false;
+          const publish = (event: PublicEventBody) => emit({ seq: ++seq, ...event });
+          const offPreview = session.rawEvents(record => {
+            if (finished || seq > previewLimits.events || record.sessionId !== session.id || record.agentPath.length ||
+                record.seq <= lastRecord) return;
+            lastRecord = record.seq;
+            if (record.kind === 'request' && record.direction === 'toRuntime' &&
+                record.body.kind === 'prompt') {
+              span = record.body.inputId === key.attempt ? record.spanId : undefined;
+            }
+            if (!span || record.spanId !== span || record.kind !== 'frame' || record.body.elided) return;
+            const { type, native } = record.body;
+            // OAR's generic reasoning text loses provenance and can contain raw reasoning.
+            if (extra.includes(runtime) && type === 'aiclaw/public-thinking-summary.v1' && native && typeof native === 'object' &&
+                'visibility' in native && native.visibility === 'public' && 'summary' in native && typeof native.summary === 'string')
+              publish({ kind: 'thinking_summary', visibility: 'public', text: native.summary });
+            for (const event of record.body.events) {
+              if (event.kind === 'turn_ended') { finished = true; break; }
+              if (seq > previewLimits.events) break;
+              if (event.kind === 'text_delta' && (event.phase === undefined || event.phase === 'final_answer'))
+                publish({ kind: 'text_delta', messageId: event.messageId ?? 'root', text: event.text });
+              else if (event.kind === 'tool_call_started')
+                publish({ kind: 'tool', callId: event.callId, label: '', phase: 'start' });
+              else if (event.kind === 'tool_call_ended')
+                publish({ kind: 'tool', callId: event.callId, label: '', phase: event.result === 'failed' ? 'failed' : 'end' });
+            }
+          });
           const off = session.events(event => {
             if (event.sessionId === session.id && !event.agentPath.length && event.kind === 'turn_ended')
               ended.push(event);
@@ -82,11 +115,10 @@ export function oarAdapter(extra: readonly Runtime[] = []): HostAdapter {
             const evidence = { ref: JSON.stringify([key.executionId, key.attempt]), nativeTurnRef: observed.spanId };
             if (outcome.outcome.kind === 'completed') {
               if (!outcome.text) return { kind: 'no_reply', evidence };
-              emit({ seq: 1, kind: 'text_delta', messageId: 'root', text: outcome.text });
               return { kind: 'completed', text: outcome.text, evidence };
             }
             return { kind: outcome.outcome.kind === 'aborted' ? 'aborted' : 'failed', evidence };
-          } finally { off(); }
+          } finally { off(); offPreview(); }
         },
         async cancel() { return (await session.abort()).kind === 'accepted' ? 'requested' : 'unknown'; },
         async close() {

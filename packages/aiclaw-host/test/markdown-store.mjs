@@ -183,6 +183,12 @@ export function markdownStore({ root, now, limits, runs, faults }) {
     return token;
   }
 
+  function readerIdentity(req) {
+    const value = req.headers.authorization;
+    if (req.headersDistinct.authorization?.length === 1 && value?.startsWith('Bearer '))
+      return humanTokens.get(value.slice(7));
+  }
+
   async function download(req, res, messageId, attachmentId, reply) {
     if (req.method !== 'GET') {
       res.setHeader('Allow', 'GET');
@@ -224,7 +230,7 @@ export function markdownStore({ root, now, limits, runs, faults }) {
       attachment: { attachmentId, fileName: 'result.md', contentType, byteSize, contentSha256,
         expiresAt: new Date(now() + config.publishedTtlSeconds * 1000).toISOString() } };
   }
-  return { config, dir, attempts, used, commit, upload, reader, download, collect, expired, available, event,
+  return { config, dir, attempts, used, commit, upload, reader, readerIdentity, download, collect, expired, available, event,
     close() { db.close(); if (!root) rmSync(dir, { recursive: true, force: true }); } };
 }
 

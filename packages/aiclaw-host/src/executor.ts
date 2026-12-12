@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { AdapterSession, End, HostAdapter, RunKey } from '@aiclaw/host-adapter-sdk';
 
 import { endRef, reusableEcho, runKey, sessionIdentity, type AdapterSource, type Command } from './execution.js';
+import { observePreview } from './run-preview.js';
 
 function resolvePackage(source: AdapterSource) {
   const entry = realpathSync(fileURLToPath(import.meta.resolve(source.pin.package, pathToFileURL(source.from))));
@@ -48,7 +49,7 @@ function send(message: object): Promise<void> {
   return new Promise((resolve, reject) => process.send!(message, error => error ? reject(error) : resolve()));
 }
 
-const caps = new Set(['resume', 'textDelta', 'tools', 'questions', 'images']);
+const caps = new Set(['resume', 'textDelta', 'thinkingSummary', 'tools', 'questions', 'images']);
 let active: { key: string; start?: () => void } | undefined;
 let idle: { session: AdapterSession; identity: string } | undefined;
 let closing = false;
@@ -125,7 +126,10 @@ async function execute(command: Command) {
     await send({ type: 'opened', key,
       nativeRef: typeof session.nativeRef === 'string' && session.nativeRef.length <= 4096 ? session.nativeRef : undefined });
     await started;
-    end = await session.run(key, command.input, () => {});
+    const preview = observePreview(command.preview ? ready.capabilities.filter(cap => session.capabilities.includes(cap)) : [],
+      update => { void send({ type: 'preview', key, update }).catch(() => {}); });
+    try { end = await session.run(key, command.input, preview.emit); }
+    finally { preview.close(); }
     if (reusableEcho(command) && session.nativeRef === undefined &&
         session.capabilities.length === 1 && session.capabilities[0] === 'textDelta' &&
         end.kind !== 'unknown' && end.evidence.ref === endRef(key))

@@ -3,13 +3,16 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { endRef, reusableEcho, runKey, sessionIdentity, type Command, type Go } from './execution.js';
 import type { End, Ready, RunKey } from '@aiclaw/host-adapter-sdk';
+import type { PreviewUpdate } from './run-preview.js';
 
 type Reply = { type: 'probe'; ready: Ready } |
   { type: 'opened'; key: RunKey; nativeRef?: string } |
+  { type: 'preview'; key: RunKey; update: PreviewUpdate } |
   { type: 'ended'; key: RunKey; end: End; idle: boolean };
 type ProcessIdentity = { pid: number; parent: number; group: number; start: string };
 export type ExecutorIdentity = ProcessIdentity & { bootId: string };
-type Hooks = { prepared?: (identity: ExecutorIdentity) => void; opened?: (nativeRef?: string) => void };
+type Hooks = { prepared?: (identity: ExecutorIdentity) => void; opened?: (nativeRef?: string) => void;
+  preview?: (update: PreviewUpdate) => void };
 
 function identity(pid: number): ProcessIdentity | undefined {
   try {
@@ -149,6 +152,7 @@ export class ManagedExecutor {
           this.#send({ type: 'start', key: command.key });
         } catch { void this.close(); }
       }
+      if (message.type === 'preview' && opened && command.preview) hooks.preview?.(message.update);
       if (message.type === 'ended' && opened) {
         reply = message;
         if (message.idle && reusableEcho(command) && message.end.kind !== 'unknown' &&

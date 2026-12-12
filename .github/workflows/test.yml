@@ -35,3 +35,4 @@ jobs:
       - run: pnpm --filter @aiclaw/host... build
       - run: pnpm --filter @aiclaw/host test:run
       - run: python3 docs/validate-aiclaw-contract.py && python3 docs/validate-aiclaw-mock-markdown-result.py
+      - run: node docs/validate-aiclaw-mock-run-preview.mjs

@@ -10,6 +10,7 @@ import { endRef, type Go } from './execution.js';
 import { frame, inlineLimit, markdown, markdownContentType, markdownProtocol, markdownResultDigest, opaque,
   resultDigest, sha, trigger, utc, version, type MarkdownResult, type Result, type Trigger } from './protocol.js';
 import { markdownCapability, markdownFilename, verifiedMarkdownPath, type MarkdownFile } from './markdown-result.js';
+import { previewLimits, previewOffered, previewProtocol, type PreviewUpdate } from './run-preview.js';
 import { save, saveBytes } from './storage.js';
 
 type Phase = 'queued' | 'go_committed' | 'running' | 'recovering' | 'settled';
@@ -44,6 +45,12 @@ interface Connection {
   closing?: boolean;
   authFailed?: boolean;
   recovery?: Iterator<Delivery>;
+}
+interface LivePreview {
+  seq: number;
+  stopped: boolean;
+  textTail: { text_delta: string; thinking_summary: string };
+  fence?: { connection: Connection; requestId: string; resolve: () => void };
 }
 type Stage = 'login' | 'profile' | 'ticket' | 'ws.auth' | 'ws.ready' | 'ws' | 'result' | 'markdown' | 'attachment' | 'ledger';
 export class ProtocolError extends Error {
@@ -92,6 +99,8 @@ export class Host {
   #profileFloor = 0n;
   #maxText = inlineLimit;
   #maxMarkdown?: number;
+  #previewEnabled = false;
+  readonly #previews = new Map<string, LivePreview>();
 
   constructor(readonly configPath: string, readonly root: string, readonly selector?: string,
     identity: Settings['aiclawV2'] = readConfig(configPath, selector).aiclawV2) {
@@ -240,8 +249,9 @@ export class Host {
   async #connect() {
     if (!this.#token) {
       const { aiclawId, instanceSecret } = this.#identity;
+      const offer = previewOffered(this.#identity.origin, this.#identity.mockRunPreview);
       const reply = await parseJson(await this.#request('login', '/api/v2/plugin/session',
-        { body: { aiclawId, instanceSecret } }), 'login');
+        { body: { aiclawId, instanceSecret }, headers: offer ? { 'X-AIClaw-Run-Preview': previewProtocol } : undefined }), 'login');
       if (reply?.aiclawId !== aiclawId) throw new ProtocolError('login', 'Login identity mismatch');
       if (!opaque(reply.accessToken) || !utc(reply.expiresAt) ||
           !Number.isSafeInteger(reply.capabilities?.maxTextBytes) || reply.capabilities.maxTextBytes < 1)
@@ -250,6 +260,7 @@ export class Host {
       this.#maxText = Math.min(inlineLimit, reply.capabilities.maxTextBytes);
       this.#maxMarkdown = markdownCapability(this.#identity.origin, this.#identity.mockMarkdownResult,
         reply.capabilities.markdownResult);
+      this.#previewEnabled = offer && reply.capabilities.runPreview?.protocol === previewProtocol;
     }
     await this.#refreshProfile();
     const ticket = await parseJson(await this.#request('ticket', '/api/v2/realtime/tickets',
@@ -414,6 +425,51 @@ export class Host {
     });
   }
 
+  #sendPreview(delivery: Delivery, stream: LivePreview, update: PreviewUpdate) {
+    if (stream.stopped || delivery.conflict) return;
+    const connection = this.#connection;
+    if (!connection || !this.#isReady(connection) || !this.#previewEnabled ||
+        connection.ws.bufferedAmount > previewLimits.socketBytes) {
+      // A later update or the fence exposes any missing sequence to the reader.
+      if ('fallback' in update) stream.stopped = true;
+      else stream.seq = update.seq;
+      return;
+    }
+    if ('event' in update && update.event.kind !== 'tool') {
+      const { kind, text } = update.event;
+      const secrets = [this.#identity.instanceSecret, this.#token].filter((value): value is string => Boolean(value));
+      const candidate = stream.textTail[kind] + text;
+      const credential = /bearer\s+|sk-[a-z0-9_-]{8}|-----begin [a-z ]*private key|(?:api[_-]?key|token|password|secret)["']?\s*[:=]/i;
+      if (secrets.some(secret => candidate.includes(secret)) || credential.test(candidate))
+        update = { fallback: true };
+      else stream.textTail[kind] = candidate.slice(-Math.max(64, ...secrets.map(secret => secret.length)));
+    }
+    if ('fallback' in update) stream.stopped = true;
+    else stream.seq = update.seq;
+    this.#send(connection, 'mock.preview.update', { protocol: previewProtocol, runId: delivery.runId,
+      connectionEpoch: connection.epoch, ...update });
+  }
+
+  async #fencePreview(runId: string, stream: LivePreview) {
+    const connection = this.#connection;
+    if (!stream.seq || stream.stopped || !connection || !this.#isReady(connection) || !this.#previewEnabled ||
+        connection.ws.bufferedAmount > previewLimits.socketBytes) return;
+    const requestId = randomUUID();
+    await new Promise<void>(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        connection.requests.signal.removeEventListener('abort', finish);
+        delete stream.fence;
+        resolve();
+      };
+      const timer = setTimeout(finish, 250);
+      stream.fence = { connection, requestId, resolve: finish };
+      connection.requests.signal.addEventListener('abort', finish, { once: true });
+      this.#send(connection, 'mock.preview.fence', { protocol: previewProtocol, runId,
+        connectionEpoch: connection.epoch, through: stream.seq }, requestId);
+    });
+  }
+
   #handle(connection: Connection, incoming: { v: unknown; type: string; payload: Record<string, unknown>; requestId?: string }) {
     if (incoming?.v !== 2 || !incoming.payload || typeof incoming.payload !== 'object' || typeof incoming.type !== 'string')
       throw new ProtocolError('ws', 'Invalid WS envelope');
@@ -447,6 +503,11 @@ export class Host {
       return;
     }
     if (type === 'ws.pong') this.#lastPong = performance.now();
+    if (type === 'mock.preview.fenced' && this.#previewEnabled && payload.protocol === previewProtocol &&
+        opaque(payload.runId) && payload.connectionEpoch === connection.epoch) {
+      const fence = this.#previews.get(payload.runId)?.fence;
+      if (fence?.connection === connection && fence.requestId === requestId) fence.resolve();
+    }
     if (type === 'aiclaw.trigger') {
       const input = trigger(payload);
       if (!input || input.targetAiclawId !== this.#identity.aiclawId || input.connectionEpoch !== connection.epoch) return;
@@ -586,6 +647,7 @@ export class Host {
   async #flush(connection: Connection) {
     const now = performance.now();
     const delivery = Object.values(this.#ledger.deliveries).find(item => item.outbox && !item.outbox.status &&
+      !this.#previews.get(item.runId!)?.fence &&
       (this.#retry.get(item.outbox)?.at ?? 0) <= now);
     if (!delivery?.outbox) return;
     const outbox = delivery.outbox;
@@ -731,6 +793,13 @@ export class Host {
         const available = () => {
           if (delivery.conflict || this.#closed || this.#requestAuth) throw Error('Delivery blocked');
         };
+        const live = this.#previewEnabled && this.#previews.size < previewLimits.hostRuns &&
+          ready.capabilities.some(cap => cap === 'textDelta' || cap === 'thinkingSummary' || cap === 'tools')
+          ? { seq: 0, stopped: false, textTail: { text_delta: '', thinking_summary: '' } } : undefined;
+        if (live) {
+          command.preview = true;
+          this.#previews.set(key.runId, live);
+        }
         try {
           const reply = await unit.run(command, 120_000, {
             prepared: executor => {
@@ -751,6 +820,7 @@ export class Host {
               const connection = this.#connection;
               if (connection && this.#isReady(connection)) this.#heartbeat(connection, runId!, 'RUNNING');
             },
+            preview: live && (update => this.#sendPreview(delivery, live, update)),
           });
           if (reply?.type !== 'ended' || reply.end.kind === 'unknown' || reply.end.evidence.ref !== endRef(key))
             throw Error('Unknown attempt');
@@ -771,10 +841,13 @@ export class Host {
           } else if (end.kind === 'aborted') this.#settle(delivery, session, { state: 'CANCELLED' });
           else if (end.kind === 'no_reply') this.#settle(delivery, session, { state: 'NO_REPLY' });
           else this.#settle(delivery, session, { state: 'FAILED', failureCode: 'ADAPTER_FAILED' });
+          // Persist first. A lost preview acknowledgement must never lose the terminal outbox.
+          if (live && !delivery.conflict) await this.#fencePreview(key.runId, live).catch(() => {});
           return;
         } catch (error) {
           if (!(error instanceof ProfileVersionUnavailable)) throw error;
         } finally {
+          if (live) this.#previews.delete(key.runId);
           if (!unit.matches(command)) {
             if (this.#idle.get(room) === unit) this.#idle.delete(room);
             await unit.close();

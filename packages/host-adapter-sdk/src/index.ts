@@ -1,5 +1,5 @@
 export type Address = Readonly<{ adapterId: string; frameworkId: string }>;
-export type Capability = "resume" | "textDelta" | "tools" | "questions" | "images";
+export type Capability = "resume" | "textDelta" | "thinkingSummary" | "tools" | "questions" | "images";
 export type Config = Readonly<{
   address: Address;
   cwd: string;
@@ -34,12 +34,13 @@ export type Answer =
   | { kind: "answered"; values: Readonly<Record<string,
       { selected?: readonly string[]; text?: string }>> }
   | { kind: "declined" };
-export type PublicEvent = { seq: number } & (
+export type PublicEventBody =
   | { kind: "text_delta"; messageId: string; text: string }
-  | { kind: "tool"; callId: string; label: string; phase: "start" | "end" }
+  | { kind: "thinking_summary"; visibility: "public"; text: string }
+  | { kind: "tool"; callId: string; label: string; phase: "start" | "end" | "failed" }
   | { kind: "question"; requestId: string; questions: readonly Question[] }
-  | { kind: "question_closed"; requestId: string }
-);
+  | { kind: "question_closed"; requestId: string };
+export type PublicEvent = { seq: number } & PublicEventBody;
 export type StopEvidence = Readonly<{
   ref: string;
   nativeTurnRef?: string;
