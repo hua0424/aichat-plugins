@@ -63,7 +63,16 @@ pnpm --filter aichat-claw test:run
 
 开发期首次运行当时已有的 9 个群用例，6 项通过、3 项失败。跨群注入先用了同一操作 ID 模拟错误目标，命中旧回执后等待 notFound 超时。改为篡改真实在途请求。两条路径撤权后紧接着发送新消息遇到 RUN_BUSY，原因是失权后仍在等预览确认。撤权任务跳过该等待。扩充至 14 项后单文件复跑全过，随后补充已证停回执和读者字段检查。
 
-上述代码提交导出后，冻结安装下载数为零。五包 build 和 lint、三个编译入口、五个示例语法检查、两个可执行示例、原六套和新增协议校验均通过。新校验器覆盖 25 条群命令、7 组点名、7 组撤权和 7 组许可样例。串行全套中 #558 的 9 项与这里新增的 14 项均通过。完整套件的退出结果随固定头记录在 [#559](https://github.com/huaaichat/aichatoverview/issues/559) 和关联 PR。
+上述代码提交导出后，冻结安装下载数为零。五包 build 和 lint、三个编译入口、五个示例语法检查、两个可执行示例、原六套和新增协议校验均通过。新校验器覆盖 25 条群命令、7 组点名、7 组撤权和 7 组许可样例。串行全套中 #558 的 9 项与这里新增的 14 项均通过。
+
+干净运行 Host 133/133（原 119 项和新增 14 项），耗时 470.32 秒，无跳过。OpenClaw 33/33。旧 Node 首次和整套复跑均为 1272 项通过、13 项跳过、1 项失败。失败用例 `keeps conflict input proof unknown, without a grant, resend or implicit interrupt` 在 [native-driver.test.ts 第 343 行](../packages/node/src/agent/codex/native-driver.test.ts#L343) 期望目录中有 0 个 .env 文件，实际看到 1 个。单独跑该文件也是 41 项通过、1 项失败。另用同工具链从 #149 合并点全新导出、冻结离线安装和构建，单文件同样在该断言失败（41/42）。本票未改动旧 Node、OpenClaw 或锁文件。关闭 Vitest 文件并行后整套通过，1273 项通过、13 项跳过，耗时 144.54 秒。其中该单文件 42/42 通过。该结果不排除原用例在其他调度下再次失败。
+
+在本票已构建的检出目录运行以下两条追加命令。对照验证将上文 git archive 的 HEAD 换为 `a56e4b9c064f517e9d784b7e3cb73f27dbf0d6f8` 并重复安装、构建和第一条命令。
+
+```bash
+pnpm --filter @aichat/node test:run src/agent/codex/native-driver.test.ts
+pnpm --filter @aichat/node test:run --no-file-parallelism
+```
 
 ## 范围
 
