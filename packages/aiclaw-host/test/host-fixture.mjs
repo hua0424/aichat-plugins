@@ -42,9 +42,16 @@ async function world(t, limits) {
   let mock = await server();
   const children = new Set();
   t.after(async () => {
-    await Promise.all([...children].map(child => { const exit = once(child, 'exit'); child.kill('SIGKILL'); return exit; }));
+    // Let idle executors finish their close audit before removing the shared root.
+    await Promise.all([...children].map(async child => {
+      const exit = once(child, 'exit');
+      const timeout = setTimeout(() => child.kill('SIGKILL'), 5000);
+      child.kill('SIGTERM');
+      try { await exit; }
+      finally { clearTimeout(timeout); }
+    }));
     await mock.close();
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   });
   function config(path, settings) { writeFileSync(path, '// local config\n' + JSON.stringify(settings)); }
   function launch(args, { path = configPath, tty = false, preload } = {}) {
