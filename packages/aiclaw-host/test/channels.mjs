@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { groupApi, groupHeader, groupProtocol, mentionsTarget } from './groups.mjs';
 import { exact } from './history-rpc.mjs';
 
 export const channelProtocol = 'aiclaw.mock.channels.v1';
@@ -43,7 +44,7 @@ export function validResult(result, action, operationId, channelId) {
 
 // Membership and message durability belong to the mock. Host alone serializes
 // configuration, admission and reset. A retry can only look up its original decision.
-export function channelApi({ auth, root, instances, sockets, deliveries, current, json, send, trigger, faults, validResources, store, previews }) {
+export function channelApi({ auth, owner, root, instances, sockets, deliveries, current, json, send, trigger, faults, validResources, store, previews }) {
   const users = new Map(Object.entries(auth.users).map(([id, token]) => ['Bearer ' + token, id]));
   if (users.size !== Object.keys(auth.users).length || ![...users.values()].every(alias)) throw Error('Invalid users');
   const db = new DatabaseSync(join(root, 'channels.sqlite'));
@@ -57,24 +58,43 @@ export function channelApi({ auth, root, instances, sockets, deliveries, current
     if (row.members) channels.set(row.key, row.members);
     if (row.record && !deliveries.has(row.operationId)) deliveries.set(row.operationId, row.record);
   }
+  const groups = auth.server && groupApi({ db, auth, owner, users, instances, faults, json, changed });
   function roomFor(id, roomId) {
-    return auth.rooms.find(r => r.id === id && r.roomId === roomId &&
-      ((r.kind === 'private' && r.members.length === 1) || (r.kind === 'group' && r.admitted === true)));
+    const room = auth.rooms.find(r => r.id === id && r.roomId === roomId);
+    if (room?.kind === 'private' && room.members.length === 1) return room;
+    if (groups?.link(id, roomId)) return { kind: 'group', members: groups.participants(id, roomId, 'main') };
   }
   function participants(id, roomId, channelId) {
     const room = roomFor(id, roomId);
     if (!room) return [];
+    if (room.kind === 'group') return groups.participants(id, roomId, channelId);
     return channelId === 'main' ? room.members :
       (channels.get(key(id, roomId, channelId)) ?? []).filter(user => room.members.includes(user));
   }
   function member(record, user) {
     const { targetAiclawId, roomId, channel } = record.input;
+    if (groups?.link(targetAiclawId, roomId))
+      return groups.permitted(record, user);
     return channel && participants(targetAiclawId, roomId, channel.channelId).includes(user);
   }
   function reader(id, roomId, channelId, token) {
     const actor = users.get('Bearer ' + token);
     if (!participants(id, roomId, channelId).includes(actor)) throw Error('Not a channel member');
-    return store.reader(roomId, 1, { id, channelId, allowed: record => member(record, actor) });
+    const issued = groups?.stamp(id, roomId, channelId, actor);
+    return store.reader(roomId, 1, { id, channelId, actor, allowed: record =>
+      issued === groups?.stamp(id, roomId, channelId, actor) && member(record, actor) });
+  }
+  function revoked(id) {
+    return [...deliveries.values()].filter(r => r.input.targetAiclawId === id && r.audience && !r.final && !r.stopped &&
+      !member(r, r.input.triggerUserId)).map(r => r.input.deliveryId);
+  }
+  function changed() {
+    for (const [id, connection] of sockets) {
+      if (!current(connection) || !connection.token.groups) continue;
+      const list = revoked(id);
+      if (list.length) send(connection, 'mock.groups.revoked', { protocol: groupProtocol, aiclawId: id,
+        connectionEpoch: connection.epoch, deliveries: list });
+    }
   }
   function request(connection, payload) {
     const requestId = randomUUID();
@@ -89,7 +109,7 @@ export function channelApi({ auth, root, instances, sockets, deliveries, current
       const timer = setTimeout(close, 3000);
       connection.ws.once('close', close);
       pending.set(requestId, { connection, finish, payload });
-      send(connection, 'mock.channel.request', payload, requestId);
+      send(connection, 'mock.channel.request', faults.channelRequest?.(structuredClone(payload)) ?? payload, requestId);
     });
   }
   function receive(connection, frame) {
@@ -126,19 +146,31 @@ export function channelApi({ auth, root, instances, sockets, deliveries, current
         req.headersDistinct['x-aiclaw-channels']?.length !== 1 || req.headers['x-aiclaw-channels'] !== channelProtocol)
       return reply(400, 'INVALID_PROTOCOL');
     const input = await json(req, 300000);
+    const grouped = !!groups?.link(id, input?.roomId);
+    if (grouped && !groupHeader(req)) return reply(400, 'INVALID_PROTOCOL');
+    const mentions = grouped && input.action === 'message' ? input.mentions : undefined;
+    if (mentions !== undefined) delete input.mentions;
     if (!validCommand(input)) return reply(400, 'INVALID_ARGUMENT');
     const { roomId, channelId, commandId, action, generation = '1', revision = '1' } = input;
     const entry = instances.get(id);
     const room = roomFor(id, roomId);
     const group = key(id, roomId, channelId);
-    const permitted = () => roomFor(id, roomId)?.members.includes(actor) &&
+    const access = () => groups.stamp(id, roomId, action === 'create' ? 'main' : channelId, actor);
+    const original = grouped && access();
+    const permitted = () => (!grouped || (original && access() === original)) && roomFor(id, roomId)?.members.includes(actor) &&
       (action === 'create' || participants(id, roomId, channelId).includes(actor));
     if (!entry?.active || !entry.managed || !permitted()) return reply(404, 'CHANNEL_NOT_FOUND');
+    if (grouped && action === 'message') {
+      if (!mentionsTarget(mentions, id))
+        return reply(400, 'MENTION_REQUIRED');
+      input.mentions = mentions;
+    }
     const command = JSON.stringify([id, actor, commandId]);
     const digest = createHash('sha256').update(JSON.stringify(input)).digest('hex');
     const previous = commands.get(command);
+    if (previous && grouped && previous.access !== original) return reply(409, 'STALE_MEMBERSHIP');
     if (previous && previous.digest !== digest) return reply(409, 'REQUEST_CONFLICT');
-    const row = previous ?? { key: group, digest, operationId: randomUUID() };
+    const row = previous ?? { key: group, digest, access: original, operationId: randomUUID() };
     const save = () => {
       put.run(command, JSON.stringify(row));
       commands.set(command, row);
@@ -149,6 +181,7 @@ export function channelApi({ auth, root, instances, sockets, deliveries, current
       if (channels.has(group)) return reply(409, 'CHANNEL_EXISTS');
       if (!input.members.includes(actor) || !input.members.every(user => room.members.includes(user)))
         return reply(403, 'INVALID_MEMBERS');
+      if (grouped) groups.create(id, roomId, channelId, actor, input.members);
       row.members = input.members;
       row.status = 201;
       row.body = { channelId, members: row.members };
@@ -160,13 +193,22 @@ export function channelApi({ auth, root, instances, sockets, deliveries, current
     const connection = sockets.get(id);
     if (!current(connection) || connection.token.channels !== channelProtocol) return reply(503, 'CHANNELS_OFFLINE');
     if (pending.size >= 64) return reply(429, 'BUSY');
+    if (grouped && connection.token.groups !== groupProtocol) return reply(503, 'CHANNELS_OFFLINE');
     const { operationId } = row;
     const channel = { channelId, generation, revision };
     if (action === 'message' && !previous) {
       row.record = trigger({ id, roomId, channel, user: actor, text: input.text, deliveryId: operationId,
         configVersion: entry.configVersion });
+      if (grouped) {
+        row.record.input.message.mentions = [id];
+        row.record.audience = groups.audience(id, roomId, channelId);
+      }
     }
     if (!previous && action !== 'read') save();
+    if (grouped && faults.beforeChannel) {
+      await faults.beforeChannel();
+      if (!permitted()) return reply(404, 'CHANNEL_NOT_FOUND');
+    }
     const result = await request(connection, { protocol: channelProtocol, connectionEpoch: connection.epoch,
       aiclawId: id, operationId, roomId, action: previous ? 'lookup' : action, channel,
       ...(!previous && action === 'configure' && { resources: input.resources }),
@@ -180,9 +222,15 @@ export function channelApi({ auth, root, instances, sockets, deliveries, current
       for (const item of commands.values()) {
         if (item.key !== group || !item.record || !(item.status === 202 || item.body === 'RUN_BUSY')) continue;
         const record = deliveries.get(item.operationId);
+        if (grouped && !member(record, actor)) continue;
         const { message, channel } = record.input;
+        const invalid = grouped && !record.final && !member(record, message.senderId);
+        const published = grouped && record.final?.pointer.replyMessageId && previews.read(record).final;
+        if (published && actor !== message.senderId) delete published.runId;
         messages.push({ messageId: message.messageId, generation: channel.generation, senderId: message.senderId,
           text: message.body.text, ...(item.body === 'RUN_BUSY' ? { unread: true, executed: false, reason: item.body } :
+            grouped ? { state: record.final || record.stopped ? 'DONE' : 'BUSY',
+              ...(published && { final: published }), ...(actor === message.senderId && !invalid && { runId: record.runId }) } :
             { runId: record.runId, final: record.final?.pointer, warning: item.body.warning }) });
       }
       return reply(200, { ...result, members: participants(id, roomId, channelId), messages });
@@ -192,5 +240,5 @@ export function channelApi({ auth, root, instances, sockets, deliveries, current
     save();
     return respond();
   }
-  return { handle, receive, member, reader, close: () => db.close() };
+  return { handle, receive, member, reader, groups, revoked, close: () => db.close() };
 }
