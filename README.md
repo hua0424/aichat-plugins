@@ -8,6 +8,8 @@ HuLa-Server 与 AI 助手（openclaw 等）的通讯桥接服务。
 
 本轮 Server 对接使用独立回环 mock。[Markdown 结果附件 v1](docs/aiclaw-mock-markdown-result-v1.md)给出插件侧工作协议及离线校验；[Host INLINE 验收](docs/aiclaw-host-inline-acceptance.md)与[完整 Markdown 结果验收](docs/aiclaw-host-markdown-acceptance.md)记录了双适配器进程测试、恢复和授权下载。真实后端映射与上线验收安排在重构完成后。
 
+私聊主入口、群频道与空闲重置见[回环频道协议](docs/aiclaw-mock-channels-v1.md)和[双路径进程验收](docs/aiclaw-host-channels-acceptance.md)。离线构建后运行 `node packages/aiclaw-host/examples/channels.mjs` 可查看成员共享上下文、等待作答和换代。
+
 本机执行与第三方框架接入见 [Host agent 适配器详设](docs/aiclaw-host-adapter-design.md)、[作者最小接入](docs/aiclaw-host-adapter-quickstart.md) 和 [真实插件 Issue 草稿](docs/aiclaw-real-plugin-issue-draft.md)。
 
 ## 架构
