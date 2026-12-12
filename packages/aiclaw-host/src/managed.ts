@@ -13,7 +13,9 @@ type Reply = { type: 'probe'; ready: Ready } |
   { type: 'ended'; key: RunKey; end: End; idle: boolean };
 type ProcessIdentity = { pid: number; parent: number; group: number; start: string };
 export type ExecutorIdentity = ProcessIdentity & { bootId: string };
-type Hooks = { prepared?: (identity: ExecutorIdentity) => void; opened?: (nativeRef?: string) => void;
+type Hooks = {
+  permit?: (stage: 'go' | 'start') => Promise<void>;
+  prepared?: (identity: ExecutorIdentity) => void; opened?: (nativeRef?: string) => void;
   question?: (update: QuestionUpdate) => void;
   preview?: (update: PreviewUpdate) => void };
 
@@ -137,6 +139,10 @@ export class ManagedExecutor {
     const original = await this.#spawned;
     if (!original || !this.available) return;
     if (this.#idle && (command.type !== 'go' || !this.matches(command))) throw Error('Session mismatch');
+    if (hooks.permit) {
+      await hooks.permit('go');
+      if (!this.available) return;
+    }
     hooks.prepared?.(original);
     this.#idle = undefined;
     const child = this.#child;
@@ -148,13 +154,17 @@ export class ManagedExecutor {
     const onClose = () => {
       void this.#stopped.then(clean => finish(clean && !timedOut && (reply?.type !== 'ended' || !reply.idle) ? reply : undefined));
     };
-    const onMessage = (message: Reply) => {
+    const onMessage = async (message: Reply) => {
       if (!message || timedOut || reply || this.#closing) return;
       if (command.type === 'probe' && message.type === 'probe') reply = message;
       if (command.type !== 'go' || !('key' in message) || runKey(message.key) !== runKey(command.key)) return;
       if (message.type === 'opened' && !opened) {
         opened = true;
         try {
+          if (hooks.permit) {
+            await hooks.permit('start');
+            if (!this.available) return;
+          }
           hooks.opened?.(message.nativeRef);
           this.#send({ type: 'start', key: command.key });
         } catch { void this.close(); }

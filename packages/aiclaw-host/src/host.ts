@@ -17,6 +17,7 @@ import { save, saveBytes } from './storage.js';
 import { historyPage, historyState } from './history.js';
 import { channelKey, channelProtocol, completeChoice, configure, directory, resetState, sameVersion,
   sessionKey, validChannel, type ChannelLedger, type ChannelResult, type ChannelVersion } from './channels.js';
+import { groupProtocol, matchesPermit, revocations } from './groups.js';
 import { alias, managementProtocol, resolveAgent, validChoice, type Choice } from './resources.js';
 
 type Phase = 'queued' | 'go_committed' | 'running' | 'waiting_input' | 'recovering' | 'settled';
@@ -24,6 +25,8 @@ type Outbox = { digest: string; status?: 'confirmed' | 'rejected'; reason?: stri
   ({ payload: Result; markdown?: never } | { markdown: MarkdownFile; payload?: never });
 interface Delivery extends QuestionLedger {
   input: Trigger & { resources?: Partial<Choice>; channel?: ChannelVersion };
+  triggerDigest?: string;
+  revoked?: boolean;
   directory?: string;
   sessionRef?: string;
   copies: number;
@@ -128,6 +131,8 @@ export class Host {
     if (ledger.channels && !identity.managed?.channels) throw Error('Channel ledger requires channel negotiation');
     if (identity.managed?.channels && Object.values(ledger.deliveries).some(d => !d.input.channel))
       throw Error('Channel mode requires a separate instance');
+    if (!identity.managed?.groups && Object.values(ledger.deliveries).some(d => d.triggerDigest))
+      throw Error('Group ledger requires group negotiation');
     this.#ledger = ledger;
     this.#profileFloor = BigInt(ledger.profileFloor ?? '0');
     for (const delivery of Object.values(ledger.deliveries)) {
@@ -273,6 +278,7 @@ export class Host {
       if (this.#identity.managed) {
         if (!previewOffered(this.#identity.origin, true)) throw new ProtocolError('login', 'Loopback host required');
         headers['X-AIClaw-Management'] = managementProtocol;
+        if (this.#identity.managed.groups) headers['X-AIClaw-Groups'] = groupProtocol;
         if (this.#identity.managed.channels) headers['X-AIClaw-Channels'] = channelProtocol;
       }
       if (offer) headers['X-AIClaw-Run-Preview'] = previewProtocol;
@@ -287,6 +293,8 @@ export class Host {
         throw new ProtocolError('login', 'Management protocol unavailable');
       if (this.#identity.managed?.channels && reply.capabilities.channels?.protocol !== channelProtocol)
         throw new ProtocolError('login', 'Channels protocol unavailable');
+      if (this.#identity.managed?.groups && reply.capabilities.groups?.protocol !== groupProtocol)
+        throw new ProtocolError('login', 'Groups protocol unavailable');
       this.#token = reply.accessToken;
       this.#maxText = Math.min(inlineLimit, reply.capabilities.maxTextBytes);
       this.#maxMarkdown = markdownCapability(this.#identity.origin, this.#identity.mockMarkdownResult,
@@ -400,7 +408,7 @@ export class Host {
     this.#acks.set(id, { delivery, expires: performance.now() + 800 * (retries + 1), retries, recovery });
     const { deliveryId, connectionEpoch } = delivery.input;
     this.#send(connection, receiptOnly ? 'aiclaw.receipt.query' : 'aiclaw.received',
-      receiptOnly ? { deliveryId } : { deliveryId, connectionEpoch }, id);
+      { deliveryId, ...(!receiptOnly && { connectionEpoch }), triggerDigest: delivery.triggerDigest }, id);
   }
 
   #recoverReceipts(connection: Connection) {
@@ -458,7 +466,7 @@ export class Host {
   }
 
   #sendPreview(delivery: Delivery, stream: LivePreview, update: PreviewUpdate) {
-    if (stream.stopped || delivery.conflict) return;
+    if (stream.stopped || delivery.revoked || delivery.conflict) return;
     const connection = this.#connection;
     if (!connection || !this.#isReady(connection) || !this.#previewEnabled ||
         connection.ws.bufferedAmount > previewLimits.socketBytes) {
@@ -559,6 +567,8 @@ export class Host {
     if (!validChannel(nested) || nested.channelId !== channel.channelId || !sameVersion(channel, nested) ||
         action !== 'message' || !input || input.roomId !== roomId || input.targetAiclawId !== aiclawId ||
         input.connectionEpoch !== connection.epoch || input.deliveryId !== operationId ||
+        (input.message.mentions.length && (!managed.groups || input.message.mentions.length !== 1 ||
+          input.message.mentions[0] !== aiclawId)) ||
         this.#ledger.deliveries[keyOf(operationId)] || input.message.kind !== 'TEXT')
       return finish({ error: 'INVALID_ARGUMENT' });
     if (!completeChoice(current.resources, managed.policy) || !current.sessionRef)
@@ -569,11 +579,56 @@ export class Host {
       item.input.channel && !item.notFound && item.phase !== 'settled' &&
       (this.#ledger.sessions[sessionKey(item.input)]?.config.cwd ?? item.directory) === cwd);
     const delivery: Delivery = { input: { ...input, channel, resources: current.resources },
+      triggerDigest: managed.groups ? sha(JSON.stringify(payload.trigger)) : undefined,
       directory: cwd, copies: 1, sessionRef: current.sessionRef };
     this.#ledger.deliveries[keyOf(operationId)] = delivery;
     ledger.states[scope] = { ...current, locked: true };
     finish({ deliveryId: input.deliveryId, sessionRef: current.sessionRef, ...(shared && { warning: 'SHARED_DIRECTORY' }) });
     this.#receiptRequest(connection, delivery, false);
+  }
+
+  #reportStopped(delivery: Delivery) {
+    const connection = this.#connection;
+    if (!connection || !this.#isReady(connection) || !delivery.revoked ||
+        !(delivery.notFound || delivery.phase === 'settled')) return;
+    this.#send(connection, 'mock.groups.stopped', { protocol: groupProtocol, connectionEpoch: connection.epoch,
+      aiclawId: this.#identity.aiclawId, deliveryId: delivery.input.deliveryId });
+  }
+
+  // The Server derives this list from durable membership changes, including
+  // losses while offline. Mark the delivery before any recovery query or GO.
+  #revoke(connection: Connection, input: unknown) {
+    const ids = revocations(input, this.#identity.aiclawId, connection.epoch!);
+    if (!ids) throw new ProtocolError('ws', 'Invalid group revocations');
+    const affected: Delivery[] = [];
+    for (const id of ids) {
+      const delivery = this.#ledger.deliveries[keyOf(id)];
+      if (!delivery?.input.message.mentions.length) continue;
+      if (delivery.revoked) {
+        this.#reportStopped(delivery);
+        continue;
+      }
+      delivery.revoked = true;
+      affected.push(delivery);
+      if (!delivery.runId) delivery.notFound = true;
+      else {
+        invalidateQuestions(delivery);
+        this.#questions.get(delivery.runId)?.request({ action: 'revoke' });
+        if (delivery.outbox && !delivery.outbox.status) delivery.outbox.status = 'rejected';
+      }
+    }
+    if (affected.length) this.#persist();
+    for (const delivery of affected) this.#reportStopped(delivery);
+  }
+
+  async #permit(delivery: Delivery, stage: 'go' | 'start') {
+    const connection = this.#connection;
+    if (delivery.revoked || !connection || !this.#isReady(connection)) throw Error('Group unavailable');
+    const body = { deliveryId: delivery.input.deliveryId, runId: delivery.runId!, connectionEpoch: connection.epoch!, stage };
+    const response = await this.#request('management', '/api/v2/mock/plugin/groups/permit',
+      { headers: { 'X-AIClaw-Groups': groupProtocol }, body, timeout: 3000 });
+    if (!matchesPermit(await parseJson(response, 'management'), body) || delivery.revoked || !this.#isReady(connection))
+      throw Error('Group permission expired');
   }
 
   #handle(connection: Connection, incoming: { v: unknown; type: string; payload: Record<string, unknown>; requestId?: string }) {
@@ -603,11 +658,13 @@ export class Host {
       this.#relogin = false;
       this.#lastPong = this.#lastPing = performance.now();
       this.#lastHeartbeat = this.#lastPing - 60_000;
+      if (this.#identity.managed?.groups) this.#revoke(connection, payload.groups);
       connection.recovery = Object.values(this.#ledger.deliveries).values();
       this.#recoverReceipts(connection);
       this.#wakeProfile();
       return;
     }
+    if (type === 'mock.groups.revoked' && this.#identity.managed?.groups) return this.#revoke(connection, payload);
     if (type === 'ws.pong') this.#lastPong = performance.now();
     if (type === 'mock.preview.fenced' && this.#previewEnabled && payload.protocol === previewProtocol &&
         opaque(payload.runId) && payload.connectionEpoch === connection.epoch) {
@@ -618,7 +675,7 @@ export class Host {
         payload.protocol === questionProtocol && payload.connectionEpoch === connection.epoch && opaque(payload.runId)) {
       const delivery = this.#findRun(payload.runId);
       const live = this.#questions.get(payload.runId);
-      const allowed = delivery && !delivery.conflict && delivery.input.triggerUserId === payload.triggerUserId &&
+      const allowed = delivery && !delivery.revoked && !delivery.conflict && delivery.input.triggerUserId === payload.triggerUserId &&
         delivery.input.deliveryId === payload.deliveryId && !this.#closed && !this.#requestAuth;
       const result = allowed && live ? live.request(payload.input) : { status: 409 };
       this.#send(connection, 'mock.questions.response', { protocol: questionProtocol, runId: payload.runId,
@@ -781,7 +838,7 @@ export class Host {
     const outbox = delivery.outbox;
     // A socket owns at most one immutable outbox entry. Its replacement can claim immediately.
     connection.sending = outbox;
-    const owns = () => this.#isReady(connection) && connection.sending === outbox && delivery.outbox === outbox;
+    const owns = () => !delivery.revoked && this.#isReady(connection) && connection.sending === outbox && delivery.outbox === outbox;
     try {
       const payload = outbox.markdown ? await this.#prepareMarkdown(connection, delivery, outbox.markdown, owns) : outbox.payload;
       if (!payload || !owns()) return;
@@ -826,13 +883,14 @@ export class Host {
 
   #recordResult(delivery: Delivery, session: SessionLock | undefined, payload: Result) {
     delivery.phase = 'settled';
-    delivery.outbox = { payload, digest: resultDigest(payload) };
+    delivery.outbox = { payload, digest: resultDigest(payload), ...(delivery.revoked && { status: 'rejected' }) };
     if (session && session.slot === delivery.runId) delete session.slot;
   }
 
   #settle(delivery: Delivery, session: SessionLock | undefined, payload: Result) {
     this.#recordResult(delivery, session, payload);
     this.#persist();
+    this.#reportStopped(delivery);
   }
 
   #recordMarkdown(delivery: Delivery, session: SessionLock, text: string) {
@@ -917,7 +975,7 @@ export class Host {
         this.#units.add(unit);
         const locked = session;
         const available = () => {
-          if (delivery.conflict || this.#closed || this.#requestAuth) throw Error('Delivery blocked');
+          if (delivery.revoked || delivery.conflict || this.#closed || this.#requestAuth) throw Error('Delivery blocked');
         };
         const live = this.#previewEnabled && this.#previews.size < previewLimits.hostRuns &&
           ready.capabilities.some(cap => cap === 'textDelta' || cap === 'thinkingSummary' || cap === 'tools')
@@ -927,12 +985,14 @@ export class Host {
           this.#previews.set(key.runId, live);
         }
         command.questions = this.#questionsEnabled;
+        const grouped = input.channel && input.message.mentions.length === 1;
         const questions = new LiveQuestions(delivery, waiting => {
           delivery.phase = waiting ? 'waiting_input' : 'running';
           this.#persist();
         }, message => unit.question(key, message));
         try {
           const reply = await unit.run(command, 120_000, {
+            permit: grouped ? stage => this.#permit(delivery, stage) : undefined,
             prepared: executor => {
               available();
               if (!this.#meetsFloor(profile.configVersion, input)) throw new ProfileVersionUnavailable();
@@ -944,7 +1004,8 @@ export class Host {
             },
             opened: nativeRef => {
               available();
-              if (command.questions && ready.questionMode === 'same_run') this.#questions.set(key.runId, questions);
+              if (grouped || (command.questions && ready.questionMode === 'same_run'))
+                this.#questions.set(key.runId, questions);
               if (input.channel && nativeRef) {
                 // Retain only a fingerprint across reset. A create returning another
                 // generation's context must never reach the executor's start signal.
@@ -960,7 +1021,7 @@ export class Host {
               const connection = this.#connection;
               if (connection && this.#isReady(connection)) this.#heartbeat(connection, runId!, 'RUNNING');
             },
-            question: update => questions.update(update),
+            question: update => { if (!delivery.revoked) questions.update(update); },
             preview: live && (update => this.#sendPreview(delivery, live, update)),
           });
           this.#questions.delete(key.runId);
@@ -970,7 +1031,9 @@ export class Host {
           if (reply.idle && unit.matches(command)) this.#idle.set(room, unit);
           started = false;
           const { end } = reply;
-          if (delivery.questionFailure) {
+          if (delivery.revoked) {
+            this.#settle(delivery, session, { state: 'CANCELLED' });
+          } else if (delivery.questionFailure) {
             this.#settle(delivery, session, { state: 'FAILED', failureCode: delivery.questionFailure });
           } else if (end.kind === 'completed') {
             const text = markdown(end.text);
@@ -987,7 +1050,7 @@ export class Host {
           else if (end.kind === 'no_reply') this.#settle(delivery, session, { state: 'NO_REPLY' });
           else this.#settle(delivery, session, { state: 'FAILED', failureCode: 'ADAPTER_FAILED' });
           // Persist first. A lost preview acknowledgement must never lose the terminal outbox.
-          if (live && !delivery.conflict) await this.#fencePreview(key.runId, live).catch(() => {});
+          if (live && !delivery.conflict && !delivery.revoked) await this.#fencePreview(key.runId, live).catch(() => {});
           return;
         } catch (error) {
           if (!(error instanceof ProfileVersionUnavailable)) throw error;

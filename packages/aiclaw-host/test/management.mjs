@@ -88,7 +88,7 @@ export function managementApi({ auth, root, instances, sockets, runs, faults, no
           else if (action === 'stop' && keys()) entry.active = false;
           else if (action === 'start' && keys()) entry.active = true;
           else if (action !== 'rotate' || !keys()) return invalid();
-          if ([...runs.values()].some(run => run.input.targetAiclawId === id && !run.final))
+          if ([...runs.values()].some(run => run.input.targetAiclawId === id && !run.final && !run.stopped))
             return reply(409, 'INSTANCE_BUSY');
           entry.revision++;
           entry.secret = randomUUID();

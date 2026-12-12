@@ -1,0 +1,37 @@
+{
+  "protocol": "aiclaw.mock.groups.v1",
+  "accept": [
+    {"action":"switch","enabled":true,"commandId":"open"},
+    {"action":"preset","id":"first","rooms":["team"],"commandId":"allow"},
+    {"action":"preset","id":"first","rooms":[],"commandId":"withdraw"},
+    {"action":"invite","id":"first","roomId":"team","commandId":"invite"},
+    {"action":"remove","id":"first","roomId":"team","commandId":"remove"},
+    {"action":"leave","roomId":"team","commandId":"exit"},
+    {"action":"inviteUser","roomId":"team","user":"bob","commandId":"offer"},
+    {"action":"join","roomId":"team","commandId":"join"},
+    {"action":"kick","roomId":"team","user":"bob","commandId":"kick"},
+    {"action":"block","id":"first","blocked":true,"commandId":"block"},
+    {"action":"blockUser","id":"first","user":"bob","blocked":false,"commandId":"unblock"},
+    {"action":"addMember","id":"first","roomId":"team","channelId":"plan","user":"bob","commandId":"add"},
+    {"action":"removeMember","id":"first","roomId":"team","channelId":"plan","user":"bob","commandId":"drop"},
+    {"action":"joinChannel","id":"first","roomId":"team","channelId":"plan","commandId":"enter"},
+    {"action":"removeTarget","id":"first","roomId":"team","channelId":"plan","commandId":"detach"}
+  ],
+  "reject": [
+    {"action":"switch","enabled":"true","commandId":"open"},
+    {"action":"preset","id":"first","rooms":["team","team"],"commandId":"allow"},
+    {"action":"invite","id":"first","roomId":"team","admin":"alice","commandId":"forge"},
+    {"action":"remove","id":"first","roomId":"team","runId":"r","commandId":"stop"},
+    {"action":"join","roomId":"team","memberEpoch":"0","commandId":"join"},
+    {"action":"block","id":"first","blocked":true,"user":"bob","commandId":"spoof"},
+    {"action":"addMember","id":"first","roomId":"team","channelId":"main","user":"bob","commandId":"add"},
+    {"action":"approve","id":"first","commandId":"approve"},
+    {"action":"answer","id":"first","commandId":"answer"},
+    {"action":"stop","id":"first","commandId":"stop"}
+  ],
+  "mentions": [[true,["first"]],[true,["first","first"]],[false,[]],[false,["second"]],[false,["first","second"]],[false,"@first"],[false,null]],
+  "revoked": {"protocol":"aiclaw.mock.groups.v1","aiclawId":"first","connectionEpoch":"e","deliveries":["d"]},
+  "badRevocations": [{"protocol":"old"},{"aiclawId":"second"},{"connectionEpoch":"old"},{"deliveries":[null]},{"deliveries":"d"},{"user":"bob"}],
+  "permit": {"protocol":"aiclaw.mock.groups.v1","deliveryId":"d","runId":"r","connectionEpoch":"e","stage":"go"},
+  "badPermits": [{"protocol":"old"},{"runId":"other"},{"deliveryId":"other"},{"connectionEpoch":"old"},{"stage":"start"},{"approved":true}]
+}
