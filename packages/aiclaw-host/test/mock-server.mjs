@@ -6,24 +6,25 @@ import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 
 import { markdownStore, protocol, visible } from './markdown-store.mjs';
+import { questionProtocol, questionRpc } from './question-rpc.mjs';
 import { previewProtocol, previewStore } from './preview-store.mjs';
 
 const MAX_TEXT = 262144;
 const sha = data => createHash('sha256').update(data).digest('hex');
 const encode = (type, payload, requestId) => JSON.stringify({ v: 2, type, requestId, payload });
 
-async function json(req) {
+async function json(req, limit = 2 * 1024 * 1024) {
   let bytes = 0;
   const chunks = [];
   for await (const chunk of req) {
     bytes += chunk.length;
-    if (bytes > 2 * 1024 * 1024) throw Error('request too large');
+    if (bytes > limit) throw Error('request too large');
     chunks.push(chunk);
   }
   return JSON.parse(Buffer.concat(chunks).toString());
 }
 
-export async function createMock({ now = Date.now, root, port = 0, limits, streaming = false, onGrant } = {}) {
+export async function createMock({ now = Date.now, root, port = 0, limits, streaming = false, questions = false, onGrant } = {}) {
   const instances = new Map();
   const tokens = new Map();
   const tickets = new Map();
@@ -68,6 +69,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
   const send = (connection, type, payload, requestId) => connection.ws.send(encode(type, payload, requestId));
   const authorized = (record, id) => record && record.input.targetAiclawId === id && visible(record) && instances.get(id)?.active &&
     deliveries.get(record.input.deliveryId) === record;
+  const interactions = questions && questionRpc({ runs, sockets, authorized, instances, now, send, json, faults });
   function trigger({ id = 'a', deliveryId, roomId = 'room', text = 'hello', configVersion = '1',
     deadline = now() + 60_000, media, kind = 'IMAGE' }) {
     const connection = sockets.get(id);
@@ -166,12 +168,17 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
           { protocol, maxAttachmentBytes: store.config.maxAttachmentBytes };
         const runPreview = streaming && req.headers['x-aiclaw-run-preview'] === previewProtocol
           ? (Object.hasOwn(faults, 'previewCapability') ? faults.previewCapability : { protocol: previewProtocol }) : undefined;
-        tokens.set(accessToken, { id: aiclawId, revision: instance.revision, expiry, markdownResult, runPreview });
+        const negotiated = questions && req.headers['x-aiclaw-questions'] === questionProtocol
+          ? { protocol: faults.questionProtocol ?? questionProtocol } : undefined;
+        tokens.set(accessToken, { id: aiclawId, revision: instance.revision, expiry, markdownResult, runPreview, questions: negotiated });
         return reply(200, { aiclawId, accessToken, expiresAt: new Date(expiry).toISOString(),
-          capabilities: { maxTextBytes: MAX_TEXT, markdownResult, runPreview } });
+          capabilities: { maxTextBytes: MAX_TEXT, markdownResult, runPreview, questions: negotiated } });
       }
       const download = /^\/api\/v2\/mock\/messages\/([^/]+)\/attachments\/([^/]+)\/content$/.exec(url.pathname);
       if (download) return await store.download(req, res, decodeURIComponent(download[1]), decodeURIComponent(download[2]), reply);
+      const questionRead = /^\/api\/v2\/mock\/runs\/([^/]+)\/questions$/.exec(url.pathname);
+      if (interactions && questionRead)
+        return await interactions.handle(req, res, decodeURIComponent(questionRead[1]), reply);
       const previewRead = /^\/api\/v2\/mock\/runs\/([^/]+)\/preview$/.exec(url.pathname);
       if (streaming && previewRead) {
         res.setHeader('Cache-Control', 'private, no-store');
@@ -330,6 +337,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
           actorType: 'AICLAW', connectionEpoch: connection.epoch, serverTime: new Date(now()).toISOString(), heartbeatIntervalMs: 25000 });
       }
       if (sockets.get(connection.id) !== connection || !instances.get(connection.id)?.active) return;
+      if (interactions && type === 'mock.questions.response') return interactions.receive(connection, requestId, payload);
       if (type === 'mock.preview.update' || type === 'mock.preview.fence') {
         const receive = (value = payload) => {
           const instance = instances.get(connection.id);
@@ -358,6 +366,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
             record.runId = `run-${++counters.grants}`;
             store.commit(record);
             runs.set(record.runId, record);
+            if (interactions && connection.token.questions?.protocol === questionProtocol) interactions.watch(record);
             onGrant?.(record);
           }
           if (faults.dropReceipt > 0) { faults.dropReceipt--; return; }
@@ -381,7 +390,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
   await once(server, 'listening');
   return {
     origin: `http://127.0.0.1:${server.address().port}`, instances, sockets, deliveries, counters, frames, faults, attachmentReads, resultAttempts,
-    addInstance, revoke, trigger, store, previews,
+    addInstance, revoke, trigger, store, previews, interactions,
     async refresh(id, runId) {
       const connection = sockets.get(id);
       if (!authorized(runs.get(runId), id) || connection?.ws.readyState !== WebSocket.OPEN)
@@ -408,6 +417,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       });
     },
     async close() {
+      if (interactions) interactions.close();
       for (const ws of wss.clients) ws.terminate();
       wss.close();
       await new Promise(resolve => server.close(resolve));
@@ -418,8 +428,9 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const streaming = process.argv.includes('--stream');
-  const mock = await createMock({ streaming, onGrant: streaming ? record => {
-    const reader = mock.store.reader(record.input.roomId, record.memberEpoch);
+  const questions = process.argv.includes('--questions');
+  const mock = await createMock({ streaming, questions, onGrant: streaming || questions ? record => {
+    const reader = questions ? mock.interactions.reader(record) : mock.store.reader(record.input.roomId, record.memberEpoch);
     console.log(JSON.stringify({ runId: record.runId, deliveryId: record.input.deliveryId, reader }));
   } : undefined });
   mock.addInstance('a', 'fixture-secret');

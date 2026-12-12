@@ -11,12 +11,14 @@ import { frame, inlineLimit, markdown, markdownContentType, markdownProtocol, ma
   resultDigest, sha, trigger, utc, version, type MarkdownResult, type Result, type Trigger } from './protocol.js';
 import { markdownCapability, markdownFilename, verifiedMarkdownPath, type MarkdownFile } from './markdown-result.js';
 import { previewLimits, previewOffered, previewProtocol, type PreviewUpdate } from './run-preview.js';
+import { questionProtocol } from './questions.js';
+import { invalidateQuestions, LiveQuestions, type QuestionLedger } from './live-questions.js';
 import { save, saveBytes } from './storage.js';
 
-type Phase = 'queued' | 'go_committed' | 'running' | 'recovering' | 'settled';
+type Phase = 'queued' | 'go_committed' | 'running' | 'waiting_input' | 'recovering' | 'settled';
 type Outbox = { digest: string; status?: 'confirmed' | 'rejected'; reason?: string } &
   ({ payload: Result; markdown?: never } | { markdown: MarkdownFile; payload?: never });
-interface Delivery {
+interface Delivery extends QuestionLedger {
   input: Trigger;
   copies: number;
   conflict?: boolean;
@@ -100,6 +102,8 @@ export class Host {
   #maxText = inlineLimit;
   #maxMarkdown?: number;
   #previewEnabled = false;
+  #questionsEnabled = false;
+  readonly #questions = new Map<string, LiveQuestions>();
   readonly #previews = new Map<string, LivePreview>();
 
   constructor(readonly configPath: string, readonly root: string, readonly selector?: string,
@@ -116,7 +120,9 @@ export class Host {
     this.#profileFloor = BigInt(ledger.profileFloor ?? '0');
     for (const delivery of Object.values(ledger.deliveries)) {
       const session = ledger.sessions[keyOf(delivery.input.roomId)];
-      if (delivery.phase === 'go_committed' || delivery.phase === 'running') delivery.phase = 'recovering';
+      invalidateQuestions(delivery);
+      if (delivery.phase === 'go_committed' || delivery.phase === 'running' || delivery.phase === 'waiting_input')
+        delivery.phase = 'recovering';
       if (delivery.runId && (delivery.phase === 'queued' ||
           (delivery.phase === 'recovering' && !delivery.key && !delivery.executor))) {
         this.#recordResult(delivery, session, { state: 'FAILED', failureCode: 'LOCAL_EXECUTION_UNAVAILABLE' });
@@ -250,8 +256,12 @@ export class Host {
     if (!this.#token) {
       const { aiclawId, instanceSecret } = this.#identity;
       const offer = previewOffered(this.#identity.origin, this.#identity.mockRunPreview);
+      const questions = previewOffered(this.#identity.origin, this.#identity.mockQuestions);
+      const headers: Record<string, string> = {};
+      if (offer) headers['X-AIClaw-Run-Preview'] = previewProtocol;
+      if (questions) headers['X-AIClaw-Questions'] = questionProtocol;
       const reply = await parseJson(await this.#request('login', '/api/v2/plugin/session',
-        { body: { aiclawId, instanceSecret }, headers: offer ? { 'X-AIClaw-Run-Preview': previewProtocol } : undefined }), 'login');
+        { body: { aiclawId, instanceSecret }, headers }), 'login');
       if (reply?.aiclawId !== aiclawId) throw new ProtocolError('login', 'Login identity mismatch');
       if (!opaque(reply.accessToken) || !utc(reply.expiresAt) ||
           !Number.isSafeInteger(reply.capabilities?.maxTextBytes) || reply.capabilities.maxTextBytes < 1)
@@ -260,6 +270,7 @@ export class Host {
       this.#maxText = Math.min(inlineLimit, reply.capabilities.maxTextBytes);
       this.#maxMarkdown = markdownCapability(this.#identity.origin, this.#identity.mockMarkdownResult,
         reply.capabilities.markdownResult);
+      this.#questionsEnabled = questions && reply.capabilities.questions?.protocol === questionProtocol;
       this.#previewEnabled = offer && reply.capabilities.runPreview?.protocol === previewProtocol;
     }
     await this.#refreshProfile();
@@ -411,8 +422,8 @@ export class Host {
     if (now - this.#lastHeartbeat >= 60_000) {
       this.#lastHeartbeat = now;
       for (const {runId, phase} of Object.values(this.#ledger.deliveries)) {
-        if (phase !== 'queued' && phase !== 'go_committed' && phase !== 'running') continue;
-        this.#heartbeat(connection, runId!, phase === 'running' ? 'RUNNING' : 'QUEUED');
+        if (phase !== 'queued' && phase !== 'go_committed' && phase !== 'running' && phase !== 'waiting_input') continue;
+        this.#heartbeat(connection, runId!, phase === 'running' || phase === 'waiting_input' ? 'RUNNING' : 'QUEUED');
       }
     }
     if (!connection.sending) void this.#flush(connection).catch(error =>
@@ -508,6 +519,17 @@ export class Host {
       const fence = this.#previews.get(payload.runId)?.fence;
       if (fence?.connection === connection && fence.requestId === requestId) fence.resolve();
     }
+    if (type === 'mock.questions.request' && this.#questionsEnabled && opaque(requestId) &&
+        payload.protocol === questionProtocol && payload.connectionEpoch === connection.epoch && opaque(payload.runId)) {
+      const delivery = this.#findRun(payload.runId);
+      const live = this.#questions.get(payload.runId);
+      const allowed = delivery && !delivery.conflict && delivery.input.triggerUserId === payload.triggerUserId &&
+        delivery.input.deliveryId === payload.deliveryId && !this.#closed && !this.#requestAuth;
+      const result = allowed && live ? live.request(payload.input) : { status: 409 };
+      this.#send(connection, 'mock.questions.response', { protocol: questionProtocol, runId: payload.runId,
+        connectionEpoch: connection.epoch, ...result }, requestId);
+      return;
+    }
     if (type === 'aiclaw.trigger') {
       const input = trigger(payload);
       if (!input || input.targetAiclawId !== this.#identity.aiclawId || input.connectionEpoch !== connection.epoch) return;
@@ -561,7 +583,7 @@ export class Host {
       const terminal = delivery?.outbox?.payload ?? (delivery && this.#markdownSnapshot(delivery));
       this.#send(connection, 'run.snapshot', terminal ? { runId: payload.runId, ...terminal, terminal: true } : {
         runId: payload.runId, state: delivery?.phase === 'queued' || delivery?.phase === 'go_committed' ? 'QUEUED' :
-          delivery?.phase === 'running' ? 'RUNNING' : 'UNKNOWN_AFTER_RESTART', terminal: false,
+          delivery?.phase === 'running' || delivery?.phase === 'waiting_input' ? 'RUNNING' : 'UNKNOWN_AFTER_RESTART', terminal: false,
       }, requestId);
     }
     if ((type === 'history.sessions.query' || type === 'history.records.query') && opaque(requestId))
@@ -574,7 +596,8 @@ export class Host {
     const records = type === 'history.records.query';
     const items = records ? Object.values(this.#ledger.deliveries)
       .filter(delivery => session && this.#ledger.sessions[keyOf(delivery.input.roomId)] === session && delivery.runId)
-      .map(delivery => ({ runId: delivery.runId, state: delivery.outbox?.payload?.state ?? delivery.phase }))
+      .map(delivery => ({ runId: delivery.runId, state: delivery.outbox?.payload?.state ??
+        (delivery.phase === 'waiting_input' ? 'running' : delivery.phase) }))
       : sessions.map(item => ({ sessionRef: item.ref, frameworkId: item.config.address.frameworkId }));
     const tag = sha(JSON.stringify([this.#identity.aiclawId, type, payload.sessionRef ?? null])).slice(0, 24);
     const cursor = typeof payload.cursor === 'string' ? payload.cursor : '';
@@ -800,6 +823,11 @@ export class Host {
           command.preview = true;
           this.#previews.set(key.runId, live);
         }
+        command.questions = this.#questionsEnabled;
+        const questions = new LiveQuestions(delivery, waiting => {
+          delivery.phase = waiting ? 'waiting_input' : 'running';
+          this.#persist();
+        }, message => unit.question(key, message));
         try {
           const reply = await unit.run(command, 120_000, {
             prepared: executor => {
@@ -813,6 +841,7 @@ export class Host {
             },
             opened: nativeRef => {
               available();
+              if (command.questions && ready.questionMode === 'same_run') this.#questions.set(key.runId, questions);
               locked.nativeRef = nativeRef;
               locked.opened = true;
               delivery.phase = 'running';
@@ -820,14 +849,19 @@ export class Host {
               const connection = this.#connection;
               if (connection && this.#isReady(connection)) this.#heartbeat(connection, runId!, 'RUNNING');
             },
+            question: update => questions.update(update),
             preview: live && (update => this.#sendPreview(delivery, live, update)),
           });
+          this.#questions.delete(key.runId);
+          invalidateQuestions(delivery);
           if (reply?.type !== 'ended' || reply.end.kind === 'unknown' || reply.end.evidence.ref !== endRef(key))
             throw Error('Unknown attempt');
           if (reply.idle && unit.matches(command)) this.#idle.set(room, unit);
           started = false;
           const { end } = reply;
-          if (end.kind === 'completed') {
+          if (delivery.questionFailure) {
+            this.#settle(delivery, session, { state: 'FAILED', failureCode: delivery.questionFailure });
+          } else if (end.kind === 'completed') {
             const text = markdown(end.text);
             const byteSize = Buffer.byteLength(text);
             if (byteSize > inlineLimit) {
@@ -847,6 +881,8 @@ export class Host {
         } catch (error) {
           if (!(error instanceof ProfileVersionUnavailable)) throw error;
         } finally {
+          this.#questions.delete(key.runId);
+          invalidateQuestions(delivery);
           if (live) this.#previews.delete(key.runId);
           if (!unit.matches(command)) {
             if (this.#idle.get(room) === unit) this.#idle.delete(room);

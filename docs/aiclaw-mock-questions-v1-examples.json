@@ -1,0 +1,41 @@
+{
+  "protocol": "aiclaw.mock.questions.v1",
+  "card": {
+    "interactionId": "4856b129-3765-4579-88ce-02bb2989a447",
+    "expiresAt": 1800000060000,
+    "questions": [
+      {"id":"route","text":"路线","multiple":false,"freeText":false,"secret":false,"options":[{"value":"1","label":"园林"},{"value":"2","label":"海岸"}]},
+      {"id":"days","text":"日期","multiple":true,"freeText":false,"secret":false,"options":[{"value":"a","label":"周一"},{"value":"b","label":"周二"}]},
+      {"id":"notes","text":"其他安排","multiple":false,"freeText":true,"secret":false,"optional":true},
+      {"id":"meal","text":"午餐","multiple":false,"freeText":true,"secret":false,"options":[{"value":"a","label":"面食"}]}
+    ]
+  },
+  "accept": [
+    {"action":"answer","interactionId":"4856b129-3765-4579-88ce-02bb2989a447","answer":{"kind":"answered","values":{"route":{"selected":["1"]},"days":{"selected":["a","b"]},"notes":{},"meal":{"text":"自备"}}}},
+    {"action":"answer","interactionId":"4856b129-3765-4579-88ce-02bb2989a447","answer":{"kind":"answered","values":{"route":{"selected":["2"]},"days":{"selected":["a"]},"meal":{"selected":["a"]}}}},
+    {"action":"cancel","interactionId":"4856b129-3765-4579-88ce-02bb2989a447"}
+  ],
+  "reject": [
+    {"action":"revoke","interactionId":"4856b129-3765-4579-88ce-02bb2989a447"},
+    {"action":"answer","interactionId":"4856b129-3765-4579-88ce-02bb2989a447","answer":{"kind":"declined"}},
+    {"action":"cancel","interactionId":"4856b129-3765-4579-88ce-02bb2989a447","userId":"owner"},
+    {"action":"answer","interactionId":"stale","answer":{"kind":"answered","values":{}}}
+  ],
+  "invalidQuestions": [
+    {"id":"route","text":"路线","multiple":false,"freeText":true,"secret":true},
+    {"id":"notes","text":"请提供 API key","multiple":false,"freeText":true,"secret":false},
+    {"id":"notes","text":"说明","multiple":false,"freeText":true,"secret":false,"password":true},
+    {"id":"route","text":"路线","multiple":false,"freeText":false,"secret":false,"options":[]},
+    {"id":"route","text":"路线","multiple":true,"freeText":true,"secret":false},
+    {"id":"__proto__","text":"说明","multiple":false,"freeText":true,"secret":false}
+  ],
+  "invalidOverrides": [
+    {"route":{"selected":["1","2"]}},
+    {"route":{"selected":["3"]}},
+    {"route":{}},
+    {"days":{"selected":["b","b"]}},
+    {"notes":{"text":"   "}},
+    {"meal":{"selected":["a"],"text":"其他"}},
+    {"extra":{"text":"隐藏字段"}}
+  ]
+}

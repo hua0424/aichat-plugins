@@ -1,5 +1,6 @@
 export type Address = Readonly<{ adapterId: string; frameworkId: string }>;
 export type Capability = "resume" | "textDelta" | "thinkingSummary" | "tools" | "questions" | "images";
+export type QuestionMode = "same_run" | "next_message" | "unverified";
 export type Config = Readonly<{
   address: Address;
   cwd: string;
@@ -10,7 +11,7 @@ export type Config = Readonly<{
 export type Probe =
   | { ok: false; reason: string }
   | { ok: true; nativeVersion: string; installationId: string;
-      capabilities: readonly Capability[] };
+      capabilities: readonly Capability[]; questionMode?: QuestionMode };
 export type Ready = Extract<Probe, { ok: true }>;
 export type RunKey = Readonly<{
   runId: string;
@@ -29,6 +30,7 @@ export type Question = Readonly<{
   multiple: boolean;
   freeText: boolean;
   secret: boolean;
+  optional?: boolean;
 }>;
 export type Answer =
   | { kind: "answered"; values: Readonly<Record<string,
@@ -38,7 +40,8 @@ export type PublicEventBody =
   | { kind: "text_delta"; messageId: string; text: string }
   | { kind: "thinking_summary"; visibility: "public"; text: string }
   | { kind: "tool"; callId: string; label: string; phase: "start" | "end" | "failed" }
-  | { kind: "question"; requestId: string; questions: readonly Question[] }
+  | { kind: "question"; requestId: string; questions: readonly Question[]; timeoutMs?: number }
+  | { kind: "approval" }
   | { kind: "question_closed"; requestId: string };
 export type PublicEvent = { seq: number } & PublicEventBody;
 export type StopEvidence = Readonly<{
@@ -46,10 +49,11 @@ export type StopEvidence = Readonly<{
   nativeTurnRef?: string;
 }>;
 export type End =
-  | { kind: "completed"; text: string; evidence: StopEvidence }
+  | { kind: "completed"; text: string; requiresNewMessage?: boolean; evidence: StopEvidence }
   | { kind: "no_reply" | "aborted" | "failed"; evidence: StopEvidence }
   | { kind: "unknown" };
 export interface AdapterSession {
+  readonly questionMode?: QuestionMode;
   readonly nativeRef?: string;
   readonly capabilities: readonly Capability[];
   run(key: RunKey, input: Input, emit: (event: PublicEvent) => void): Promise<End>;
@@ -62,7 +66,7 @@ export interface HostAdapter {
   readonly spiVersion: 1;
   readonly id: string;
   readonly frameworks: readonly {
-    id: string; capabilities: readonly Capability[];
+    id: string; capabilities: readonly Capability[]; questionMode?: QuestionMode;
   }[];
   probe(config: Config): Promise<Probe>;
   open(config: Config, probe: Ready,

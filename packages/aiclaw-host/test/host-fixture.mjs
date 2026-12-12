@@ -29,12 +29,12 @@ async function waitFor(check, label) {
   assert.fail(`timed out: ${label}`);
 }
 
-async function world(t, limits, { streaming = false } = {}) {
+async function world(t, limits, { streaming = false, questions = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'aiclaw-host-'));
   const configPath = join(root, 'config.jsonc');
   let clock = Date.now();
   async function server(port) {
-    const mock = await createMock({ now: () => clock, root: join(root, 'server'), port, limits, streaming });
+    const mock = await createMock({ now: () => clock, root: join(root, 'server'), port, limits, streaming, questions });
     mock.addInstance('a', secret);
     mock.addInstance('b', 'fixture-b');
     return mock;
