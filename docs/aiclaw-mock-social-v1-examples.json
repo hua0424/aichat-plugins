@@ -1,0 +1,33 @@
+{
+  "protocol": "aiclaw.mock.social.v1",
+  "target": {
+    "roomId": "team",
+    "channelId": "main",
+    "grant": "efc442f97fba09e99b9e12d2fb31dd19a0da616a94d540c8134cd8a7bf3cfbe5"
+  },
+  "calls": [
+    [{"action":"findPeople","query":"bo"}, {"people":["bob"]}],
+    [{"action":"requestFriend","requestId":"offer","to":"bob"}, {"invitation":"437d8fb0-6d65-434f-85ec-b3d7b14833bf"}],
+    [{"action":"listRequests"}, {"requests":[{"from":"bob","invitation":"437d8fb0-6d65-434f-85ec-b3d7b14833bf"}]}],
+    [{"action":"respondFriend","requestId":"accept","invitation":"437d8fb0-6d65-434f-85ec-b3d7b14833bf","accept":true}, {"accepted":true}],
+    [{"action":"listRooms"}, {"rooms":[{"roomId":"team","channelId":"main","grant":"efc442f97fba09e99b9e12d2fb31dd19a0da616a94d540c8134cd8a7bf3cfbe5"}]}],
+    [{"action":"readMessages","target":{"roomId":"team","channelId":"main","grant":"efc442f97fba09e99b9e12d2fb31dd19a0da616a94d540c8134cd8a7bf3cfbe5"}}, {"messages":[{"messageId":"message-a","senderId":"bob","text":"hello"}]}],
+    [{"action":"sendMessage","target":{"roomId":"team","channelId":"main","grant":"efc442f97fba09e99b9e12d2fb31dd19a0da616a94d540c8134cd8a7bf3cfbe5","targetId":"second"},"text":"hello","requestId":"post"}, {"messageId":"message-b728670a-a495-4919-9630-eb576375bb5c"}],
+    [{"action":"sendImage","target":{"roomId":"team","channelId":"main","grant":"efc442f97fba09e99b9e12d2fb31dd19a0da616a94d540c8134cd8a7bf3cfbe5"},"requestId":"image"}, {"messageId":"message-b728670a-a495-4919-9630-eb576375bb5d"}]
+  ],
+  "image": {
+    "attempt":"local",
+    "mime":"image/png",
+    "base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQSNgCAAHYATWoZ09tAAAAAElFTkSuQmCC"
+  },
+  "rejectPatches": [
+    {"source":"message-a"}, {"originMessageId":"message-a"}, {"hop":0}, {"runId":"run-1"},
+    {"senderId":"first"}, {"aiclawId":"first"}, {"actor":"owner"}, {"generation":"1"},
+    {"voice":"bad"}, {"transcript":"bad"}, {"requestId":""}, {"text":""}, {"action":"sendVoice"},
+    {"target":{"roomId":"team","channelId":"main"}}, {"target":{"grant":"x","channelId":"../main","roomId":"dm"}}
+  ],
+  "rejectResults": [{"token":"private"},{"error":"SERVER_STACK"},{"people":[{"id":"bob","secret":"private"}]}],
+  "chain": [
+    {"hop":1,"wakes":1},{"hop":2,"wakes":1},{"hop":3,"wakes":1},{"hop":4,"wakes":1},{"hop":5,"wakes":0}
+  ]
+}

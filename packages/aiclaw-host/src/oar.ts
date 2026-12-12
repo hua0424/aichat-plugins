@@ -1,6 +1,6 @@
 import { appRequestKind, userQuestionOf, createRuntimeRegistry, defaultRuntimes, promptAndWait } from '@botiverse/oar';
 import type { Runtime, Event, AvailableInstallation } from '@botiverse/oar';
-import type { Capability, Config, End, OutputImage, HostAdapter, PublicEventBody, Question, QuestionMode, RunKey } from '@aiclaw/host-adapter-sdk';
+import type { Social, Capability, Config, End, OutputImage, HostAdapter, PublicEventBody, Question, QuestionMode, RunKey } from '@aiclaw/host-adapter-sdk';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { realpath } from 'node:fs/promises';
@@ -11,7 +11,8 @@ import { previewLimits } from './run-preview.js';
 export const oarVersion = '0.147.0';
 
 export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runtime, QuestionMode>(),
-  questionsEnabled = false, imagesEnabled = false): HostAdapter {
+  questionsEnabled = false, imagesEnabled = false,
+  bridges = new Map<Runtime, (sessionId: string, call: Social) => () => void>()): HostAdapter {
   const registry = createRuntimeRegistry([...defaultRuntimes.list(), ...extra]);
   const capabilities: Capability[] = ['resume', 'textDelta', 'images'];
   const runtimeCapabilities = (id: string): Capability[] => extra.some(runtime => runtime.id === id)
@@ -20,6 +21,7 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
     const runtime = registry.require(id);
     const questionMode = extra.includes(runtime) ? modes.get(runtime) ?? 'unverified' : 'unverified';
     const capabilities = runtimeCapabilities(id);
+    if (extra.includes(runtime) && bridges.has(runtime)) capabilities.push('social');
     if (questionMode === 'same_run') capabilities.push('questions');
     return { id, capabilities, questionMode };
   });
@@ -106,7 +108,8 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
         },
         capabilities: ready.capabilities.filter(cap => (cap !== 'images' || session.capabilities.images === true) &&
           (cap !== 'questions' || questionMode === 'same_run')),
-        async run(key, input, emit): Promise<End> {
+        async run(key, input, emit, social): Promise<End> {
+          const unbind = social && bridges.get(runtime)?.(session.id, social);
           const ended: Extract<Event, { kind: 'turn_ended' }>[] = [];
           active = key;
           let requiresNewMessage = false;
@@ -198,7 +201,7 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
               return { kind: 'completed', text: outcome.text, evidence, requiresNewMessage };
             }
             return { kind: outcome.outcome.kind === 'aborted' ? 'aborted' : 'failed', evidence };
-          } finally { active = undefined; pending.clear(); off(); offRecords(); }
+          } finally { unbind?.(); active = undefined; pending.clear(); off(); offRecords(); }
         },
         async cancel() { return (await session.abort()).kind === 'accepted' ? 'requested' : 'unknown'; },
         async close() {

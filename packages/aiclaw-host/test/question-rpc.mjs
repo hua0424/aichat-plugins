@@ -76,7 +76,7 @@ export function questionRpc({ runs, sockets, authorized, instances, now, send, j
         readers.get(token.slice(7));
       if (!reader) return reply(401, 'UNAUTHORIZED');
       const record = runs.get(runId);
-      const allowed = () => record && record === reader.record && reader.actor === 'HUMAN' &&
+      const allowed = () => record && record.input.message.senderType === 'HUMAN' && record === reader.record && reader.actor === 'HUMAN' &&
         reader.userId === record.input.triggerUserId && reader.memberEpoch === record.originalMemberEpoch &&
         authorized(record, record.input.targetAiclawId);
       if (!allowed()) return reply(404, 'RUN_NOT_FOUND');

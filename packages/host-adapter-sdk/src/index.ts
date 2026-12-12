@@ -1,5 +1,5 @@
 export type Address = Readonly<{ adapterId: string; frameworkId: string }>;
-export type Capability = "resume" | "textDelta" | "thinkingSummary" | "tools" | "questions" | "images";
+export type Capability = "resume" | "textDelta" | "thinkingSummary" | "tools" | "questions" | "images" | "social";
 export type QuestionMode = "same_run" | "next_message" | "unverified";
 export type Config = Readonly<{
   address: Address;
@@ -35,7 +35,7 @@ export type Question = Readonly<{
 export type Answer =
   | { kind: "answered"; values: Readonly<Record<string,
       { selected?: readonly string[]; text?: string }>> }
-  | { kind: "declined" };
+  | { kind: "declined"; reason?: "HUMAN_ACTOR_REQUIRED" };
 export type PublicEventBody =
   | { kind: "text_delta"; messageId: string; text: string }
   | { kind: "thinking_summary"; visibility: "public"; text: string }
@@ -58,11 +58,32 @@ export type End =
   | { kind: "completed"; text: string; image?: OutputImage; requiresNewMessage?: boolean; evidence: StopEvidence }
   | { kind: "no_reply" | "aborted" | "failed"; evidence: StopEvidence }
   | { kind: "unknown" };
+/** Target grants are scoped to this run. Only listRooms supplies them. */
+export type SocialTarget = Readonly<{ roomId: string; channelId: string; grant: string; targetId?: string }>;
+export type SocialRequest =
+  | { action: "findPeople"; query: string }
+  | { action: "requestFriend"; requestId: string; to: string }
+  | { action: "listRequests" | "listRooms" }
+  | { action: "respondFriend"; requestId: string; invitation: string; accept: boolean }
+  | { action: "readMessages"; target: SocialTarget }
+  | { action: "sendMessage"; target: SocialTarget; requestId: string; text: string }
+  | { action: "sendImage"; target: SocialTarget; requestId: string; image: OutputImage };
+export type SocialResult =
+  | { error: string }
+  | { people: string[] }
+  | { invitation: string }
+  | { accepted: boolean }
+  | { requests: { invitation: string; from: string }[] }
+  | { rooms: SocialTarget[] }
+  | { messages: { messageId: string; senderId: string; text: string; images?: string[] }[] }
+  | { messageId: string };
+export type Social = (request: SocialRequest) => Promise<SocialResult>;
+
 export interface AdapterSession {
   readonly questionMode?: QuestionMode;
   readonly nativeRef?: string;
   readonly capabilities: readonly Capability[];
-  run(key: RunKey, input: Input, emit: (event: PublicEvent) => void): Promise<End>;
+  run(key: RunKey, input: Input, emit: (event: PublicEvent) => void, social?: Social): Promise<End>;
   answer?(key: RunKey, requestId: string, input: Answer):
     Promise<"written" | "confirmed" | "rejected" | "unknown">;
   cancel(key: RunKey): Promise<"requested" | "not_active" | "unsupported" | "unknown">;

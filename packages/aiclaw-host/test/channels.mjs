@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { groupApi, groupHeader, groupProtocol, mentionsTarget } from './groups.mjs';
 import { imageHeader, imageProtocol, imageStore, validIds } from './images.mjs';
+import { socialApi } from './social.mjs';
 import { exact } from './history-rpc.mjs';
 
 export const channelProtocol = 'aiclaw.mock.channels.v1';
@@ -62,9 +63,14 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
   }
   const images = auth.images && imageStore({ db, root, now, faults, counters, attachmentReads });
   const groups = auth.server && groupApi({ db, auth, owner, users, instances, faults, json, changed });
+  const social = auth.social && groups && images && socialApi({ db, auth, groups, images, users, instances,
+    sockets, current, request, trigger, deliveries, commands, channels, key, json, faults });
   function roomFor(id, roomId) {
     const room = auth.rooms.find(r => r.id === id && r.roomId === roomId);
-    if (room?.kind === 'private' && room.members.length === 1) return room;
+    if (social) {
+      const peer = social.peer(id, roomId);
+      if (peer) return { kind: 'private', members: [peer] };
+    } else if (room?.kind === 'private' && room.members.length === 1) return room;
     if (groups?.link(id, roomId)) return { kind: 'group', members: groups.participants(id, roomId, 'main') };
   }
   function participants(id, roomId, channelId) {
@@ -77,6 +83,9 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
   function member(record, user) {
     const { targetAiclawId, roomId, channel } = record.input;
     if (!instances.get(targetAiclawId)?.active) return false;
+    if (record.socialId) return !!social?.allowed(record, user);
+    if (record.contact) return !!social && record.contact === groups.contact(targetAiclawId, user) &&
+      social.peer(targetAiclawId, roomId) === user;
     if (groups?.link(targetAiclawId, roomId))
       return groups.permitted(record, user);
     return channel && participants(targetAiclawId, roomId, channel.channelId).includes(user);
@@ -144,7 +153,7 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
 
   function mediaScope(id, room, channel, actor) {
     if (!instances.get(id)?.active || !participants(id, room, channel).includes(actor)) return;
-    return JSON.stringify([id, room, channel, actor, groups.stamp(id, room, channel, actor)]);
+    return JSON.stringify([id, room, channel, actor, groups.stamp(id, room, channel, actor) ?? (social && groups.contact(id, actor))]);
   }
   async function stage(req, res, id, room, channel, reply) {
     const actor = req.headersDistinct.authorization?.length === 1 && users.get(req.headers.authorization);
@@ -173,8 +182,9 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
     const room = roomFor(id, roomId);
     const group = key(id, roomId, channelId);
     const access = () => groups.stamp(id, roomId, action === 'create' ? 'main' : channelId, actor);
-    const original = grouped && access();
-    const permitted = () => (!grouped || (original && access() === original)) && roomFor(id, roomId)?.members.includes(actor) &&
+    const original = grouped ? access() : social && groups.contact(id, actor);
+    const permitted = () => (grouped ? original && access() === original : !social || original === groups.contact(id, actor)) &&
+      roomFor(id, roomId)?.members.includes(actor) &&
       (action === 'create' || participants(id, roomId, channelId).includes(actor));
     if (!entry?.active || !entry.managed || !permitted()) return reply(404, 'CHANNEL_NOT_FOUND');
     if (grouped && action === 'message') {
@@ -185,7 +195,7 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
     const command = JSON.stringify([id, actor, commandId]);
     const digest = createHash('sha256').update(JSON.stringify(input)).digest('hex');
     const previous = commands.get(command);
-    if (previous && grouped && previous.access !== original) return reply(409, 'STALE_MEMBERSHIP');
+    if (previous && (grouped || social) && previous.access !== original) return reply(409, 'STALE_MEMBERSHIP');
     if (previous && previous.digest !== digest) return reply(409, 'REQUEST_CONFLICT');
     const row = previous ?? { key: group, digest, access: original, operationId: randomUUID() };
     const save = () => {
@@ -219,6 +229,10 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
       if (input.images && !attachments) return reply(404, 'ATTACHMENT_NOT_FOUND');
       row.record = trigger({ id, roomId, channel, user: actor, text: input.text, deliveryId: operationId,
         configVersion: entry.configVersion });
+      if (social && !grouped) {
+        row.record.contact = original;
+        row.record.audience = { [actor]: original };
+      }
       if (attachments) {
         row.record.input.message.kind = 'IMAGES';
         row.record.input.message.body = { protocol: imageProtocol, text: input.text, images: attachments };
@@ -246,7 +260,7 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
       for (const item of commands.values()) {
         if (item.key !== group || !item.record || !(item.status === 202 || item.body === 'RUN_BUSY')) continue;
         const record = deliveries.get(item.operationId);
-        if (grouped && !member(record, actor)) continue;
+        if ((grouped || social) && !member(record, actor)) continue;
         const { message, channel } = record.input;
         const invalid = grouped && !record.final && !member(record, message.senderId);
         const published = grouped && record.final?.pointer.replyMessageId && previews.read(record).final;
@@ -260,6 +274,7 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
               ...(published && { final: published }), ...(actor === message.senderId && !invalid && { runId: record.runId }) } :
             { runId: record.runId, final: record.final?.pointer, warning: item.body.warning }) });
       }
+      if (social) messages.push(...social.timeline(id, roomId, channelId, actor));
       return reply(200, { ...result, members: participants(id, roomId, channelId), messages });
     }
     row.status = result.error ? 409 : action === 'message' ? 202 : 200;
@@ -267,5 +282,5 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
     save();
     return respond();
   }
-  return { handle, stage, images, receive, member, reader, groups, revoked, close: () => db.close() };
+  return { handle, stage, images, social, receive, member, reader, groups, revoked, close: () => db.close() };
 }

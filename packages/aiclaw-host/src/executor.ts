@@ -2,7 +2,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import type { AdapterSession, End, HostAdapter, RunKey } from '@aiclaw/host-adapter-sdk';
+import type { Social, SocialResult, AdapterSession, End, HostAdapter, RunKey } from '@aiclaw/host-adapter-sdk';
 
 import { endRef, reusableEcho, runKey, sessionIdentity, type AdapterSource, type Command } from './execution.js';
 import { validOutput } from './images.js';
@@ -33,7 +33,8 @@ async function load(source: AdapterSource, questions = false, images = false): P
     const { oarAdapter } = await import('./oar.js');
     const modules = await Promise.all((source.runtimes ?? []).map(url => import(url)));
     const modes = new Map(modules.map(module => [module.runtime, module.questionMode]));
-    return { adapter: oarAdapter(modules.map(module => module.runtime), modes, questions, images), from: 'builtin' };
+    return { adapter: oarAdapter(modules.map(module => module.runtime), modes, questions, images,
+      new Map(modules.filter(m => typeof m.bindSocial === 'function').map(m => [m.runtime, m.bindSocial]))), from: 'builtin' };
   }
   const { entry, dir } = resolvePackage(source);
   const { adapter } = await import(pathToFileURL(entry).href);
@@ -53,8 +54,8 @@ function send(message: object): Promise<void> {
   return new Promise((resolve, reject) => process.send!(message, error => error ? reject(error) : resolve()));
 }
 
-const caps = new Set(['resume', 'textDelta', 'thinkingSummary', 'tools', 'questions', 'images']);
-let active: { key: string; start?: () => void; control?: (message: QuestionCommand) => void } | undefined;
+const caps = new Set(['resume', 'textDelta', 'thinkingSummary', 'tools', 'questions', 'images', 'social']);
+let active: { key: string; receive?: (seq: number, result: SocialResult) => void; start?: () => void; control?: (message: QuestionCommand) => void } | undefined;
 let idle: { session: AdapterSession; identity: string } | undefined;
 let closing = false;
 const attempts = new Set<string>();
@@ -69,12 +70,15 @@ async function close() {
 }
 
 process.on('disconnect', () => { void close().catch(() => process.exit(1)); });
-type Control = { type: 'question'; key: RunKey; command: QuestionCommand } |
+type Control = { type: 'social'; key: RunKey; seq: number; result: SocialResult } |
+  { type: 'question'; key: RunKey; command: QuestionCommand } |
   { type: 'start'; key: RunKey } | { type: 'close' };
 process.on('message', (message: Command | Control) => {
   if (closing) return;
   if (message.type === 'close') {
     void close().catch(() => process.exit(1));
+  } else if (message.type === 'social') {
+    if (active?.key === runKey(message.key)) active.receive?.(message.seq, message.result);
   } else if (message.type === 'question') {
     if (active?.key === runKey(message.key)) active.control?.(message.command);
   } else if (message.type === 'start') {
@@ -152,11 +156,27 @@ async function execute(command: Command) {
       void send({ type: 'question', key, update }).catch(() => process.exit(1));
     });
     attempt.control = control.receive;
+    let seq = 0;
+    const calls = new Map<number, (value: SocialResult) => void>();
+    attempt.receive = (id, value) => {
+      calls.get(id)?.(value);
+      calls.delete(id);
+    };
+    const social: Social | undefined = command.social && ready.capabilities.includes('social') &&
+      session.capabilities.includes('social') ? request => new Promise(resolve => {
+        if (!attempt.receive || calls.size >= 8) return resolve({ error: 'UNAVAILABLE' });
+        if (request?.action === 'sendImage' && (!ready.capabilities.includes('images') ||
+            !session!.capabilities.includes('images'))) return resolve({ error: 'IMAGES_UNSUPPORTED' });
+        const id = ++seq;
+        calls.set(id, resolve);
+        void send({ type: 'social', key, seq: id, request }).catch(() => attempt.receive?.(id, { error: 'UNAVAILABLE' }));
+      }) : undefined;
     try {
       const result = await session.run(key, command.input, event => {
         control.emit(event);
         preview.emit(event);
-      });
+      }, social);
+      delete attempt.receive;
       delete attempt.control;
       end = await control.finish(result);
       if (end.kind === 'completed' && end.image !== undefined &&

@@ -7,7 +7,7 @@ import { save } from './storage.js';
 import type { Catalog, Choice, Policy } from './resources.js';
 
 interface InstanceSettings {
-  managed?: { catalog: Catalog; policy: Policy; groups?: boolean; channels?: boolean };
+  managed?: { catalog: Catalog; policy: Policy; social?: boolean; groups?: boolean; channels?: boolean };
   origin: string;
   aiclawId: string;
   instanceSecret: string;
@@ -19,7 +19,7 @@ interface InstanceSettings {
   oarRuntimes?: string[];
 }
 interface LocalSettings {
-  mockHost?: { images?: boolean; groups?: boolean; channels?: boolean; origin: string; hostId: string; hostKey: string; catalogs: Record<string, Catalog>; oarRuntimes?: string[] };
+  mockHost?: { social?: boolean; images?: boolean; groups?: boolean; channels?: boolean; origin: string; hostId: string; hostKey: string; catalogs: Record<string, Catalog>; oarRuntimes?: string[] };
   enabledAdapters?: PackagePin[];
   agentDefaults?: Record<string, Address>;
   aiclawV2?: InstanceSettings;

@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, mkdirSync, mkdtempSync, openAsBlob, readdirSync, rmSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { Input, RunKey } from '@aiclaw/host-adapter-sdk';
+import { socialProtocol, validSocial, validSocialResult } from './social.js';
+import type { SocialRequest, SocialResult, Input, RunKey } from '@aiclaw/host-adapter-sdk';
 import { candidate, readConfig, type SessionLock, type Settings } from './config.js';
 import { ManagedExecutor, type ExecutorIdentity } from './managed.js';
 import { endRef, type Go } from './execution.js';
@@ -134,6 +135,8 @@ export class Host {
       ledger = { deliveries: {}, sessions: {} };
     }
     // Never recover a pending channel delivery through an unnegotiated socket.
+    if (!identity.managed?.social && Object.values(ledger.deliveries).some(d => d.input.message.senderType === 'AICLAW'))
+      throw Error('Social ledger requires social negotiation');
     if (ledger.channels && !identity.managed?.channels) throw Error('Channel ledger requires channel negotiation');
     if (identity.managed?.channels && Object.values(ledger.deliveries).some(d => !d.input.channel))
       throw Error('Channel mode requires a separate instance');
@@ -184,7 +187,7 @@ export class Host {
     if (body) headers.set('Content-Type', 'application/json');
     if (range) headers.set('Range', range);
     const signals = [this.#shutdown.signal, AbortSignal.timeout(timeout)];
-    if (this.#connection && (stage === 'result' || stage === 'upload' || (stage === 'attachment' && this.#imagesEnabled)))
+    if (this.#connection && (extra?.['X-AIClaw-Social'] || stage === 'result' || stage === 'upload' || (stage === 'attachment' && this.#imagesEnabled)))
       signals.push(this.#connection.requests.signal);
     const response = await fetch(this.#identity.origin + path, {
       method: head ? 'HEAD' : upload ? 'PUT' : body ? 'POST' : 'GET', headers, body: upload ?? (body && JSON.stringify(body)),
@@ -288,6 +291,7 @@ export class Host {
       if (this.#identity.managed) {
         if (!previewOffered(this.#identity.origin, true)) throw new ProtocolError('login', 'Loopback host required');
         headers['X-AIClaw-Management'] = managementProtocol;
+        if (this.#identity.managed.social) headers['X-AIClaw-Social'] = socialProtocol;
         if (this.#identity.mockImages) headers['X-AIClaw-Images'] = imageProtocol;
         if (this.#identity.managed.groups) headers['X-AIClaw-Groups'] = groupProtocol;
         if (this.#identity.managed.channels) headers['X-AIClaw-Channels'] = channelProtocol;
@@ -309,6 +313,9 @@ export class Host {
       this.#imagesEnabled = this.#identity.managed?.groups === true && this.#identity.mockImages === true &&
         reply.capabilities.images?.protocol === imageProtocol && reply.capabilities.images.maxAttachmentBytes === attachmentLimit;
       if (this.#identity.managed && this.#identity.mockImages && !this.#imagesEnabled) throw new ProtocolError('login', 'Images protocol unavailable');
+      if (this.#identity.managed?.social && (!this.#imagesEnabled || reply.capabilities.social?.protocol !== socialProtocol ||
+          !questions || reply.capabilities.questions?.protocol !== questionProtocol))
+        throw new ProtocolError('login', 'Social protocol unavailable');
       this.#token = reply.accessToken;
       this.#maxText = Math.min(inlineLimit, reply.capabilities.maxTextBytes);
       this.#maxMarkdown = markdownCapability(this.#identity.origin, this.#identity.mockMarkdownResult,
@@ -576,7 +583,7 @@ export class Host {
       const state = ledger.states[scope] = configure(current, resources);
       return finish({ state });
     }
-    const input = trigger(payload.trigger, this.#imagesEnabled);
+    const input = trigger(payload.trigger, this.#imagesEnabled, managed.social);
     const nested = (payload.trigger as { channel?: unknown })?.channel;
     if (!validChannel(nested) || nested.channelId !== channel.channelId || !sameVersion(channel, nested) ||
         action !== 'message' || !input || input.roomId !== roomId || input.targetAiclawId !== aiclawId ||
@@ -617,7 +624,7 @@ export class Host {
     const affected: Delivery[] = [];
     for (const id of ids) {
       const delivery = this.#ledger.deliveries[keyOf(id)];
-      if (!delivery?.input.message.mentions.length) continue;
+      if (!delivery || (!delivery.input.message.mentions.length && !this.#identity.managed?.social)) continue;
       if (delivery.revoked) {
         this.#reportStopped(delivery);
         continue;
@@ -633,6 +640,44 @@ export class Host {
     }
     if (affected.length) this.#persist();
     for (const delivery of affected) this.#reportStopped(delivery);
+  }
+
+  async #social(delivery: Delivery, key: RunKey, call: SocialRequest): Promise<SocialResult> {
+    const { input, triggerDigest } = delivery;
+    const connection = this.#connection;
+    const active = () => connection && this.#isReady(connection) && !this.#closed && !this.#requestAuth &&
+      !delivery.revoked && !delivery.conflict && !delivery.questionFailure && delivery.phase === 'running' &&
+      delivery.key === key && delivery.runId === key.runId && input.channel?.generation === key.generation;
+    if (!this.#identity.managed?.social || !triggerDigest || !connection || !active()) return { error: 'FORBIDDEN' };
+    if (!validSocial(call, key.attempt)) return { error: 'INVALID_ARGUMENT' };
+    if ((call.action === 'sendMessage' || call.action === 'sendImage') && !call.target.targetId &&
+        call.target.roomId === input.roomId && call.target.channelId === input.channel?.channelId)
+      return { error: 'REPLY_IN_CURRENT_RUN' };
+    const headers: Record<string, string> = { 'X-AIClaw-Social': socialProtocol, 'X-Trigger-Digest': triggerDigest,
+      'X-Connection-Epoch': connection.epoch!, 'X-Run-Id': key.runId, 'X-Source-Message': input.message.messageId,
+      'X-Generation': key.generation };
+    let upload: Blob | undefined;
+    if (call.action === 'sendImage') {
+      const { image, ...metadata } = call;
+      headers['Content-Type'] = image.mime;
+      headers['X-AIClaw-Images'] = imageProtocol;
+      headers['X-Content-SHA256'] = sha(image.bytes);
+      headers['X-Social-Command'] = Buffer.from(JSON.stringify(metadata)).toString('base64url');
+      upload = new Blob([Buffer.from(image.bytes)]);
+    }
+    for (let i = 0; i < 2 && active(); i++) {
+      try {
+        const response = await this.#request('management', '/api/v2/mock/plugin/social',
+          { headers, upload, body: upload ? undefined : call, timeout: upload ? 65000 : 8000 });
+        const result = await parseJson(response, 'management');
+        if (active() && validSocialResult(result, call.action)) return result;
+        break;
+      } catch (error) {
+        if (error instanceof HttpError) return { error: 'FORBIDDEN' };
+        // Lost response. Retry only the exact same request in this live execution.
+      }
+    }
+    return { error: 'UNAVAILABLE' };
   }
 
   async #permit(delivery: Delivery, stage: 'go' | 'start') {
@@ -689,7 +734,7 @@ export class Host {
         payload.protocol === questionProtocol && payload.connectionEpoch === connection.epoch && opaque(payload.runId)) {
       const delivery = this.#findRun(payload.runId);
       const live = this.#questions.get(payload.runId);
-      const allowed = delivery && !delivery.revoked && !delivery.conflict && delivery.input.triggerUserId === payload.triggerUserId &&
+      const allowed = delivery && delivery.input.message.senderType === 'HUMAN' && !delivery.revoked && !delivery.conflict && delivery.input.triggerUserId === payload.triggerUserId &&
         delivery.input.deliveryId === payload.deliveryId && !this.#closed && !this.#requestAuth;
       const result = allowed && live ? live.request(payload.input) : { status: 409 };
       this.#send(connection, 'mock.questions.response', { protocol: questionProtocol, runId: payload.runId,
@@ -1032,7 +1077,9 @@ export class Host {
         }
         command.questions = this.#questionsEnabled;
         command.images = this.#imagesEnabled;
-        const grouped = input.channel && input.message.mentions.length === 1;
+        command.social = this.#identity.managed?.social && ready.capabilities.includes('social');
+        command.systemActor = input.message.senderType === 'AICLAW';
+        const grouped = input.channel && (this.#identity.managed?.social || input.message.mentions.length === 1);
         const questions = new LiveQuestions(delivery, waiting => {
           delivery.phase = waiting ? 'waiting_input' : 'running';
           this.#persist();
@@ -1083,6 +1130,7 @@ export class Host {
               const connection = this.#connection;
               if (connection && this.#isReady(connection)) this.#heartbeat(connection, runId!, 'RUNNING');
             },
+            social: command.social ? call => this.#social(delivery, key, call) : undefined,
             question: update => { if (!delivery.revoked) questions.update(update); },
             preview: live && (update => this.#sendPreview(delivery, live, update)),
           });

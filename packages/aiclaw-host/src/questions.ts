@@ -10,7 +10,7 @@ export type QuestionCommand =
 export type QuestionUpdate =
   | { state: 'open'; card: Card }
   | { state: 'closed' | 'written' | 'confirmed' | 'rejected' | 'unknown'; interactionId: string }
-  | { state: 'failed'; code: 'FULL_ACCESS_REQUIRED' | 'INVALID_QUESTION' | 'QUESTIONS_UNAVAILABLE' };
+  | { state: 'failed'; code: 'FULL_ACCESS_REQUIRED' | 'INVALID_QUESTION' | 'QUESTIONS_UNAVAILABLE' | 'HUMAN_ACTOR_REQUIRED' };
 
 export function fields(value: unknown, ...allowed: string[]): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value) &&
