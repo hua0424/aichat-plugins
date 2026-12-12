@@ -2,6 +2,12 @@
 
 HuLa-Server 与 AI 助手（openclaw 等）的通讯桥接服务。
 
+## AIClaw Server V2 对接
+
+从 [V2 详设](docs/aiclaw-server-v2-design.md) 开始，配套 [交接和决策](docs/aiclaw-server-v2-handoff.md)、[契约验收规格](docs/aiclaw-server-v2-verification.md) 和 [V2 正反样例](docs/aiclaw-server-v2-examples.json)。[0.3.5 历史稿](docs/aiclaw-host-v1-design.md) 及其 `/v1` 契约校验器只用于历史复核。
+
+本机执行与第三方框架接入见 [Host agent 适配器详设](docs/aiclaw-host-adapter-design.md)、[作者最小接入](docs/aiclaw-host-adapter-quickstart.md) 和 [真实插件 Issue 草稿](docs/aiclaw-real-plugin-issue-draft.md)。
+
 ## 架构
 
 ```

@@ -1,0 +1,796 @@
+{
+  "protocol": "/api/v2 + /ws/plugin v:2",
+  "contractCommit": "c7d51e4bfe6a857506415366115eb0213e4fa5ed",
+  "attachmentFixture": {
+    "utf8Body": "abcdefgh",
+    "byteSize": 8
+  },
+  "wire": [
+    {
+      "case": "login",
+      "direction": "P→S",
+      "wire": {
+        "v": 2,
+        "type": "ws.auth",
+        "payload": {
+          "ticket": "fixture-ticket"
+        }
+      }
+    },
+    {
+      "case": "login",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "ws.ready",
+        "payload": {
+          "actorId": "claw_a",
+          "actorType": "AICLAW",
+          "connectionEpoch": "epoch_1",
+          "serverTime": "2026-12-12T08:00:00.000Z",
+          "heartbeatIntervalMs": 25000
+        }
+      }
+    },
+    {
+      "case": "wrong-channel-ticket",
+      "direction": "P→S",
+      "wire": {
+        "v": 2,
+        "type": "ws.auth",
+        "payload": {
+          "ticket": "chat-ticket"
+        }
+      },
+      "fixture": "issue chat ticket to a human"
+    },
+    {
+      "case": "wrong-channel-ticket",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "ws.error",
+        "payload": {
+          "code": "WS_AUTH_FAILED",
+          "message": "WS_AUTH_FAILED",
+          "fatal": true
+        }
+      },
+      "close": 1008
+    },
+    {
+      "case": "bad-version",
+      "direction": "P→S",
+      "wire": {
+        "v": 1,
+        "type": "ws.ping",
+        "payload": {}
+      },
+      "negative": true
+    },
+    {
+      "case": "bad-version",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "ws.error",
+        "payload": {
+          "code": "INVALID_ARGUMENT",
+          "message": "INVALID_ARGUMENT",
+          "fatal": true
+        }
+      },
+      "close": 1008
+    },
+    {
+      "case": "keepalive",
+      "direction": "P→S",
+      "wire": {
+        "v": 2,
+        "type": "ws.ping",
+        "payload": {}
+      }
+    },
+    {
+      "case": "keepalive",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "ws.pong",
+        "payload": {}
+      }
+    },
+    {
+      "case": "drain",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "ws.reconnect",
+        "payload": {
+          "reason": "SERVER_DRAINING",
+          "retryAfterMs": 250
+        }
+      }
+    },
+    {
+      "case": "kick",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "ws.reconnect",
+        "payload": {
+          "reason": "CONNECTION_REPLACED",
+          "retryAfterMs": 0
+        }
+      }
+    },
+    {
+      "case": "revoke",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "ws.reconnect",
+        "payload": {
+          "reason": "SESSION_REVOKED",
+          "retryAfterMs": 0
+        }
+      }
+    },
+    {
+      "case": "on-deadline",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "aiclaw.trigger",
+        "payload": {
+          "deliveryId": "d_1",
+          "roomId": "room_a",
+          "targetAiclawId": "claw_a",
+          "connectionEpoch": "epoch_1",
+          "handoverDeadline": "2026-12-12T08:01:00.000Z",
+          "triggerUserId": "user_a",
+          "configVersion": "9007199254740993",
+          "message": {
+            "messageId": "m_1",
+            "seq": "42",
+            "senderId": "user_a",
+            "senderType": "HUMAN",
+            "kind": "TEXT",
+            "body": {
+              "text": "fixture"
+            },
+            "mentions": [
+              "claw_a"
+            ],
+            "inReplyTo": null,
+            "committedAt": "2026-12-12T08:00:00.000Z"
+          }
+        }
+      }
+    },
+    {
+      "case": "on-deadline",
+      "direction": "P→S",
+      "wire": {
+        "v": 2,
+        "type": "aiclaw.received",
+        "payload": {
+          "deliveryId": "d_1",
+          "connectionEpoch": "epoch_1"
+        },
+        "requestId": "ack_1"
+      },
+      "fixture": "database clock equals handoverDeadline"
+    },
+    {
+      "case": "on-deadline",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "aiclaw.receipt",
+        "payload": {
+          "deliveryId": "d_1",
+          "state": "RECEIVED",
+          "runId": "run_1"
+        },
+        "requestId": "ack_1"
+      }
+    },
+    {
+      "case": "after-deadline",
+      "direction": "P→S",
+      "wire": {
+        "v": 2,
+        "type": "aiclaw.received",
+        "payload": {
+          "deliveryId": "d_late",
+          "connectionEpoch": "epoch_1"
+        },
+        "requestId": "ack_2"
+      },
+      "fixture": "unbound pending delivery, database clock is handoverDeadline +1ms"
+    },
+    {
+      "case": "after-deadline",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "aiclaw.receipt",
+        "payload": {
+          "deliveryId": "d_late",
+          "state": "NOT_FOUND"
+        },
+        "requestId": "ack_2"
+      }
+    },
+    {
+      "case": "old-epoch",
+      "direction": "P→S",
+      "wire": {
+        "v": 2,
+        "type": "aiclaw.received",
+        "payload": {
+          "deliveryId": "d_1",
+          "connectionEpoch": "epoch_1"
+        },
+        "requestId": "ack_old"
+      },
+      "fixture": "socket epoch_2"
+    },
+    {
+      "case": "old-epoch",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "aiclaw.receipt",
+        "payload": {
+          "deliveryId": "d_1",
+          "state": "NOT_FOUND"
+        },
+        "requestId": "ack_old"
+      }
+    },
+    {
+      "case": "bound-epoch",
+      "direction": "P→S",
+      "wire": {
+        "v": 2,
+        "type": "aiclaw.receipt.query",
+        "payload": {
+          "deliveryId": "d_1"
+        },
+        "requestId": "query_1"
+      },
+      "fixture": "run_1 bound on epoch_1; query on epoch_2 after deadline with unchanged permissions"
+    },
+    {
+      "case": "bound-epoch",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "aiclaw.receipt",
+        "payload": {
+          "deliveryId": "d_1",
+          "state": "RECEIVED",
+          "runId": "run_1"
+        },
+        "requestId": "query_1"
+      }
+    },
+    {
+      "case": "config-change",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "aiclaw.config.updated",
+        "payload": {
+          "aiclawId": "claw_a",
+          "configVersion": "9007199254740994"
+        }
+      }
+    },
+    {
+      "case": "heartbeat-current",
+      "direction": "P→S",
+      "wire": {
+        "v": 2,
+        "type": "run.heartbeat",
+        "payload": {
+          "runId": "run_1",
+          "connectionEpoch": "epoch_2",
+          "state": "RUNNING",
+          "at": "2026-12-12T08:01:00.000Z"
+        }
+      }
+    },
+    {
+      "case": "snapshot",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "run.query",
+        "payload": {
+          "runId": "run_1"
+        },
+        "requestId": "rpc_1"
+      }
+    },
+    {
+      "case": "snapshot",
+      "direction": "P→S",
+      "wire": {
+        "v": 2,
+        "type": "run.snapshot",
+        "payload": {
+          "runId": "run_1",
+          "state": "COMPLETED",
+          "result": {
+            "kind": "TEXT",
+            "body": {
+              "text": "A\n中"
+            }
+          }
+        },
+        "requestId": "rpc_1"
+      }
+    },
+    {
+      "case": "wrong-rpc-id",
+      "direction": "P→S",
+      "wire": {
+        "v": 2,
+        "type": "run.snapshot",
+        "payload": {
+          "runId": "run_1",
+          "state": "UNKNOWN_AFTER_RESTART",
+          "terminal": false
+        },
+        "requestId": "rpc_old"
+      },
+      "fixture": "pending id rpc_1, ignore and wait for matching response"
+    },
+    {
+      "case": "unknown-snapshot",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "run.query",
+        "payload": {
+          "runId": "run_1"
+        },
+        "requestId": "rpc_2"
+      }
+    },
+    {
+      "case": "unknown-snapshot",
+      "direction": "P→S",
+      "wire": {
+        "v": 2,
+        "type": "run.snapshot",
+        "payload": {
+          "runId": "run_1",
+          "state": "UNKNOWN_AFTER_RESTART",
+          "terminal": false
+        },
+        "requestId": "rpc_2"
+      }
+    },
+    {
+      "case": "history-list",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "history.sessions.query",
+        "payload": {
+          "limit": 20
+        },
+        "requestId": "rpc_3"
+      }
+    },
+    {
+      "case": "history-list",
+      "direction": "P→S",
+      "wire": {
+        "v": 2,
+        "type": "history.sessions.result",
+        "payload": {
+          "items": [
+            {
+              "sessionRef": "sess_a"
+            }
+          ],
+          "nextCursor": null
+        },
+        "requestId": "rpc_3"
+      }
+    },
+    {
+      "case": "history-records",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "history.records.query",
+        "payload": {
+          "sessionRef": "sess_a",
+          "limit": 20
+        },
+        "requestId": "rpc_4"
+      }
+    },
+    {
+      "case": "history-records",
+      "direction": "P→S",
+      "wire": {
+        "v": 2,
+        "type": "history.records.result",
+        "payload": {
+          "items": [
+            {
+              "runId": "run_1",
+              "state": "COMPLETED",
+              "at": "2026-12-12T08:00:00.000Z",
+              "inChatWindow": false,
+              "text": "[REDACTED]"
+            }
+          ],
+          "nextCursor": null
+        },
+        "requestId": "rpc_4"
+      }
+    },
+    {
+      "case": "file-trigger",
+      "direction": "S→P",
+      "wire": {
+        "v": 2,
+        "type": "aiclaw.trigger",
+        "payload": {
+          "deliveryId": "d_1",
+          "roomId": "room_a",
+          "targetAiclawId": "claw_a",
+          "connectionEpoch": "epoch_1",
+          "handoverDeadline": "2026-12-12T08:01:00.000Z",
+          "triggerUserId": "user_a",
+          "configVersion": "9007199254740993",
+          "message": {
+            "messageId": "m_1",
+            "seq": "42",
+            "senderId": "user_a",
+            "senderType": "HUMAN",
+            "kind": "FILE",
+            "body": {
+              "attachmentId": "att_a",
+              "fileName": "fixture.bin",
+              "contentType": "application/octet-stream",
+              "byteSize": 8,
+              "sha256": "9c56cc51b374c3ba189210d5b6d4bf57790d351c96c47c02190ecf1e430635ab",
+              "expiresAt": "2026-12-15T08:00:00.000Z"
+            },
+            "mentions": [
+              "claw_a"
+            ],
+            "inReplyTo": null,
+            "committedAt": "2026-12-12T08:00:00.000Z"
+          }
+        }
+      }
+    }
+  ],
+  "http": [
+    {
+      "case": "login",
+      "method": "POST",
+      "path": "/api/v2/plugin/session",
+      "status": 200,
+      "request": {
+        "aiclawId": "claw_a",
+        "instanceSecret": "fixture-secret"
+      },
+      "response": {
+        "aiclawId": "claw_a",
+        "accessToken": "fixture-token",
+        "expiresAt": "2026-12-13T08:00:00.000Z",
+        "capabilities": {
+          "maxTextBytes": 262144
+        }
+      }
+    },
+    {
+      "case": "profile",
+      "method": "GET",
+      "path": "/api/v2/plugin/profile",
+      "status": 200,
+      "auth": "pluginBearer",
+      "response": {
+        "aiclawId": "claw_a",
+        "displayName": "Fixture",
+        "configVersion": "9007199254740993"
+      }
+    },
+    {
+      "case": "ticket",
+      "method": "POST",
+      "path": "/api/v2/realtime/tickets",
+      "status": 200,
+      "auth": "pluginBearer",
+      "request": {
+        "channel": "plugin"
+      },
+      "response": {
+        "ticket": "fixture-ticket",
+        "expiresAt": "2026-12-12T08:00:30.000Z"
+      }
+    },
+    {
+      "case": "unknown-first",
+      "method": "POST",
+      "path": "/api/v2/plugin/runs/run_1/result",
+      "status": 200,
+      "auth": "pluginBearer",
+      "request": {
+        "connectionEpoch": "epoch_2",
+        "state": "UNKNOWN_AFTER_RESTART"
+      },
+      "response": {
+        "runId": "run_1",
+        "state": "UNKNOWN_AFTER_RESTART",
+        "roomId": "room_a",
+        "inReplyTo": "m_1",
+        "terminal": false
+      }
+    },
+    {
+      "case": "current-epoch-result",
+      "method": "POST",
+      "path": "/api/v2/plugin/runs/run_1/result",
+      "status": 200,
+      "auth": "pluginBearer",
+      "request": {
+        "connectionEpoch": "epoch_2",
+        "state": "COMPLETED",
+        "result": {
+          "kind": "TEXT",
+          "body": {
+            "text": "A\n中"
+          }
+        }
+      },
+      "response": {
+        "runId": "run_1",
+        "state": "COMPLETED",
+        "roomId": "room_a",
+        "inReplyTo": "m_1",
+        "terminal": true,
+        "replyMessageId": "m_2",
+        "replySeq": "43"
+      }
+    },
+    {
+      "case": "stale-epoch-result",
+      "method": "POST",
+      "path": "/api/v2/plugin/runs/run_1/result",
+      "status": 404,
+      "auth": "pluginBearer",
+      "request": {
+        "connectionEpoch": "epoch_1",
+        "state": "COMPLETED",
+        "result": {
+          "kind": "TEXT",
+          "body": {
+            "text": "A\n中"
+          }
+        }
+      },
+      "error": "RUN_NOT_FOUND"
+    },
+    {
+      "case": "conflict",
+      "method": "POST",
+      "path": "/api/v2/plugin/runs/run_1/result",
+      "status": 409,
+      "auth": "pluginBearer",
+      "request": {
+        "connectionEpoch": "epoch_2",
+        "state": "NO_REPLY"
+      },
+      "precondition": "prior COMPLETED committed",
+      "error": "RUN_RESULT_CONFLICT"
+    },
+    {
+      "case": "oversized",
+      "method": "POST",
+      "path": "/api/v2/plugin/runs/run_1/result",
+      "status": 400,
+      "auth": "pluginBearer",
+      "resultVector": "over-limit",
+      "error": "INVALID_ARGUMENT"
+    },
+    {
+      "case": "get-range",
+      "method": "GET",
+      "path": "/api/v2/plugin/deliveries/d_1/attachments/att_a/content",
+      "status": 206,
+      "auth": "pluginBearer",
+      "requestHeaders": {
+        "Range": "bytes=0-2"
+      },
+      "responseHeaders": {
+        "Cache-Control": "private, no-store",
+        "Accept-Ranges": "bytes",
+        "Content-Range": "bytes 0-2/8",
+        "Content-Length": "3"
+      },
+      "responseBody": "abc"
+    },
+    {
+      "case": "head-range",
+      "method": "HEAD",
+      "path": "/api/v2/plugin/deliveries/d_1/attachments/att_a/content",
+      "status": 200,
+      "auth": "pluginBearer",
+      "requestHeaders": {
+        "Range": "bytes=3-5"
+      },
+      "responseHeaders": {
+        "Cache-Control": "private, no-store",
+        "Accept-Ranges": "bytes",
+        "Content-Length": "8"
+      },
+      "absentResponseHeaders": [
+        "Content-Range"
+      ],
+      "responseBody": ""
+    },
+    {
+      "case": "get-unsatisfiable",
+      "method": "GET",
+      "path": "/api/v2/plugin/deliveries/d_1/attachments/att_a/content",
+      "status": 416,
+      "auth": "pluginBearer",
+      "requestHeaders": {
+        "Range": "bytes=-0"
+      },
+      "responseHeaders": {
+        "Cache-Control": "private, no-store",
+        "Content-Range": "bytes */8"
+      },
+      "error": "RANGE_NOT_SATISFIABLE"
+    },
+    {
+      "case": "head-revoked",
+      "method": "HEAD",
+      "path": "/api/v2/plugin/deliveries/d_1/attachments/att_a/content",
+      "status": 404,
+      "auth": "pluginBearer",
+      "requestHeaders": {
+        "Range": "bytes=3-5"
+      },
+      "absentResponseHeaders": [
+        "Content-Range"
+      ],
+      "responseBody": "",
+      "error": "ATTACHMENT_NOT_FOUND"
+    },
+    {
+      "case": "get-expired",
+      "method": "GET",
+      "path": "/api/v2/plugin/deliveries/d_1/attachments/att_a/content",
+      "status": 410,
+      "auth": "pluginBearer",
+      "precondition": "now == expiresAt and still authorized",
+      "absentResponseHeaders": [
+        "Content-Range"
+      ],
+      "error": "ATTACHMENT_EXPIRED"
+    }
+  ],
+  "resultVectors": [
+    {
+      "id": "crlf",
+      "state": "COMPLETED",
+      "valid": true,
+      "recipe": {
+        "literal": "A\r\n中"
+      },
+      "normalizedBytes": 5,
+      "digest": "5c89e9b9e585695ab8a046ce7f44da8808ea8a2ef8df7fd432b4f08aa5f41c53"
+    },
+    {
+      "id": "lf",
+      "state": "COMPLETED",
+      "valid": true,
+      "recipe": {
+        "literal": "A\n中"
+      },
+      "normalizedBytes": 5,
+      "digest": "5c89e9b9e585695ab8a046ce7f44da8808ea8a2ef8df7fd432b4f08aa5f41c53"
+    },
+    {
+      "id": "exact-limit",
+      "state": "COMPLETED",
+      "valid": true,
+      "recipe": {
+        "repeat": "中",
+        "times": 87381,
+        "tail": "a"
+      },
+      "normalizedBytes": 262144,
+      "digest": "cdb8a80b050e229bbc203ea731f6fc69d3c81963f27f1bb1a2c98470febf9cbe"
+    },
+    {
+      "id": "over-limit",
+      "state": "COMPLETED",
+      "valid": false,
+      "recipe": {
+        "repeat": "中",
+        "times": 87381,
+        "tail": "ab"
+      },
+      "normalizedBytes": 262145
+    },
+    {
+      "id": "no-reply",
+      "state": "NO_REPLY",
+      "valid": true,
+      "digest": "1967ceab5abba12d3e660f3d0c4718b7fd063999ea577454aa9ffc795e7fab42"
+    },
+    {
+      "id": "cancelled",
+      "state": "CANCELLED",
+      "valid": true,
+      "digest": "d63a92c9ed356625ca865a714756773ae043187c8723715f9271523c0d4454d5"
+    },
+    {
+      "id": "failed",
+      "state": "FAILED",
+      "valid": true,
+      "failureCode": "FIXTURE_FAILURE",
+      "digest": "6b6b17c25604d6aa2c75950bc4375b0af4a399a8f7a2605163b3a0691b2aa028"
+    }
+  ],
+  "markdownResultExtension": {
+    "status": "DRAFT_BEHAVIOR_ONLY",
+    "uploadProposal": "SINGLE_STREAM_WHOLE_FILE_RETRY_PENDING_SIGNOFF",
+    "vectors": [
+      {
+        "id": "exact-limit",
+        "recipe": {
+          "repeat": "中",
+          "times": 87381,
+          "tail": "\r\n"
+        },
+        "normalizedBytes": 262144,
+        "contentSha256": "2db4b5bfcb18fd5b40a2bf16cd0052b2842df4c43ddf5b38218fad58b37efaa3",
+        "delivery": "INLINE"
+      },
+      {
+        "id": "over-limit",
+        "recipe": {
+          "repeat": "中",
+          "times": 87381,
+          "tail": "\r\na"
+        },
+        "normalizedBytes": 262145,
+        "contentSha256": "1de16322654936d820a1c848bd1d1e3b3568ad8db016aa9af28aaaa0fb1a524a",
+        "resultDigest": "b915c562d48a4146ff9ebe6c0f8df1a3ecec8a4d56fb13c1ce2699746ea5bf03",
+        "delivery": "MARKDOWN_ATTACHMENT",
+        "fileName": "reply.md",
+        "contentType": "text/markdown; charset=utf-8"
+      },
+      {
+        "id": "over-limit-lf",
+        "recipe": {
+          "repeat": "中",
+          "times": 87381,
+          "tail": "\na"
+        },
+        "normalizedBytes": 262145,
+        "contentSha256": "1de16322654936d820a1c848bd1d1e3b3568ad8db016aa9af28aaaa0fb1a524a",
+        "resultDigest": "b915c562d48a4146ff9ebe6c0f8df1a3ecec8a4d56fb13c1ce2699746ea5bf03",
+        "delivery": "MARKDOWN_ATTACHMENT",
+        "fileName": "reply.md",
+        "contentType": "text/markdown; charset=utf-8"
+      }
+    ]
+  }
+}
