@@ -13,6 +13,9 @@ const sdk = '@aiclaw/host-adapter-sdk';
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
 const write = (file, data) => writeFileSync(join(out, file), JSON.stringify(data, null, 2) + '\n');
 const run = (command, ...args) => execFileSync(command, args, { encoding: 'utf8' }).trim();
+// pnpm stores identical files as hard links. Its tarball installer reads
+// link entries as empty files, so materialize all regular files on export.
+const tarFlags = ['--hard-dereference', '--owner=0', '--group=0', '--sort=name', '--mtime=@0'];
 assert.equal(run('pnpm', '-v'), '11.9.0');
 assert.equal(process.versions.node.split('.')[0], '24');
 mkdirSync(out, { mode: 0o700 });
@@ -41,8 +44,10 @@ function packDependency(modules, name) {
   if (versions.has(name)) return assert.equal(versions.get(name), pkg.version);
   versions.set(name, pkg.version);
   const file = name.replace('/', '-') + '-' + pkg.version + '.tgz';
-  run('tar', 'czf', join(out, 'deps', file), '--exclude=node_modules',
+  run('tar', 'czf', join(out, 'deps', file), ...tarFlags, '--exclude=node_modules',
+    '--exclude=*.test.*', '--exclude=test', '--exclude=tests',
     '--exclude=README*.md', '--exclude=dist/examples', '--exclude=*.map', '--transform=s,^\\.,package,', '-C', root, '.');
+  assert(run('tar', 'tvf', join(out, 'deps', file)).split('\n').every(line => /^[-d]/.test(line)));
   overrides[name] = 'file:../deps/' + file;
   const siblings = root.slice(0, -name.length);
   for (const dep of [...Object.keys(pkg.dependencies ?? {}), ...Object.keys(pkg.peerDependencies ?? {})]) {
@@ -82,5 +87,5 @@ for (const name of ['compat.mjs', 'consumer.ts']) cpSync(host + '/compat/' + nam
 cpSync(host + '/examples/question-client.mjs', join(out, 'lab/question-client.mjs'));
 cpSync(host + '/compat/offline.cjs', join(out, 'offline.cjs'));
 cpSync(host + '/compat/verify.sh', join(out, 'verify.sh'));
-run('tar', 'cf', out + '.tar', '-C', out, 'author', 'lab', 'deps', 'dependencies.json', 'verify.sh', 'offline.cjs',
+run('tar', 'cf', out + '.tar', ...tarFlags, '-C', out, 'author', 'lab', 'deps', 'dependencies.json', 'verify.sh', 'offline.cjs',
   'aiclaw-host-adapter-sdk-1.0.0.tgz', 'aiclaw-host-1.0.0.tgz', 'example-aiclaw-echo-1.0.0.tgz', 'fixture-questions-1.0.0.tgz');

@@ -39,7 +39,7 @@ unset NODE_OPTIONS
 | aiclaw-host-1.0.0.tgz | 48 文件，清单、CLI、执行器、Host 及其声明。不导出内部子路径，不带 oar.d.ts、源码、映射、测试或示例。 |
 | example-aiclaw-echo-1.0.0.tgz | 3 文件，清单、具名 adapter 和声明。另附 author/ 源项目。实际验收安装外部重新编译的版本。 |
 | fixture-questions-1.0.0.tgz 与 lab/ | 仅合成身份使用的独立直连脚本、受控 OAR Runtime、回环 HTTP/WS mock、测试输入、严格类型消费与兼容性测试。 |
-| dependencies.json、deps/ | 冻结安装中的 25 个离线依赖包，含 ws 8.19.0、OAR 0.147.0、ACP SDK 1.9.0、其 peer zod 4.1.8 和 TS。保留许可证，略去映射、示例目录和 README。排除 OAR 可选后端。此集合用于本机验证。 |
+| dependencies.json、deps/ | 冻结安装中的 25 个离线依赖包，含 ws 8.19.0、OAR 0.147.0、ACP SDK 1.9.0、其 peer zod 4.1.8 和 TS。保留许可证，略去映射、测试、示例目录和 README。导出时展开 store 硬链接，检查归档内只有目录和普通文件。排除 OAR 可选后端。此集合用于本机验证。 |
 
 verify.sh 内建 author 生命周期检查和 consumer.ts 正反类型检查。随后运行十项黑盒测试。echo 验证未启用、错版、默认选择、活会话复用、重启丢上下文、独立向量与重复投递。两路径共用三组断言，分别核对能力收窄、拒图零下载零打开、工具预览、同轮题卡与唯一消费、审批失败、旧引用恢复、重复 202 仍等待原 aborted，以及 next_message 和未协商行为。另验证缺具名导出、SPI 主版本不符及真实卸载。两项新增 Host 测试补充探测与 CLI 输出约束。
 
