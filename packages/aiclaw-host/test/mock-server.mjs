@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 
 import { markdownStore, protocol, visible } from './markdown-store.mjs';
-import { imageProtocol, imageHeader, maxImage } from './images.mjs';
+import { imageProtocol, imageHeader, maxImage, inputRange, unsatisfiedRange } from './images.mjs';
 import { socialProtocol, socialHeader } from './social.mjs';
 import { groupHeader, groupProtocol } from './groups.mjs';
 import { channelApi, channelProtocol } from './channels.mjs';
@@ -242,6 +242,12 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
         if (!store.inScope(human, record) || human.roomId !== record.input.roomId || human.memberEpoch !== record.memberEpoch) return reply(404, 'RUN_NOT_FOUND');
         return reply(200, previews.read(record));
       }
+      const mediaMatch = (req.method === 'GET' || req.method === 'HEAD') &&
+        /^\/api\/v2\/plugin\/deliveries\/([^/]+)\/attachments\/([^/]+)\/content$/.exec(url.pathname);
+      if (mediaMatch) {
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.setHeader('X-Request-Id', requestId);
+      }
       const token = tokens.get(req.headers.authorization?.slice(7));
       const instance = instances.get(token?.id);
       const validToken = () => {
@@ -249,7 +255,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
         return req.headers.authorization?.startsWith('Bearer ') && current?.active &&
           current.revision === token.revision && token.expiry > now();
       };
-      if (!validToken()) return reply(401, 'UNAUTHORIZED');
+      if (!validToken()) return reply(401, mediaMatch ? 'AUTH_EXPIRED' : 'UNAUTHORIZED');
       function authorize(record, epoch) {
         if (!validToken()) return [401, 'UNAUTHORIZED'];
         const socket = sockets.get(instance.id);
@@ -343,37 +349,32 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
         if (status === 200 && faults.dropResult > 0) { faults.dropResult--; return res.destroy(); }
         return reply(status, data);
       }
-      const mediaMatch = /^\/api\/v2\/plugin\/deliveries\/([^/]+)\/attachments\/([^/]+)\/content$/.exec(url.pathname);
-      if (mediaMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+      if (mediaMatch) {
         const record = deliveries.get(decodeURIComponent(mediaMatch[1]));
-        if (record?.input.message.kind === 'IMAGES') {
-          const allowed = () => imageAccess(record) && imageHeader(req) && req.headersDistinct.authorization.length === 1 &&
+        const id = decodeURIComponent(mediaMatch[2]);
+        const multiple = record?.input.message.kind === 'IMAGES';
+        const allowed = () => multiple
+          ? imageAccess(record) && imageHeader(req) && req.headersDistinct.authorization.length === 1 &&
             record.runId && runs.get(record.runId) === record && req.headers['x-run-id'] === record.runId &&
-            !authorize(record, req.headers['x-connection-epoch']);
+            !authorize(record, req.headers['x-connection-epoch']) && !record.final
+          : authorized(record, instance.id) && record.attachment?.attachmentId === id;
+        if (!allowed()) return reply(404, 'ATTACHMENT_NOT_FOUND');
+        if (faults.beforeImageRead) {
+          const meta = multiple ? record.input.message.body.images.find(m => m.attachmentId === id) : record.attachment;
+          await faults.beforeImageRead(req.method, meta);
+          if (!validToken()) return reply(401, 'AUTH_EXPIRED');
           if (!allowed()) return reply(404, 'ATTACHMENT_NOT_FOUND');
-          return await channelService.images.read(req, res, reply, record, decodeURIComponent(mediaMatch[2]), allowed);
         }
-        if (!authorized(record, instance.id) || !record.attachment ||
-            record.attachment.attachmentId !== decodeURIComponent(mediaMatch[2])) return reply(404, 'ATTACHMENT_NOT_FOUND');
-        if (now() >= Date.parse(record.attachment.expiresAt)) return reply(410, 'ATTACHMENT_EXPIRED');
-        const { bytes } = record.media;
-        const range = req.method === 'GET' && /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? '');
-        let start = 0;
-        let end = bytes.length - 1;
-        let status = 200;
-        const headers = { 'Content-Type': record.attachment.contentType, 'Cache-Control': 'private, no-store',
-          'Accept-Ranges': 'bytes' };
-        if (range && (range[1] || range[2])) {
-          start = range[1] ? Number(range[1]) : Math.max(0, bytes.length - Number(range[2]));
-          end = range[1] && range[2] ? Math.min(end, Number(range[2])) : end;
-          if (start > end) {
-            res.writeHead(416, { ...headers, 'Content-Range': `bytes */${bytes.length}` });
-            return res.end();
-          }
-          status = 206;
-          headers['Content-Range'] = `bytes ${start}-${end}/${bytes.length}`;
-        }
-        res.writeHead(status, { ...headers, 'Content-Length': end - start + 1 + (faults.attachmentLengthDelta ?? 0) });
+        if (multiple) return await channelService.images.read(req, res, reply, record, id);
+        const { byteSize, contentType, expiresAt } = record.attachment;
+        if (now() >= Date.parse(expiresAt)) return reply(410, 'ATTACHMENT_EXPIRED');
+        const range = inputRange(req, byteSize);
+        if (!range) return unsatisfiedRange(res, reply, byteSize);
+        const bytes = record.media?.bytes;
+        if (!Buffer.isBuffer(bytes) || bytes.length !== byteSize) return reply(503, 'ATTACHMENT_UNAVAILABLE');
+        const { status, start, end, headers } = range;
+        res.writeHead(status, { ...headers, 'Content-Type': contentType, 'Accept-Ranges': 'bytes',
+          'Content-Length': end - start + 1 + (faults.attachmentLengthDelta ?? 0) });
         if (req.method === 'HEAD') return res.end();
         counters.downloads++;
         attachmentReads.push({ deliveryId: record.input.deliveryId, range: req.headers.range });
