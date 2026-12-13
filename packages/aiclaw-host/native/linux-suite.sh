@@ -9,7 +9,9 @@ source packages/aiclaw-host/compat/pnpm-check.sh
 check_pnpm "$PWD/packages/aiclaw-host/compat/offline.cjs"
 export SOURCE_SHA
 SOURCE_SHA=$(git rev-parse HEAD)
-git diff --check f779d3ede84275cc2bfabe243f5e3be5457470e7 "$SOURCE_SHA"
+base=40d1577cc3dc76f92223271deec2438c16be364e
+git merge-base --is-ancestor "$base" "$SOURCE_SHA"
+git diff --check "$base" "$SOURCE_SHA"
 root=$(mktemp -d)
 echo "Local results under $root"
 mkdir "$root/source" "$root/external" "$root/tools"
@@ -20,7 +22,7 @@ check_pnpm "$PWD/packages/aiclaw-host/compat/offline.cjs"
 test "$checked_pnpm" = "$(readlink -f "$root/tools/pnpm")"
 git archive "$SOURCE_SHA" | tar xf - -C "$root/source"
 cd "$root/source"
-export COREPACK_ENABLE_NETWORK=0 pnpm_config_workspace_concurrency=1 pnpm_config_manage_package_manager_versions=false
+export COREPACK_ENABLE_NETWORK=0 pnpm_config_offline=true pnpm_config_workspace_concurrency=1 pnpm_config_manage_package_manager_versions=false
 host=packages/aiclaw-host
 run() {
   local suite=$1 code=0
@@ -50,6 +52,7 @@ export NODE_OPTIONS="--require=\"$PWD/packages/aiclaw-host/compat/offline.cjs\""
   echo "$SOURCE_SHA"
   uname -smr
   node -v
+  npm --version
   pnpm -v
   sha256sum pnpm-lock.yaml
   python3 --version
@@ -69,6 +72,7 @@ run native-pack node "$host/native/pack.mjs" linux "$root/native"
 run native-consume node "$root/native/consume.mjs" linux "$SOURCE_SHA"
 for file in docs/validate-aiclaw*.py; do run "$(basename "$file")" python3 "$file"; done
 for file in docs/validate-aiclaw-mock-*.mjs; do run "$(basename "$file")" node "$file"; done
+run agent-compatibility node --test "$host/test/agent-compatibility.test.mjs"
 run host node --test --test-concurrency=1 "$host"/test/*.test.mjs
 run driver pnpm --filter @aichat/node test:run --no-file-parallelism src/agent/codex/native-driver.test.ts
 run legacy-node pnpm --filter @aichat/node test:run --no-file-parallelism

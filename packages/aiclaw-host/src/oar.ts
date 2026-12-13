@@ -14,13 +14,12 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
   questionsEnabled = false, imagesEnabled = false,
   bridges = new Map<Runtime, (sessionId: string, call: Social) => () => void>()): HostAdapter {
   const registry = createRuntimeRegistry([...defaultRuntimes.list(), ...extra]);
-  const capabilities: Capability[] = ['resume', 'textDelta', 'images'];
-  const runtimeCapabilities = (id: string): Capability[] => extra.some(runtime => runtime.id === id)
-    ? [...capabilities, 'thinkingSummary', 'tools'] : capabilities;
   const frameworks = ['codex', 'opencode', ...extra.map(runtime => runtime.id)].map(id => {
     const runtime = registry.require(id);
-    const questionMode = extra.includes(runtime) ? modes.get(runtime) ?? 'unverified' : 'unverified';
-    const capabilities = runtimeCapabilities(id);
+    const questionMode = id === 'codex' ? 'same_run' : modes.get(runtime) ?? 'unverified';
+    const capabilities: Capability[] = ['resume', 'textDelta', 'images'];
+    if (extra.includes(runtime)) capabilities.push('thinkingSummary');
+    if (id === 'codex' || extra.includes(runtime)) capabilities.push('tools');
     if (extra.includes(runtime) && bridges.has(runtime)) capabilities.push('social');
     if (questionMode === 'same_run') capabilities.push('questions');
     return { id, capabilities, questionMode };
@@ -82,22 +81,24 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
       const questionMode = ready.questionMode === 'same_run' && (!questionsEnabled || typeof session.answerQuestion !== 'function')
         ? 'unverified' : ready.questionMode;
       let active: RunKey | undefined;
-      const pending = new Map<string, readonly Question[]>();
+      const codex = runtime.id === 'codex';
+      const pending = new Map<string, { questions: Question[]; nativeIds: string[] }>();
       return {
         questionMode,
         nativeRef: session.id,
         async answer(key, requestId, input) {
-          const questions = pending.get(requestId);
-          if (!active || runKey(active) !== runKey(key) || !questions || !session.answerQuestion) return 'rejected';
+          const held = pending.get(requestId);
+          if (!active || runKey(active) !== runKey(key) || !held || !session.answerQuestion) return 'rejected';
           pending.delete(requestId);
           const answers = Object.create(null);
           if (input.kind === 'answered') {
-            for (const question of questions) {
+            for (const [i, question] of held.questions.entries()) {
+              const nativeId = held.nativeIds[i];
               const value = input.values[question.id];
-              if (value?.selected) answers[question.id] = {
+              if (value?.selected) answers[nativeId] = {
                 selected: value.selected.map(key => question.options!.find(option => option.value === key)!.label),
               };
-              else if (value?.text) answers[question.id] = { text: value.text };
+              else if (value?.text) answers[nativeId] = { text: value.text };
             }
           }
           const reply = await session.answerQuestion(requestId, input.kind === 'declined' ? input : { kind: 'answered', answers });
@@ -117,6 +118,9 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
           let invalidImage = false;
           let seq = 0;
           let span: string | undefined;
+          let promptId: string | undefined;
+          const nativeEnd = Promise.withResolvers<End>();
+          let nativeText = '';
           let lastRecord = -1;
           let finished = false;
           const publish = (event: PublicEventBody) => emit({ seq: ++seq, ...event });
@@ -126,19 +130,38 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
             lastRecord = record.seq;
             if (record.kind === 'request' && record.direction === 'toRuntime' &&
                 record.body.kind === 'prompt') {
-              span = record.body.inputId === key.attempt ? record.spanId : undefined;
+              if (record.body.inputId !== key.attempt) return;
+              promptId = record.id;
+              if (!codex) span = record.spanId;
+            }
+            // OAR 0.147.0 supplies no Codex prompt span. Only its matching accepted
+            // response binds the native turn, never an unsolicited turn/started.
+            if (codex && record.kind === 'response' && record.requestId === promptId &&
+                record.body.kind === 'accepted') {
+              const turn = (record.body.native as { turn?: { id?: unknown } } | undefined)?.turn;
+              if (typeof turn?.id === 'string') span = turn.id;
             }
             if (record.kind === 'request' && record.direction === 'toApp' && record.body.kind === 'native') {
               const { type, native } = record.body;
               const kind = appRequestKind(type, native);
+              if (record.spanId !== undefined && record.spanId !== span) return;
+              if (codex) {
+                const scope = native as { threadId?: unknown; turnId?: unknown } | undefined;
+                if ((scope?.threadId !== undefined && scope.threadId !== session.id) ||
+                    (scope?.turnId !== undefined && scope.turnId !== span)) return;
+                if (kind === 'question' && (questionMode !== 'same_run' || type !== 'item/tool/requestUserInput' ||
+                    scope?.threadId !== session.id || scope.turnId !== span)) return;
+              }
               if (kind === 'approval') return publish({ kind: 'approval' });
-              if (!span || record.spanId !== span || kind !== 'question' || pending.has(record.id)) return;
-              const prompt = userQuestionOf(type, native);
-              const questions = (prompt?.questions ?? []).map(item => ({
-                id: item.id, text: item.question, multiple: item.multiSelect, freeText: item.allowOther,
+              if (!span || (!codex && record.spanId !== span) || kind !== 'question' || pending.has(record.id)) return;
+              const items = userQuestionOf(type, native)?.questions ?? [];
+              // Native keys can be arbitrary strings, including the question itself.
+              const questions = items.map((item, index) => ({
+                id: codex || type === 'can_use_tool' ? 'q' + (index + 1) : item.id,
+                text: item.question, multiple: item.multiSelect, freeText: item.allowOther,
                 secret: item.secret, options: item.options?.map(({ label }, i) => ({ value: String(i + 1), label })),
               }));
-              pending.set(record.id, questions);
+              pending.set(record.id, { questions, nativeIds: items.map(item => item.id) });
               return publish({ kind: 'question', requestId: record.id, questions });
             }
             // A withdrawal may carry only the request ID. Invalidate it before
@@ -147,6 +170,7 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
               for (const requestId of pending.keys()) publish({ kind: 'question_closed', requestId });
               pending.clear();
               finished = true;
+              nativeEnd.resolve({ kind: 'unknown' });
               return;
             }
             if (record.kind === 'response' && record.body.kind === 'answered' && pending.delete(record.requestId))
@@ -168,25 +192,45 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
                 'visibility' in native && native.visibility === 'public' && 'summary' in native && typeof native.summary === 'string')
               publish({ kind: 'thinking_summary', visibility: 'public', text: native.summary });
             for (const event of record.body.events) {
-              if (event.kind === 'turn_ended') { finished = true; break; }
+              if (event.kind === 'turn_ended') {
+                finished = true;
+                if (codex) {
+                  const evidence = { ref: JSON.stringify([key.executionId, key.attempt]), nativeTurnRef: span };
+                  if (event.outcome.kind === 'completed')
+                    nativeEnd.resolve(nativeText ? { kind: 'completed', text: nativeText, evidence } : { kind: 'no_reply', evidence });
+                  else nativeEnd.resolve({ kind: event.outcome.kind === 'aborted' ? 'aborted' : 'failed', evidence });
+                }
+                break;
+              }
+              if (event.kind === 'text_delta' && (event.phase === undefined || event.phase === 'final_answer')) {
+                if (codex) nativeText += event.text;
+                if (seq <= previewLimits.events)
+                  publish({ kind: 'text_delta', messageId: event.messageId ?? 'root', text: event.text });
+              }
               if (seq > previewLimits.events) continue;
-              if (event.kind === 'text_delta' && (event.phase === undefined || event.phase === 'final_answer'))
-                publish({ kind: 'text_delta', messageId: event.messageId ?? 'root', text: event.text });
-              else if (event.kind === 'tool_call_started')
+              if (event.kind === 'tool_call_started')
                 publish({ kind: 'tool', callId: event.callId, label: '', phase: 'start' });
               else if (event.kind === 'tool_call_ended')
                 publish({ kind: 'tool', callId: event.callId, label: '', phase: event.result === 'failed' ? 'failed' : 'end' });
             }
           });
-          const off = session.events(event => {
+          const off = codex ? undefined : session.events(event => {
             if (event.sessionId === session.id && !event.agentPath.length && event.kind === 'turn_ended')
               ended.push(event);
           });
           try {
-            const outcome = await promptAndWait(session, input.text, {
+            const options = {
               inputId: key.attempt,
               images: input.images.map(({path, mime}) => ({path, mediaType:mime})),
-            });
+            };
+            // promptAndWait merges root deltas and accepts the first root end,
+            // even from a different Codex turn. Observe the bound span instead.
+            if (codex) {
+              const result = await session.prompt(input.text, options);
+              if (result.kind !== 'accepted' || result.requestId !== promptId || !span) return { kind: 'unknown' };
+              return await nativeEnd.promise;
+            }
+            const outcome = await promptAndWait(session, input.text, options);
             if (outcome.kind !== 'ended') return { kind: 'unknown' };
             const observed = ended.find(event => event.seq > outcome.result.seq &&
               (event.inputId === key.attempt || event.inputIds?.includes(key.attempt) ||
@@ -201,7 +245,7 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
               return { kind: 'completed', text: outcome.text, evidence, requiresNewMessage };
             }
             return { kind: outcome.outcome.kind === 'aborted' ? 'aborted' : 'failed', evidence };
-          } finally { unbind?.(); active = undefined; pending.clear(); off(); offRecords(); }
+          } finally { unbind?.(); active = undefined; pending.clear(); off?.(); offRecords(); }
         },
         async cancel() { return (await session.abort()).kind === 'accepted' ? 'requested' : 'unknown'; },
         async close() {

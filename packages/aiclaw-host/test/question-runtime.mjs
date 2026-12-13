@@ -64,7 +64,7 @@ export const runtime = defineRuntime({
             const choices = [{ label: '园林' }, { label: '海岸' }];
             const request = input === 'approval' ? { type: 'approval', native: {} } :
               input === 'multi' ? { type: 'can_use_tool', native: { request: { tool_name: 'AskUserQuestion',
-                input: { questions: [{ question: 'route', options: choices, multiSelect: true }] } } } } :
+                input: { questions: [{ question: '选择哪些路线？', options: choices, multiSelect: true }] } } } } :
                 { type: 'item/tool/requestUserInput', native: { questions: [
                   { id: 'route', question: '路线', options: choices, isSecret: input === 'secret', isOther: input === 'other' },
                 ] } };
@@ -88,7 +88,7 @@ export const runtime = defineRuntime({
             if (pending !== turn) return;
             if (!result) return end('aborted');
             log('consumed', { requestId: id, ...at });
-            const text = result.route.selected?.[0] === '园林' ? '园林行程' : '海岸行程';
+            const text = result[input === 'multi' ? '选择哪些路线？' : 'route'].selected?.[0] === '园林' ? '园林行程' : '海岸行程';
             complete(input === 'long' ? text.padEnd(262145, '.') : text);
           });
           return { kind: 'accepted' };
