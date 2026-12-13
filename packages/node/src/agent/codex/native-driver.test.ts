@@ -220,7 +220,7 @@ describe('Codex persistent native ordinary-message vertical', () => {
 					const before = await hook(f.grants, owner.sessionId, owner.turnId, 'printf ran > "$MARKER"');
 					expect(before.code).toBe(0);
 					delayed = JSON.parse(before.stdout).hookSpecificOutput.updatedInput.command;
-					expect(typeof delayed).toBe('string');
+					expect(typeof delayed === 'string' && delayed.includes(' && eval ')).toBe(true);
 				}
 				await writeFile(join(f.input.workspace!, 'proof-gate'), 'go');
 				await conflict.promise;
@@ -249,7 +249,7 @@ describe('Codex persistent native ordinary-message vertical', () => {
 		// Settlement and the grant call are synchronous neighbours. Use the independent
 		// settlement probe to predict which side of that boundary the real frames took.
 		const conflictOrder = received.mock.invocationCallOrder[0];
-		const settledFirst = trial.settlement.mock.invocationCallOrder[0] < conflictOrder;
+		const settledFirst = (trial.settlement.mock.invocationCallOrder[0] ?? Infinity) < conflictOrder;
 		const published = window === 'natural' ? settledFirst : window === 'publication';
 		if (published) expect(grant.mock.invocationCallOrder[0]).toBeLessThan(conflictOrder);
 		const expected = published ? [owner] : [];
@@ -269,9 +269,9 @@ describe('Codex persistent native ordinary-message vertical', () => {
 			expect.soft(after.stdout.length).toBe(0);
 			expect.soft(after.stderr).toBe('CODEX_TURN_GRANT_UNAVAILABLE\n');
 		}
-		if (delayed) {
+		if (window === 'publication') {
 			const marker = join(f.input.workspace!, 'side-effect');
-			expect.soft(await executeShell(delayed, marker)).toBe(1);
+			expect.soft(await executeShell(delayed!, marker)).toBe(1);
 			expect.soft(existsSync(marker)).toBe(false);
 		}
 		await finishConflict(trial, checkGrant);
@@ -305,11 +305,16 @@ describe('Codex persistent native ordinary-message vertical', () => {
 		expect(dispatch).not.toHaveBeenCalled();
 	});
 
-	it('reports a contradictory proof revocation fault and closes the failed channel before yielding', async () => {
-		publicationFault.revoke = async () => { publicationFault.revoke = undefined; throw new Error('injected revocation fault'); };
+	it.each([false, true])('reports a contradictory proof revocation fault and closes before yielding (persistent=%s)', async persistent => {
+		publicationFault.revoke = async () => {
+			if (!persistent) publicationFault.revoke = undefined;
+			throw new Error('injected revocation fault');
+		};
 		const trial = await startConflict('publication');
 		const { f, first } = trial;
-		expect((await first).value).toEqual({ type: 'error', message: expect.stringMatching(/^NATIVE_OUTCOME_UNKNOWN: .*CODEX_GRANT_REVOKE_FAILED/) });
+		const error = (await first).value;
+		expect(error).toEqual({ type: 'error', message: expect.stringMatching(/^NATIVE_OUTCOME_UNKNOWN: .*CODEX_GRANT_REVOKE_FAILED/) });
+		expect(error.message.includes('CODEX_GRANT_CLEANUP_UNCONFIRMED')).toBe(persistent);
 		await expect(stat(f.grants.directory)).rejects.toMatchObject({ code: 'ENOENT' });
 		await expect(f.channels[0].request('thread/read', { threadId: owner.sessionId })).rejects.toThrow('CODEX_CHANNEL_CLOSED');
 		await finishConflict(trial);
@@ -494,7 +499,7 @@ describe('Codex persistent native ordinary-message vertical', () => {
 		const waiting = new Promise<void>((resolve) => { entered = resolve; });
 		const gate = new Promise<void>((resolve) => { release = resolve; });
 		const grant = f.grants.grant.bind(f.grants);
-		vi.spyOn(f.grants, 'grant').mockImplementation(async (ref, token) => { entered(); await gate; await grant(ref, token); });
+		vi.spyOn(f.grants, 'grant').mockImplementation(async (...args) => { entered(); await gate; return grant(...args); });
 		const revoke = vi.spyOn(f.grants, 'revoke');
 		const attached = f.driver.createRun({ ...f.input, runId: 'request-2', replyToken: 'must-not-replace' });
 		const result = collect(attached.events);
@@ -532,7 +537,7 @@ describe('Codex persistent native ordinary-message vertical', () => {
 		const waiting = new Promise<void>((resolve) => { entered = resolve; });
 		const gate = new Promise<void>((resolve) => { release = resolve; });
 		const grant = f.grants.grant.bind(f.grants);
-		vi.spyOn(f.grants, 'grant').mockImplementation(async (ref, token) => { entered(); await gate; await grant(ref, token); });
+		vi.spyOn(f.grants, 'grant').mockImplementation(async (...args) => { entered(); await gate; return grant(...args); });
 		const run = f.driver.createRun(f.input), result = collect(run.events);
 		await waiting;
 		expect(await run.cancel('core-timeout')).toMatchObject({ status: 'unconfirmed' });
@@ -579,8 +584,10 @@ describe('Codex persistent native ordinary-message vertical', () => {
 		const run = f.driver.createRun(f.input);
 		let cancellation: ReturnType<typeof run.cancel> | undefined;
 		const grant = f.grants.grant.bind(f.grants);
-		vi.spyOn(f.grants, 'grant').mockImplementation(async (ref, token) => {
-			await grant(ref, token); setImmediate(() => { cancellation = run.cancel('user stop'); });
+		vi.spyOn(f.grants, 'grant').mockImplementation(async (...args) => {
+			const published = await grant(...args);
+			setImmediate(() => { cancellation = run.cancel('user stop'); });
+			return published;
 		});
 		expect(await collect(run.events)).toEqual([{ type: 'cancelled', reason: 'Codex native stop unconfirmed' }]);
 		expect(await cancellation).toMatchObject({ status: 'unconfirmed' });
@@ -598,8 +605,10 @@ describe('Codex persistent native ordinary-message vertical', () => {
 		vi.spyOn(f.grants, 'revoke').mockRejectedValue(new Error('injected disk full'));
 		let cancellation: ReturnType<typeof run.cancel> | undefined;
 		const grant = f.grants.grant.bind(f.grants);
-		vi.spyOn(f.grants, 'grant').mockImplementation(async (ref, token) => {
-			await grant(ref, token); setImmediate(() => { cancellation = run.cancel('user stop'); });
+		vi.spyOn(f.grants, 'grant').mockImplementation(async (...args) => {
+			const published = await grant(...args);
+			setImmediate(() => { cancellation = run.cancel('user stop'); });
+			return published;
 		});
 		expect(await collect(run.events)).toEqual([{ type: 'cancelled', reason: 'Codex native stop unconfirmed' }]);
 		expect(await cancellation).toMatchObject({ status: 'unconfirmed', reason: expect.stringContaining('CODEX_GRANT_REVOKE_FAILED') });
@@ -624,8 +633,10 @@ describe('Codex persistent native ordinary-message vertical', () => {
 		const abort = new AbortController(); f.input.signal = abort.signal;
 		vi.spyOn(f.grants, 'revoke').mockRejectedValue(new Error('injected disk full'));
 		const grant = f.grants.grant.bind(f.grants);
-		vi.spyOn(f.grants, 'grant').mockImplementation(async (ref, token) => {
-			await grant(ref, token); setImmediate(() => { abort.abort(); });
+		vi.spyOn(f.grants, 'grant').mockImplementation(async (...args) => {
+			const published = await grant(...args);
+			setImmediate(() => { abort.abort(); });
+			return published;
 		});
 		expect(await collect(f.driver.createRun(f.input).events)).toEqual([{ type: 'cancelled', reason: 'Codex native stop unconfirmed' }]);
 		expect((await f.wire()).filter((r) => r.method === 'turn/interrupt')).toHaveLength(1);

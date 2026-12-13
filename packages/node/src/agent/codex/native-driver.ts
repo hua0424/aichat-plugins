@@ -14,6 +14,7 @@ import { nativeReplyInstructions, nativeReplyResult, nativeReplyText, nativeRepl
 interface NativeChannel extends CodexAppServer { compactProof?: CompactProof }
 
 const COMPACT_BUSY = 'CODEX_COMPACT_BUSY_OR_UNCONFIRMED';
+const AMBIGUOUS_INPUT = 'NATIVE_OUTCOME_UNKNOWN: registered native input association ambiguous; do not resubmit';
 const MAX_TOOL_AUDIT_RECORDS = 1024;
 const toolKinds = new Set(['commandExecution', 'mcpToolCall', 'collabAgentToolCall', 'dynamicToolCall', 'fileChange']);
 const auditOnlyToolKinds = new Set(['webSearch', 'imageView', 'imageGeneration', 'sleep']);
@@ -505,7 +506,7 @@ class CodexNativeRun implements AgentRun {
 						(expectedTurnId && frame.turnId !== expectedTurnId) ||
 						(this.nativeInput && (this.nativeInput.itemId !== item.id || this.nativeInput.turnId !== frame.turnId))) {
 						this.nativeInput = undefined; // no single locator can carry this reference
-						this.channelFailure = 'NATIVE_OUTCOME_UNKNOWN: registered native input association ambiguous; no new grant';
+						this.channelFailure = AMBIGUOUS_INPUT;
 					} else if (!this.nativeInput) {
 						this.nativeInput = { itemId: item.id, turnId: frame.turnId };
 						session.activeTurnId = frame.turnId;
@@ -603,7 +604,7 @@ class CodexNativeRun implements AgentRun {
 			} else assertSettlement();
 			if (this.channelFailure) throw new Error(this.channelFailure);
 			if (!this.cancelled && !this.attached) {
-				try { await session.grants.grant(this.ref, replyToken!, !!session.hostReply); this.ownsGrant = true; }
+				try { this.ownsGrant = await session.grants.grant(this.ref, replyToken!, !!session.hostReply); }
 				catch (error) {
 					if (error instanceof CodexGrantPublicationError) {
 						this.ownsGrant = true;
@@ -615,6 +616,8 @@ class CodexNativeRun implements AgentRun {
 					throw error;
 				}
 			}
+			// Contradictory proof can arrive between publication and pending-file cleanup.
+			if (this.channelFailure === AMBIGUOUS_INPUT) throw new Error(this.channelFailure);
 			// Cancellation may have arrived while grant IO was pending; now clean only our acquired grant.
 			if (this.cancelled && this.ownsGrant) await this.cancel('cancelled during grant');
 			const seen = new Set<string>(), recordedTools = new Set<string>();
@@ -708,6 +711,17 @@ class CodexNativeRun implements AgentRun {
 			if (this.submitted && !this.terminal && !this.submissionRejected) {
 				this.settlementUnconfirmed = true;
 				if (!message.startsWith('NATIVE_OUTCOME_UNKNOWN:')) message = `NATIVE_OUTCOME_UNKNOWN: ${message}`;
+			}
+			// A consumer may stop at the first error and never advance to finally.
+			if (this.channelFailure === AMBIGUOUS_INPUT && this.ownsGrant && this.ref && this.session) {
+				try { await this.session.grants.revoke(this.ref); }
+				catch {
+					message += '; CODEX_GRANT_REVOKE_FAILED';
+					this.session.channel.close();
+					// onClose starts lifetime cleanup. Channel loss is not proof of native stop.
+					try { await this.session.cleanup; } catch { message += '; CODEX_GRANT_CLEANUP_UNCONFIRMED'; }
+				}
+				this.ownsGrant = false;
 			}
 			yield { type: 'error', message };
 		} finally {
