@@ -11,7 +11,7 @@ import { socialProtocol, socialHeader } from './social.mjs';
 import { groupHeader, groupProtocol } from './groups.mjs';
 import { channelApi, channelProtocol } from './channels.mjs';
 import { managementApi, managementProtocol, validResources } from './management.mjs';
-import { questionProtocol, questionRpc } from './question-rpc.mjs';
+import { cancelProtocol, questionProtocol, questionRpc } from './question-rpc.mjs';
 import { previewProtocol, previewStore } from './preview-store.mjs';
 
 const MAX_TEXT = 262144;
@@ -210,9 +210,11 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
           ? { protocol: faults.questionProtocol ?? questionProtocol } : undefined;
         const images = groups && channelService.images && imageHeader(req) ? imageProtocol : undefined;
         const social = images && channelService.social && negotiated && socialHeader(req) ? socialProtocol : undefined;
-        tokens.set(accessToken, { social, images, groups, channels: selected && channelProtocol, management: managed && managementProtocol, id: aiclawId, revision: instance.revision, expiry, markdownResult, runPreview, questions: negotiated });
+        const runCancel = negotiated?.protocol === questionProtocol && req.headersDistinct['x-aiclaw-run-cancel']?.length === 1 &&
+          req.headers['x-aiclaw-run-cancel'] === cancelProtocol ? { protocol: faults.cancelProtocol ?? cancelProtocol } : undefined;
+        tokens.set(accessToken, { runCancel, social, images, groups, channels: selected && channelProtocol, management: managed && managementProtocol, id: aiclawId, revision: instance.revision, expiry, markdownResult, runPreview, questions: negotiated });
         return reply(200, { aiclawId, accessToken, expiresAt: new Date(expiry).toISOString(),
-          capabilities: { social: social && { protocol: faults.socialProtocol ?? social }, images: images && { protocol: faults.imageProtocol ?? images, maxAttachmentBytes: maxImage },
+          capabilities: { runCancel, social: social && { protocol: faults.socialProtocol ?? social }, images: images && { protocol: faults.imageProtocol ?? images, maxAttachmentBytes: maxImage },
             groups: groups && { protocol: faults.groupProtocol ?? groups },
             channels: selected ? { protocol: faults.channelProtocol ?? channelProtocol } : undefined,
             management: managed ? { protocol: faults.loginManagementProtocol ?? managementProtocol } : undefined,
@@ -220,9 +222,9 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       }
       const download = /^\/api\/v2\/mock\/messages\/([^/]+)\/attachments\/([^/]+)\/content$/.exec(url.pathname);
       if (download) return await store.download(req, res, decodeURIComponent(download[1]), decodeURIComponent(download[2]), reply);
-      const questionRead = /^\/api\/v2\/mock\/runs\/([^/]+)\/questions$/.exec(url.pathname);
+      const questionRead = /^\/api\/v2\/mock\/runs\/([^/]+)\/(questions|cancel)$/.exec(url.pathname);
       if (interactions && questionRead)
-        return await interactions.handle(req, res, decodeURIComponent(questionRead[1]), reply);
+        return await interactions.handle(req, res, decodeURIComponent(questionRead[1]), reply, questionRead[2] === 'cancel');
       const previewRead = /^\/api\/v2\/mock\/runs\/([^/]+)\/preview$/.exec(url.pathname);
       if (streaming && previewRead) {
         res.setHeader('Cache-Control', 'private, no-store');
@@ -446,6 +448,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       }
       if (channelService?.receive(connection, data)) return;
       if (admin?.receive(connection, data, raw.length)) return;
+      if (interactions && type === 'mock.run.cancelled') return interactions.receive(connection, requestId, payload, true);
       if (interactions && type === 'mock.questions.response') return interactions.receive(connection, requestId, payload);
       if (type === 'mock.preview.update' || type === 'mock.preview.fence') {
         const receive = (value = payload) => {

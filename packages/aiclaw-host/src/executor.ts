@@ -55,7 +55,7 @@ function send(message: object): Promise<void> {
 }
 
 const caps = new Set(['resume', 'textDelta', 'thinkingSummary', 'tools', 'questions', 'images', 'social']);
-let active: { key: string; receive?: (seq: number, result: SocialResult) => void; start?: () => void; control?: (message: QuestionCommand) => void } | undefined;
+let active: { key: string; receive?: (seq: number, result: SocialResult) => void; start?: (skip: boolean) => void; control?: (message: QuestionCommand) => void } | undefined;
 let idle: { session: AdapterSession; identity: string } | undefined;
 let closing = false;
 const attempts = new Set<string>();
@@ -72,7 +72,7 @@ async function close() {
 process.on('disconnect', () => { void close().catch(() => process.exit(1)); });
 type Control = { type: 'social'; key: RunKey; seq: number; result: SocialResult } |
   { type: 'question'; key: RunKey; command: QuestionCommand } |
-  { type: 'start'; key: RunKey } | { type: 'close' };
+  { type: 'start'; key: RunKey; skip?: boolean } | { type: 'close' };
 process.on('message', (message: Command | Control) => {
   if (closing) return;
   if (message.type === 'close') {
@@ -85,7 +85,7 @@ process.on('message', (message: Command | Control) => {
     if (active && active.key === runKey(message.key)) {
       const start = active.start;
       delete active.start;
-      start?.();
+      start?.(message.skip === true);
     }
   } else if (!active) {
     if (message.type === 'probe' && used) return;
@@ -146,10 +146,15 @@ async function execute(command: Command) {
       process.exit(0);
     }
     const attempt = active;
-    const started = new Promise<void>(resolve => { attempt.start = resolve; });
+    const started = new Promise<boolean>(resolve => { attempt.start = resolve; });
     await send({ type: 'opened', key,
       nativeRef: typeof session.nativeRef === 'string' && session.nativeRef.length <= 4096 ? session.nativeRef : undefined });
-    await started;
+    if (await started) {
+      await session.close();
+      active = undefined;
+      await send({ type: 'ended', key, idle: false, end: { kind: 'aborted', evidence: { ref: endRef(key) } } });
+      process.exit(0);
+    }
     const preview = observePreview(command.preview ? ready.capabilities.filter(cap => session.capabilities.includes(cap)) : [],
       update => { void send({ type: 'preview', key, update }).catch(() => {}); });
     const control = questionControl(command, session, update => {

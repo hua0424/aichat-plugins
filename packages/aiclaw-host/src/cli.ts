@@ -5,6 +5,7 @@ import { stdin, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
 import { startInstance, supervise } from './supervisor.js';
 import { candidate, discover, readConfig, saveDefault } from './config.js';
+import { reconcile } from './reconcile.js';
 import { ProtocolError } from './host.js';
 import { opaque } from './protocol.js';
 
@@ -23,6 +24,20 @@ async function main() {
     process.once('SIGTERM', () => shutdown.abort());
     process.once('SIGINT', () => shutdown.abort());
     return supervise(home, configPath, shutdown.signal);
+  }
+  if (command === 'reconcile' && process.platform === 'linux') {
+    const run = args.indexOf('--run');
+    const flags = ['--config', '--instance', '--run', '--stop'];
+    const used = new Set<string>();
+    for (let i = 0; i < args.length; i++) {
+      const flag = args[i];
+      if (!flags.includes(flag) || used.has(flag)) throw Error('Invalid option');
+      used.add(flag);
+      if (flag !== '--stop' && (!args[++i] || args[i].startsWith('--'))) throw Error('Missing option');
+    }
+    if (run < 0) throw Error('Run ID required');
+    console.log(JSON.stringify(reconcile(home, configPath, selector, args[run + 1], used.has('--stop'))));
+    return;
   }
   const settings = readConfig(configPath, selector);
   const { aiclawId, instanceSecret, agent } = settings.aiclawV2;

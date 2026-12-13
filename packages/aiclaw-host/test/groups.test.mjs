@@ -291,11 +291,22 @@ for (const [path, runtime] of [['oar', 'questions'], ['direct', 'standalone']]) 
     assert.equal(entry(w, second).outbox.status, 'rejected');
     assert.equal(second.record.final, undefined);
     delete mock.faults.beforeResult;
-    mock.faults.beforePermit = stage => stage === 'start' && lose();
+    const previous = Object.values(w.ledger('first').sessions)[0];
+    mock.faults.beforePermit = async stage => {
+      if (stage !== 'start') return;
+      await lose();
+      await waitFor(() => Object.values(w.ledger('first').deliveries).some(
+        item => item.phase === 'go_committed' && item.revoked), 'revocation delivered before permit response');
+    };
     const third = await c.message('coast');
-    await waitFor(() => entry(w, third)?.phase === 'recovering', 'no prompt');
+    await waitFor(() => third.record.stopped && entry(w, third)?.phase === 'settled', 'skip before prompt');
     assert.deepEqual(counts(w, path), [3, 2, 1, 0, 0, 0, 0]);
-    await status(c.call('reset', await c.stamp()), 409);
+    assert.deepEqual(Object.values(w.ledger('first').sessions)[0], previous);
+    delete mock.faults.beforePermit;
+    const fourth = await c.message('plain');
+    await waitFor(() => fourth.record.final, 'resume after skipped open');
+    assert.deepEqual(w.events(path, 'open').map(e => e.nativeRef), Array(3).fill(previous.nativeRef));
+    assert.deepEqual(w.events(path, 'open').map(e => e.target), ['create', 'resume', 'resume']);
     t.diagnostic(JSON.stringify({ path, races: counts(w, path) }));
   });
 }

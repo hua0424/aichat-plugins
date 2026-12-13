@@ -13,20 +13,22 @@ type Reply = { type: 'social'; key: RunKey; seq: number; request: SocialRequest 
   { type: 'question'; key: RunKey; update: QuestionUpdate } |
   { type: 'preview'; key: RunKey; update: PreviewUpdate } |
   { type: 'ended'; key: RunKey; end: End; idle: boolean };
-type ProcessIdentity = { pid: number; parent: number; group: number; start: string };
-export type ExecutorIdentity = ProcessIdentity & { bootId: string };
+export type ProcessIdentity = { pid: number; parent: number; group: number; session: number; start: string };
+export type ExecutorIdentity = ProcessIdentity & { bootId: string; attempt?: string; executionId?: string };
 type Hooks = {
   social?: Social;
+  skipStart?: () => boolean;
   permit?: (stage: 'go' | 'start') => Promise<void>;
-  prepared?: (identity: ExecutorIdentity) => void; opened?: (nativeRef?: string) => void;
+  prepared?: (identity: ExecutorIdentity) => void; opened?: (nativeRef?: string) => boolean;
   question?: (update: QuestionUpdate) => void;
   preview?: (update: PreviewUpdate) => void };
 
-function identity(pid: number): ProcessIdentity | undefined {
+export function identity(pid: number): ProcessIdentity | undefined {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-    return { pid, parent: Number(fields[1]), group: Number(fields[2]), start: fields[19] };
+    if (fields[0] === 'Z' || !fields[19]) return;
+    return { pid, session: Number(fields[3]), parent: Number(fields[1]), group: Number(fields[2]), start: fields[19] };
   } catch { return undefined; }
 }
 
@@ -63,6 +65,7 @@ export class ManagedExecutor {
   #original?: ExecutorIdentity;
   #idle?: string;
   #closing = false;
+  #unverified = false;
 
   constructor() {
     if (process.platform !== 'linux') throw Error('Managed execution requires Linux process groups');
@@ -130,6 +133,7 @@ export class ManagedExecutor {
   }
 
   async close() {
+    if (this.#unverified) return false;
     if (this.#closing) return this.#stopped;
     this.#closing = true;
     if (this.#child.connected) this.#send({ type: 'close' });
@@ -151,10 +155,18 @@ export class ManagedExecutor {
     const child = this.#child;
     let reply: Reply | undefined;
     let opened = false;
-    let started = false;
+    let started: boolean | undefined;
     let timedOut = false;
     let finish: (value: Reply | undefined) => void;
     const finished = new Promise<Reply | undefined>(resolve => { finish = resolve; });
+    const uncertain = () => {
+      // Observation timed out or a supposedly idle unit still has workers.
+      // Retain the slot and leave disposition to local reconcile.
+      this.#unverified = this.#closing = true;
+      child.unref();
+      child.channel?.unref();
+      finish(undefined);
+    };
     const onClose = () => {
       void this.#stopped.then(clean => finish(clean && !timedOut && (reply?.type !== 'ended' || !reply.idle) ? reply : undefined));
     };
@@ -166,25 +178,29 @@ export class ManagedExecutor {
       if (message.type === 'opened' && !opened) {
         opened = true;
         try {
-          if (hooks.permit) {
-            await hooks.permit('start');
-            if (!this.available) return;
+          if (hooks.permit && !hooks.skipStart?.()) {
+            try { await hooks.permit('start'); }
+            catch (error) {
+              // Only an independently confirmed pre-start interruption allows a skip.
+              if (!hooks.skipStart?.()) throw error;
+            }
           }
-          hooks.opened?.(message.nativeRef);
-          started = true;
-          this.#send({ type: 'start', key: command.key });
+          if (!this.available) return;
+          started = hooks.opened?.(message.nativeRef) !== false;
+          this.#send({ type: 'start', key: command.key, skip: !started });
         } catch { void this.close(); }
       }
       if (message.type === 'social' && started && hooks.social) {
         const result = await hooks.social(message.request).catch(() => ({ error: 'UNAVAILABLE' }));
         if (!reply && this.available) this.#send({ type: 'social', key: command.key, seq: message.seq, result });
       }
-      if (message.type === 'question' && opened) {
+      if (message.type === 'question' && started) {
         try { hooks.question?.(message.update); }
         catch { void this.close(); }
       }
-      if (message.type === 'preview' && opened && command.preview) hooks.preview?.(message.update);
-      if (message.type === 'ended' && opened) {
+      if (message.type === 'preview' && started && command.preview) hooks.preview?.(message.update);
+      if (message.type === 'ended' && started !== undefined) {
+        if (!started && (message.idle || message.end.kind !== 'aborted')) return;
         reply = message;
         if (message.idle && reusableEcho(command) && message.end.kind !== 'unknown' &&
             message.end.evidence.ref === endRef(command.key)) {
@@ -195,7 +211,7 @@ export class ManagedExecutor {
               return;
             }
           } catch { /* unverified process tree */ }
-          this.#kill();
+          uncertain();
         }
       }
     };
@@ -203,7 +219,8 @@ export class ManagedExecutor {
     child.once('close', onClose);
     const timer = setTimeout(() => {
       timedOut = true;
-      this.#kill();
+      if (command.type === 'probe') this.#kill();
+      else uncertain();
     }, timeoutMs);
     try {
       this.#send(command);

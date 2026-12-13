@@ -395,7 +395,14 @@ test('echo reuses one idle executor across two runs and closes it on normal stop
   assert.notEqual(one.runId, two.runId);
   assert.notEqual(one.key.attempt, two.key.attempt);
   assert.notEqual(one.key.executionId, two.key.executionId);
-  assert.deepEqual(one.executor, two.executor);
+  // The process is reused, but each ledger entry must attest its own execution.
+  const processIdentity = ({ executor, key }) => {
+    const { attempt, executionId, ...identity } = executor;
+    assert.equal(attempt, key.attempt);
+    assert.equal(executionId, key.executionId);
+    return identity;
+  };
+  assert.deepEqual(processIdentity(one), processIdentity(two));
   assert.deepEqual(w.events('echo', 'prompt').map(row => row.key), [one.key, two.key]);
   assert.equal(w.events('echo', 'open').length, 1);
   assert.equal(w.events('echo', 'close').length, 0);

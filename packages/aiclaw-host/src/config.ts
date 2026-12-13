@@ -3,7 +3,7 @@ import { isAbsolute } from 'node:path';
 import type { Address, Config, Ready } from '@aiclaw/host-adapter-sdk';
 import type { AdapterSource, PackagePin } from './execution.js';
 import { managed } from './managed.js';
-import { save } from './storage.js';
+import { saveBytes } from './storage.js';
 import type { Catalog, Choice, Policy } from './resources.js';
 
 interface InstanceSettings {
@@ -15,11 +15,12 @@ interface InstanceSettings {
   mockMarkdownResult?: boolean;
   mockRunPreview?: boolean;
   mockQuestions?: boolean;
+  mockRunCancel?: boolean;
   agent: Omit<Config, 'address' | 'persona'> & { frameworkId: string; adapterId?: string };
   oarRuntimes?: string[];
 }
 interface LocalSettings {
-  mockHost?: { social?: boolean; images?: boolean; groups?: boolean; channels?: boolean; origin: string; hostId: string; hostKey: string; catalogs: Record<string, Catalog>; oarRuntimes?: string[] };
+  mockHost?: { runCancel?: boolean; social?: boolean; images?: boolean; groups?: boolean; channels?: boolean; origin: string; hostId: string; hostKey: string; catalogs: Record<string, Catalog>; oarRuntimes?: string[] };
   enabledAdapters?: PackagePin[];
   agentDefaults?: Record<string, Address>;
   aiclawV2?: InstanceSettings;
@@ -28,8 +29,15 @@ interface LocalSettings {
 export type Settings = LocalSettings & { aiclawV2: InstanceSettings };
 const id = /^[a-z][a-z0-9._-]{0,127}$/;
 
+// Keep offsets stable so configure can edit only the selected address.
+// Quoted URLs and escaped quotes are ordinary JSON, not comments.
+function uncomment(text: string) {
+  return text.replace(/"(?:[^"\\]|\\.)*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g,
+    token => token.startsWith('/') ? ' '.repeat(token.length) : token);
+}
+
 export function readLocal(path: string): LocalSettings {
-  return JSON.parse(readFileSync(path, 'utf8').replace(/^\s*\/\/.*$/gm, ''));
+  return JSON.parse(uncomment(readFileSync(path, 'utf8')));
 }
 
 export function readConfig(path: string, selector?: string): Settings {
@@ -75,8 +83,46 @@ export async function discover(settings: Settings, from: string, frameworkId: st
   }));
 }
 export function saveDefault(path: string, address: Address) {
-  const settings = readLocal(path);
-  save(path, { ...settings, agentDefaults: { ...settings.agentDefaults, [address.frameworkId]: address } });
+  const text = readFileSync(path, 'utf8');
+  const clean = uncomment(text);
+  const settings: LocalSettings = JSON.parse(clean);
+  // JSON.parse validates the grammar. Locate direct object members, ignoring
+  // punctuation in strings and unrelated nested keys.
+  function member(start: number, name: string) {
+    const tokens = /"(?:[^"\\]|\\.)*"|[{}[\],:]/g;
+    tokens.lastIndex = start + 1;
+    let depth = 0;
+    let found = -1;
+    let key = false;
+    for (let m; (m = tokens.exec(clean));) {
+      const token = m[0];
+      if (!depth && (token === ',' || token === '}')) {
+        if (found >= 0) return [found, m.index] as const;
+        if (token === '}') break;
+      }
+      if (!depth && token.startsWith('"')) key = JSON.parse(token) === name;
+      if (!depth && token === ':' && key) found = tokens.lastIndex;
+      if (token === '{' || token === '[') depth++;
+      if (token === '}' || token === ']') depth--;
+    }
+  }
+  const root = clean.indexOf('{');
+  const defaults = member(root, 'agentDefaults');
+  const insert = (at: number, name: string, value: object, comma: boolean) =>
+    text.slice(0, at + 1) + JSON.stringify(name) + ':' + JSON.stringify(value) + (comma ? ',' : '') + text.slice(at + 1);
+  let next: string;
+  if (!defaults) next = insert(root, 'agentDefaults', { [address.frameworkId]: address }, !!Object.keys(settings).length);
+  else {
+    if (!settings.agentDefaults || typeof settings.agentDefaults !== 'object' || Array.isArray(settings.agentDefaults))
+      throw Error('Invalid defaults');
+    const at = clean.indexOf('{', defaults[0]);
+    const prior = member(at, address.frameworkId);
+    next = prior ? text.slice(0, prior[0]) + JSON.stringify(address) + text.slice(prior[1]) :
+      insert(at, address.frameworkId, address, !!Object.keys(settings.agentDefaults).length);
+  }
+  const saved = JSON.parse(uncomment(next)).agentDefaults[address.frameworkId];
+  if (saved.adapterId !== address.adapterId || saved.frameworkId !== address.frameworkId) throw Error('Invalid default');
+  saveBytes(path, next);
 }
 export interface SessionLock {
   choice?: Choice;
