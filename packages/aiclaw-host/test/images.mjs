@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, createReadStream, openSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, createReadStream, fstatSync, openSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -18,6 +18,37 @@ export function framed(fd, mime, size) {
   return mime === 'image/png' ? size >= 57 && header.toString('hex', 0, 16) === '89504e470d0a1a0a0000000d49484452' &&
     header.readUInt32BE(16) && header.readUInt32BE(20) && trailer.toString('hex') === '0000000049454e44ae426082' :
     mime === 'image/jpeg' && header.toString('hex', 0, 3) === 'ffd8ff' && trailer.toString('hex', 10) === 'ffd9';
+}
+
+// Undefined means a valid single range that cannot select any bytes.
+// Ignore malformed or repeated fields, including two identical lines.
+export function inputRange(req, size) {
+  const fields = req.headersDistinct.range;
+  const match = req.method === 'GET' && fields?.length === 1 && /^bytes=([0-9]*)-([0-9]*)$/.exec(fields[0]);
+  const full = { status: 200, start: 0, end: size - 1, headers: {} };
+  if (!match || (!match[1] && !match[2])) return full;
+
+  const total = BigInt(size);
+  let start = 0n, end = total - 1n;
+  if (match[1]) {
+    start = BigInt(match[1]);
+    if (match[2]) {
+      const last = BigInt(match[2]);
+      if (last < start) return full;
+      if (last < end) end = last;
+    }
+  } else {
+    const suffix = BigInt(match[2]);
+    if (suffix < total) start = total - suffix;
+  }
+  if (start >= total) return;
+  return { status: 206, start: Number(start), end: Number(end),
+    headers: { 'Content-Range': `bytes ${start}-${end}/${size}` } };
+}
+
+export function unsatisfiedRange(res, reply, size) {
+  res.setHeader('Content-Range', 'bytes */' + size);
+  return reply(416, 'RANGE_NOT_SATISFIABLE');
 }
 
 // Independent human ingress. Only opaque IDs and immutable metadata enter the
@@ -76,39 +107,36 @@ export function imageStore({ db, root, now, faults, counters, attachmentReads })
     for (const id of ids) db.prepare('UPDATE images SET delivery=? WHERE id=?').run(delivery, id);
     return images;
   }
-  async function read(req, res, reply, record, id, authorize) {
-    res.setHeader('Cache-Control', 'private, no-store');
+  async function read(req, res, reply, record, id) {
     const row = find.get(id);
     const meta = record.input.message.body.images.find(m => m.attachmentId === id);
-    await faults.beforeImageRead?.(req.method, meta);
-    if (!row || !meta || row.delivery !== record.input.deliveryId || row.meta !== JSON.stringify(meta) ||
-        record.final || !authorize()) return reply(404, 'ATTACHMENT_NOT_FOUND');
+    if (!row || !meta || row.delivery !== record.input.deliveryId || row.meta !== JSON.stringify(meta))
+      return reply(404, 'ATTACHMENT_NOT_FOUND');
     if (now() >= Date.parse(meta.expiresAt)) { collect(); return reply(410, 'ATTACHMENT_EXPIRED'); }
     const { byteSize, contentType } = meta;
-    if (statSync(path(id), { throwIfNoEntry: false })?.size !== byteSize) return reply(503, 'ATTACHMENT_UNAVAILABLE');
-    const headers = { 'Content-Type': contentType, 'Accept-Ranges': 'bytes',
-      'X-Image-State': meta.state, 'X-Content-SHA256': meta.sha256 };
-    let start = 0, end = byteSize - 1;
-    const range = req.method === 'GET' && /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? '');
-    const partial = range && (range[1] || range[2]);
-    if (partial) {
-      start = range[1] ? Number(range[1]) : Math.max(0, byteSize - Number(range[2]));
-      if (range[1] && range[2]) end = Math.min(end, Number(range[2]));
-      if (start > end) {
-        res.writeHead(416, { ...headers, 'Content-Range': 'bytes */' + byteSize });
-        return res.end();
-      }
-      headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + byteSize;
-    }
-    headers['Content-Length'] = end - start + 1;
+    const range = inputRange(req, byteSize);
+    if (!range) return unsatisfiedRange(res, reply, byteSize);
+    const { status, start, end } = range;
+    const headers = { ...range.headers, 'Content-Type': contentType, 'Accept-Ranges': 'bytes',
+      'X-Image-State': meta.state, 'X-Content-SHA256': meta.sha256, 'Content-Length': end - start + 1 };
     faults.imageHeaders?.(headers, meta, req.method);
-    res.writeHead(partial ? 206 : 200, headers);
+    // Open before sending success headers. Stream from that same descriptor.
+    let fd;
+    try {
+      if (req.method === 'GET') fd = openSync(path(id), constants.O_RDONLY | constants.O_NONBLOCK);
+      const info = fd === undefined ? statSync(path(id)) : fstatSync(fd);
+      if (!info.isFile() || info.size !== byteSize) throw Error('Invalid image object');
+    } catch {
+      if (fd !== undefined) closeSync(fd);
+      return reply(503, 'ATTACHMENT_UNAVAILABLE');
+    }
+    res.writeHead(status, headers);
     if (req.method === 'HEAD') return res.end();
     counters.downloads++;
     attachmentReads.push({ deliveryId: record.input.deliveryId, range: req.headers.range });
     const fail = faults.dropAttachment > 0;
     if (fail) faults.dropAttachment--;
-    await pipeline(createReadStream(path(id), { start, end: fail ? Math.min(end, start + 1) : end }),
+    await pipeline(createReadStream(path(id), { fd, start, end: fail ? Math.min(end, start + 1) : end }),
       async function* (source) {
         for await (const chunk of source) {
           if (faults.slowImage) await delay(faults.slowImage);
