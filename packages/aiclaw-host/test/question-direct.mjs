@@ -30,11 +30,11 @@ export const adapter = {
         const scenario = input.text;
         let seq = 0;
         const publish = event => emit({ seq: ++seq, ...event });
-        if (scenario === 'running' || scenario === 'race') {
+        if (scenario === 'running' || scenario === 'finish-next-tick') {
           const turn = Promise.withResolvers();
           const current = waiting = { key, scenario, resolve: turn.resolve };
           log('prompt', { key });
-          if (scenario === 'race') setImmediate(() => {
+          if (scenario === 'finish-next-tick') setImmediate(() => {
             if (waiting === current) current.resolve('natural');
           });
           const text = await turn.promise;

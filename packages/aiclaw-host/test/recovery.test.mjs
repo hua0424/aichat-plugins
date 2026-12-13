@@ -395,7 +395,7 @@ for (const [path, runtime] of paths) {
       session.events(event => {
         if (event.kind === 'turn_ended') ends.push([event.inputId, event.outcome.kind]);
       });
-      prompt = inputId => session.prompt('race', { inputId });
+      prompt = inputId => session.prompt('finish-next-tick', { inputId });
       abort = () => session.abort();
       close = () => session.dispose();
     } else {
@@ -404,7 +404,7 @@ for (const [path, runtime] of paths) {
       let key;
       prompt = inputId => {
         key = { executionId: inputId, attempt: inputId };
-        return session.run(key, { text: 'race' }).then(end => ends.push([inputId, end.kind]));
+        return session.run(key, { text: 'finish-next-tick' }).then(end => ends.push([inputId, end.kind]));
       };
       abort = () => session.cancel(key);
       close = () => session.close();
@@ -500,7 +500,7 @@ for (const [path] of paths) {
     assert.equal(mock.resultAttempts.length, 0);
     assert.deepEqual(permits, []);
     writeFileSync(gate, '');
-    const next = await dm.message('race');
+    const next = await dm.message('finish-next-tick');
     try {
       await waitFor(() => w.events(path, 'prompt').length === 2, 'later prompt');
       repeat();

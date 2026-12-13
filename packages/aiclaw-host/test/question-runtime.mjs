@@ -42,7 +42,7 @@ export const runtime = defineRuntime({
           log('prompt', at);
           setImmediate(async () => {
             if (pending !== turn) return;
-            if (input === 'race') return complete('natural');
+            if (input === 'finish-next-tick') return complete('natural');
             if (input === 'orphan') return (await import('./orphan.mjs')).leaveWorker(options.cwd);
             if (input === 'silent') return end('completed');
             if (input === 'running') return;
