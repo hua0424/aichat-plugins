@@ -308,6 +308,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       }
       if (req.method === 'POST' && url.pathname === '/api/v2/realtime/tickets') {
         counters.tickets++;
+        await faults.beforeTicket?.();
         if (faults.ticket401 > 0) { faults.ticket401--; return reply(401, 'UNAUTHORIZED'); }
         if ((await json(req)).channel !== 'plugin') return reply(400, 'INVALID_ARGUMENT');
         if (!validToken()) return reply(401, 'UNAUTHORIZED');
@@ -467,6 +468,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
         if (type === 'mock.preview.update' && faults.previewUpdate) return faults.previewUpdate(payload, receive);
         return receive();
       }
+      if (type === 'run.heartbeat') faults.heartbeat?.(connection, payload);
       if (type === 'ws.ping') return send(connection, 'ws.pong', {});
       if (type === 'aiclaw.received' || type === 'aiclaw.receipt.query') {
         const record = deliveries.get(payload.deliveryId);

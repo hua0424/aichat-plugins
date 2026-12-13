@@ -32,6 +32,7 @@ cp.fork = (...args) => {
   child.send = (msg, ...rest) => {
     checkMessage(msg);
     if (msg.type === 'go') {
+      audit({ event: 'go', key: msg.key });
       child.once('close', (code, signal) => audit({ event: 'exit', code, signal, key: msg.key, pid: child.pid }));
       return barrier('go', () => send(msg, ...rest));
     }

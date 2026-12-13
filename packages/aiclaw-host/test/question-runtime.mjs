@@ -42,6 +42,10 @@ export const runtime = defineRuntime({
           log('prompt', at);
           setImmediate(async () => {
             if (pending !== turn) return;
+            if (input === 'quiet') {
+              while (existsSync(join(options.cwd, 'hold-end'))) await delay(50);
+              return complete('natural');
+            }
             if (input === 'finish-next-tick') return complete('natural');
             if (input === 'native-tree') await (await import('./tree.mjs')).tree(options.cwd);
             if (input === 'orphan') return (await import('./orphan.mjs')).leaveWorker(options.cwd);

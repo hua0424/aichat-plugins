@@ -95,7 +95,11 @@ export class WindowsJob extends EventEmitter {
         try { this.emit('message', deserialize(Buffer.from(line, 'base64'))); }
         catch { this.kill(); }
       });
-      socket.once('close', () => { if (this.#pipe === socket) drained.resolve(); });
+      socket.once('close', () => {
+        if (this.#pipe !== socket) return;
+        drained.resolve();
+        this.emit('disconnect');
+      });
     });
     let identified = false;
     createInterface({ input: child.stdout }).on('line', line => {
@@ -117,6 +121,7 @@ export class WindowsJob extends EventEmitter {
       hello.resolve(0);
       leader.resolve(undefined);
       this.#counts.close();
+      this.emit('exit', code);
       if (this.#pipe) await drained.promise;
       this.emit('close', code);
     });

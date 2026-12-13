@@ -1026,10 +1026,16 @@ export class Host {
   readonly #idle = new Map<string, ManagedExecutor>();
   readonly #units = new Set<ManagedExecutor>();
 
-  #recordResult(delivery: Delivery, session: SessionLock | undefined, payload: Result) {
+  #release(delivery: Delivery, session: SessionLock | undefined) {
+    // Publication can proceed independently while reconcile still owns the slot.
+    if (delivery.phase === 'recovering') return;
     delivery.phase = 'settled';
-    delivery.outbox = { payload, digest: resultDigest(payload), ...(delivery.revoked && { status: 'rejected' }) };
     if (session && session.slot === delivery.runId) delete session.slot;
+  }
+
+  #recordResult(delivery: Delivery, session: SessionLock | undefined, payload: Result) {
+    this.#release(delivery, session);
+    delivery.outbox = { payload, digest: resultDigest(payload), ...(delivery.revoked && { status: 'rejected' }) };
   }
 
   #settle(delivery: Delivery, session: SessionLock | undefined, payload: Result) {
@@ -1050,8 +1056,7 @@ export class Host {
     }
     delivery.outbox = mime ? { image: { mime, byteSize, contentSha256 }, digest: imageResultDigest(mime, byteSize, contentSha256) } :
       { markdown: { byteSize, contentSha256 }, digest: markdownResultDigest(byteSize, contentSha256) };
-    delivery.phase = 'settled';
-    if (session.slot === delivery.runId) delete session.slot;
+    this.#release(delivery, session);
     this.#persist();
   }
 
@@ -1064,7 +1069,7 @@ export class Host {
       return;
     }
     this.#busy.add(room);
-    let started = false;
+    let stopPending = false;
     let materials: string | undefined;
     let agentInput: Input | undefined;
     try {
@@ -1157,7 +1162,7 @@ export class Host {
           if (this.#interruptions.get(delivery) === questions) this.#interruptions.delete(delivery);
         };
         try {
-          const reply = await unit.run(command, 120_000, {
+          const reply = await unit.run(command, {
             skipStart,
             permit: grouped || input.message.kind === 'IMAGES' ? async stage => {
               if (grouped) await this.#permit(delivery, stage);
@@ -1190,7 +1195,7 @@ export class Host {
               delivery.phase = 'go_committed';
               this.#activeUnits.add(delivery);
               this.#persist();
-              started = true;
+              stopPending = true;
             },
             opened: nativeRef => {
               // A skipped open must not commit a new context or overwrite an existing binding.
@@ -1222,22 +1227,34 @@ export class Host {
           detach();
           invalidateQuestions(delivery);
           if (reply?.type === 'unsupported') {
-            started = false;
+            stopPending = false;
             throw new ImageUnsupported();
           }
           if (reply?.type !== 'ended' || reply.end.kind === 'unknown' || reply.end.evidence.ref !== endRef(key))
             throw Error('Unknown attempt');
-          if (reply.idle && unit.matches(command)) this.#idle.set(room, unit);
-          started = false;
+          if (reply.idle) {
+            if (!unit.matches(command)) throw Error('Unverified idle unit');
+            this.#idle.set(room, unit);
+            stopPending = false;
+          } else if (await unit.close()) {
+            stopPending = false;
+          } else {
+            // Only a validated completion may publish. Keep the GO guard through
+            // validation so a rejected result cannot manufacture a terminal state.
+            delivery.phase = 'recovering';
+            if (reply.end.kind !== 'completed' || delivery.revoked || delivery.questionFailure)
+              throw Error('Unverified stop');
+          }
           const { end } = reply;
           if (delivery.revoked) {
             this.#settle(delivery, session, { state: 'CANCELLED' });
           } else if (delivery.questionFailure) {
             this.#settle(delivery, session, { state: 'FAILED', failureCode: delivery.questionFailure });
           } else if (end.kind === 'completed' && end.image !== undefined) {
-            if (!command.images || !ready.capabilities.includes('images') || !validOutput(end.image, key.attempt) || end.text !== '')
+            if (!command.images || !ready.capabilities.includes('images') || !validOutput(end.image, key.attempt) || end.text !== '') {
+              if (stopPending) throw Error('Invalid image result before verified stop');
               this.#settle(delivery, session, { state: 'FAILED', failureCode: 'INVALID_IMAGE_RESULT' });
-            else this.#recordFile(delivery, session, end.image.bytes, end.image.mime);
+            } else this.#recordFile(delivery, session, end.image.bytes, end.image.mime);
           } else if (end.kind === 'completed') {
             const text = markdown(end.text);
             const byteSize = Buffer.byteLength(text);
@@ -1245,8 +1262,7 @@ export class Host {
               this.#recordFile(delivery, session, Buffer.from(text));
             } else if (byteSize > this.#maxText) {
               delivery.retainedMarkdown = text;
-              delivery.phase = 'settled';
-              delete session.slot;
+              this.#release(delivery, session);
               this.#persist();
             } else this.#settle(delivery, session, { state: 'COMPLETED', result: { kind: 'TEXT', body: { text } } });
           } else if (end.kind === 'aborted') this.#settle(delivery, session, { state: 'CANCELLED' });
@@ -1271,13 +1287,15 @@ export class Host {
     } catch (error) {
       this.#authError(error);
       if (this.#closed) return;
-      if (started) {
+      if (stopPending) {
         delivery.phase = 'recovering';
         this.#persist();
       } else {
         const failureCode = error instanceof ImageUnsupported ? 'IMAGES_UNSUPPORTED' :
           error instanceof ProfileVersionUnavailable ? 'PROFILE_VERSION_UNAVAILABLE' : 'LOCAL_EXECUTION_UNAVAILABLE';
-        this.#settle(delivery, session, delivery.cancelRequested ? { state: 'CANCELLED' } : { state: 'FAILED', failureCode });
+        // After start only a trusted aborted end establishes cancellation.
+        const cancelled = delivery.cancelRequested && (delivery.phase === 'queued' || delivery.phase === 'go_committed');
+        this.#settle(delivery, session, cancelled ? { state: 'CANCELLED' } : { state: 'FAILED', failureCode });
       }
     } finally {
       if (materials) rmSync(materials, { recursive: true, force: true });

@@ -29,6 +29,11 @@ export const adapter = {
       async run(key, input, emit) {
         const evidence = { ref: JSON.stringify([key.executionId, key.attempt]) };
         const scenario = input.text;
+        if (scenario === 'quiet') {
+          log('prompt', { key });
+          while (existsSync(join(config.cwd, 'hold-end'))) await delay(50);
+          return { kind: 'completed', text: 'natural', evidence };
+        }
         let seq = 0;
         const publish = event => emit({ seq: ++seq, ...event });
         if (scenario === 'running' || scenario === 'finish-next-tick') {

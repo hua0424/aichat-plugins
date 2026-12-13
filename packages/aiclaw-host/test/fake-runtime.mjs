@@ -26,6 +26,7 @@ const scripted = scriptedRuntime({
       return;
     }
     say(images.length ? 'image verified' : input);
+    if (input === 'hold') capture('returned');
   },
 });
 

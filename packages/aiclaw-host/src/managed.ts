@@ -162,7 +162,7 @@ export class ManagedExecutor {
     finally { clearTimeout(timer); }
   }
 
-  async run(command: Command, timeoutMs: number, hooks: Hooks = {}): Promise<Reply | undefined> {
+  async run(command: Command, hooks: Hooks, probeTimeoutMs?: number): Promise<Reply | undefined> {
     const original = await this.#spawned;
     if (!original || !this.available) return;
     if (this.#idle && (command.type !== 'go' || !this.matches(command))) throw Error('Session mismatch');
@@ -179,21 +179,41 @@ export class ManagedExecutor {
     let timedOut = false;
     let finish: (value: Reply | undefined) => void;
     const finished = new Promise<Reply | undefined>(resolve => { finish = resolve; });
+    // A matching completed turn can supply an outbox even if close() cannot
+    // attest that all work stopped. Never infer cancellation from a lost unit.
+    const final = () => reply?.type === 'ended' && !reply.idle && reply.end.kind === 'completed' ? reply : undefined;
     const uncertain = () => {
-      // Observation timed out or a supposedly idle unit still has workers.
       // Retain the slot and leave disposition to local reconcile.
       this.#unverified = this.#closing = true;
       child.unref();
       if (!(child instanceof WindowsJob)) child.channel?.unref();
-      finish(undefined);
+      finish(final());
+    };
+    // Only bound teardown after a terminal frame or actual local transport /
+    // process loss. Keep draining messages until close, including after exit.
+    let drain: NodeJS.Timeout | undefined;
+    const draining = () => {
+      if (command.type === 'go') drain ??= setTimeout(uncertain, 2_000);
+    };
+    const onDisconnect = () => {
+      // EOF follows the last readable message. A live leader can outlast IPC.
+      if (command.type === 'go' && !reply) uncertain();
     };
     const onClose = () => {
-      void this.#stopped.then(clean => finish(clean && !timedOut && (reply?.type !== 'ended' || !reply.idle) ? reply : undefined));
+      void this.#stopped.then(clean => {
+        if (!clean) return finish(final());
+        finish(timedOut || (reply?.type === 'ended' && reply.idle) ? undefined : reply);
+      });
     };
     const onMessage = async (message: Reply) => {
       if (!message || timedOut || reply || this.#closing) return;
       if (command.type === 'probe' && message.type === 'probe') reply = message;
-      if (command.type !== 'go' || !('key' in message) || runKey(message.key) !== runKey(command.key)) return;
+      if (command.type !== 'go') return;
+      if (message.type === 'ended' || message.type === 'unsupported') draining();
+      if (!('key' in message) || !message.key || runKey(message.key) !== runKey(command.key)) {
+        if (message.type === 'opened') draining();
+        return;
+      }
       if (message.type === 'unsupported' && !opened && command.input.images.length) reply = message;
       if (message.type === 'opened' && !opened) {
         opened = true;
@@ -205,7 +225,7 @@ export class ManagedExecutor {
               if (!hooks.skipStart?.()) throw error;
             }
           }
-          if (!this.available) return;
+          if (!this.available) return draining();
           started = hooks.opened?.(message.nativeRef) !== false;
           this.#send({ type: 'start', key: command.key, skip: !started });
         } catch { void this.close(); }
@@ -220,10 +240,11 @@ export class ManagedExecutor {
       }
       if (message.type === 'preview' && started && command.preview) hooks.preview?.(message.update);
       if (message.type === 'ended' && started !== undefined) {
-        if (!started && (message.idle || message.end.kind !== 'aborted')) return;
+        if (typeof message.idle !== 'boolean' || !message.end || message.end.kind === 'unknown' ||
+            message.end.evidence?.ref !== endRef(command.key) ||
+            (!started && (message.idle || message.end.kind !== 'aborted'))) return;
         reply = message;
-        if (message.idle && reusableEcho(command) && message.end.kind !== 'unknown' &&
-            message.end.evidence.ref === endRef(command.key)) {
+        if (message.idle && reusableEcho(command)) {
           try {
             if (await this.#alone() && !this.#closing) {
               this.#idle = sessionIdentity(command);
@@ -243,17 +264,21 @@ export class ManagedExecutor {
     }, 250) : undefined;
     child.on('message', onMessage);
     child.once('close', onClose);
-    const timer = setTimeout(() => {
+    child.once('disconnect', onDisconnect);
+    child.once('exit', draining);
+    const timer = command.type === 'probe' ? setTimeout(() => {
       timedOut = true;
-      if (command.type === 'probe') this.#kill();
-      else uncertain();
-    }, timeoutMs);
+      this.#kill();
+    }, probeTimeoutMs) : undefined;
     try {
       this.#send(command);
       return await finished;
     } finally {
       clearTimeout(timer);
+      clearTimeout(drain);
       clearInterval(watch);
+      child.off('disconnect', onDisconnect);
+      child.off('exit', draining);
       child.off('message', onMessage);
       child.off('close', onClose);
     }
@@ -262,6 +287,6 @@ export class ManagedExecutor {
 
 export async function managed(command: Extract<Command, { type: 'probe' }>, timeoutMs: number) {
   const executor = new ManagedExecutor();
-  try { return await executor.run(command, timeoutMs); }
+  try { return await executor.run(command, {}, timeoutMs); }
   finally { await executor.close(); }
 }
