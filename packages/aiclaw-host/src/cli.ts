@@ -25,14 +25,14 @@ async function main() {
   if (instanceArg >= 0 && !opaque(args[instanceArg + 1])) throw Error('Instance ID required');
   const selector = instanceArg < 0 ? undefined : args[instanceArg + 1];
   const home = resolve(process.env.AICHAT_HOME ?? join(homedir(), '.aichat'));
-  if (command === 'serve' && process.platform === 'linux') {
+  if (command === 'serve') {
     process.umask(0o077);
     const shutdown = new AbortController();
     process.once('SIGTERM', () => shutdown.abort());
     process.once('SIGINT', () => shutdown.abort());
     return supervise(home, configPath, shutdown.signal);
   }
-  if (command === 'reconcile' && process.platform === 'linux') {
+  if (command === 'reconcile') {
     const run = args.indexOf('--run');
     const flags = ['--config', '--instance', '--run', '--stop'];
     const used = new Set<string>();
@@ -48,6 +48,15 @@ async function main() {
   }
   const settings = readConfig(configPath, selector);
   const { aiclawId, instanceSecret, agent } = settings.aiclawV2;
+  if (command === 'doctor') {
+    const candidates = await discover(settings, configPath, agent.frameworkId);
+    const ready = candidates.filter(item => 'ready' in item);
+    console.log(JSON.stringify({ platform: process.platform, arch: process.arch, node: process.version,
+      adapters: ready.map(item => ({ id: item.pin.id, version: item.pin.version })) }));
+    const selected = agent.adapterId ?? settings.agentDefaults?.[agent.frameworkId]?.adapterId;
+    if (!ready.some(item => !selected || selected === item.pin.id)) process.exitCode = 1;
+    return;
+  }
   if (command === 'discover') {
     console.log(JSON.stringify(await discover(settings, configPath, agent.frameworkId), display, 2));
     return;
@@ -77,7 +86,7 @@ async function main() {
     saveDefault(configPath, selected.address);
     return;
   }
-  if (command !== 'start' || process.platform !== 'linux') throw Error('Use discover, configure, or start (Linux)');
+  if (command !== 'start') throw Error('Use discover, configure, or start');
   const origin = new URL(settings.aiclawV2.origin);
   if (origin.origin !== settings.aiclawV2.origin ||
       (origin.protocol !== 'https:' && !(origin.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(origin.hostname))) ||
@@ -86,8 +95,13 @@ async function main() {
   const host = startInstance(home, configPath, settings, selector);
   process.once('SIGTERM', host.stop);
   process.once('SIGINT', host.stop);
+  // Windows has no POSIX TERM. An explicitly supervised launch can
+  // request graceful shutdown by closing its private stdin pipe.
+  const piped = args.includes('--stop-on-eof');
+  if (piped) stdin.once('end', host.stop).resume();
   try { await host.done; }
   finally {
+    if (piped) stdin.off('end', host.stop).pause();
     process.off('SIGTERM', host.stop);
     process.off('SIGINT', host.stop);
   }
@@ -96,6 +110,7 @@ async function main() {
 try { await main(); }
 catch (error) {
   console.error(error instanceof ProtocolError ? `AIClaw Host ${error.stage} - ${error.message}` :
+    error instanceof Error && error.message === 'ALREADY_RUNNING' ? 'ALREADY_RUNNING' :
     'AIClaw Host could not start or apply the requested configuration');
   process.exitCode = 1;
 }

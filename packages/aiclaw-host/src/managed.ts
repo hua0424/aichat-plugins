@@ -1,4 +1,5 @@
-import { fork, type ChildProcess } from 'node:child_process';
+import { WindowsJob } from './windows.js';
+import { execFileSync, fork, type ChildProcess } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { endRef, reusableEcho, runKey, sessionIdentity, type Command, type Go } from './execution.js';
@@ -14,17 +15,33 @@ type Reply = { type: 'social'; key: RunKey; seq: number; request: SocialRequest 
   { type: 'preview'; key: RunKey; update: PreviewUpdate } |
   { type: 'ended'; key: RunKey; end: End; idle: boolean };
 export type ProcessIdentity = { pid: number; parent: number; group: number; session: number; start: string };
-export type ExecutorIdentity = ProcessIdentity & { bootId: string; attempt?: string; executionId?: string };
+export type ExecutorIdentity = ProcessIdentity & { bootId: string; jobPeak?: number; attempt?: string; executionId?: string };
 type Hooks = {
   social?: Social;
   skipStart?: () => boolean;
   permit?: (stage: 'go' | 'start') => Promise<void>;
+  onJobCount?: (count: number) => void;
   prepared?: (identity: ExecutorIdentity) => void; opened?: (nativeRef?: string) => boolean;
   question?: (update: QuestionUpdate) => void;
   preview?: (update: PreviewUpdate) => void };
 
+function macProcesses(pid?: number): ProcessIdentity[] {
+  // lstart is second-resolution. Use it only for a still attached child,
+  // never as a handle for reconcile or for signalling an orphan.
+  const rows = execFileSync('/bin/ps', [...(pid ? ['-p', String(pid)] : ['-ax']),
+    '-o', 'pid=,ppid=,pgid=,state=,lstart='], { env: { LC_ALL: 'C' }, encoding: 'utf8', timeout: 1500 });
+  return rows.trim().split(/\n/).flatMap(row => {
+    const [id, parent, group, state, ...time] = row.trim().split(/\s+/);
+    if (!state || time.length !== 5 || !Number.isInteger(Number(group))) throw Error('Unknown ps format');
+    return state.startsWith('Z') ? [] : [{ pid: Number(id), parent: Number(parent), group: Number(group),
+      session: 0, start: time.join(' ') }];
+  });
+}
+
 export function identity(pid: number): ProcessIdentity | undefined {
   try {
+    if (process.platform === 'darwin') return macProcesses(pid).find(item => item.pid === pid);
+    if (process.platform !== 'linux') return;
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
     if (fields[0] === 'Z' || !fields[19]) return;
@@ -32,34 +49,8 @@ export function identity(pid: number): ProcessIdentity | undefined {
   } catch { return undefined; }
 }
 
-function terminate(original: ProcessIdentity | undefined, pid: number) {
-  if (original && identity(pid)?.start === original.start) {
-    // Cover observable descendants that start a separate process group.
-    const table = readdirSync('/proc').filter(path => /^\d+$/.test(path))
-      .flatMap(path => identity(Number(path)) ?? []);
-    const children = new Map<number, ProcessIdentity[]>([[pid, []]]);
-    for (const item of table) {
-      const peers = children.get(item.parent) ?? [];
-      peers.push(item);
-      children.set(item.parent, peers);
-    }
-    const kill = (parent: number) => {
-      for (const descendant of children.get(parent) ?? []) {
-        kill(descendant.pid);
-        if (identity(descendant.pid)?.start === descendant.start) {
-          try { process.kill(descendant.pid, 'SIGKILL'); } catch { /* already stopped */ }
-        }
-      }
-    };
-    kill(pid);
-    if (identity(pid)?.start === original.start) {
-      try { process.kill(-original.group, 'SIGKILL'); } catch { /* already stopped */ }
-    }
-  }
-}
-
 export class ManagedExecutor {
-  readonly #child: ChildProcess;
+  readonly #child: ChildProcess | WindowsJob;
   readonly #spawned: Promise<ExecutorIdentity | undefined>;
   readonly #stopped: Promise<boolean>;
   #original?: ExecutorIdentity;
@@ -68,18 +59,31 @@ export class ManagedExecutor {
   #unverified = false;
 
   constructor() {
-    if (process.platform !== 'linux') throw Error('Managed execution requires Linux process groups');
-    const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
     const keys = ['PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TMPDIR'];
+    const script = fileURLToPath(new URL('./executor.js', import.meta.url));
+    if (process.platform === 'win32') keys.push('SystemRoot', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA');
     const env = Object.fromEntries(keys.flatMap(key => process.env[key] === undefined ? [] : [[key, process.env[key]]]));
-    const child = this.#child = fork(fileURLToPath(new URL('./executor.js', import.meta.url)), [], {
+    if (process.platform === 'win32') {
+      const job = this.#child = new WindowsJob(script, env);
+      this.#spawned = job.ready.then(unit => this.#original = unit);
+      this.#stopped = new Promise(resolve => job.once('close', code => {
+        this.#closing = true;
+        resolve(Boolean(this.#original && code === 0));
+      }));
+      return;
+    }
+    if (!['linux', 'darwin'].includes(process.platform)) throw Error('Unsupported platform');
+    const bootId = process.platform === 'linux' ? readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() :
+      execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], { encoding: 'utf8', timeout: 1500 }).trim();
+    const child = this.#child = fork(script, [], {
       detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env, execArgv: ['--experimental-import-meta-resolve'],
       serialization: 'advanced',
     });
     this.#spawned = new Promise(resolve => {
       child.once('spawn', () => {
         const original = child.pid ? identity(child.pid) : undefined;
-        if (original && original.group === original.pid) this.#original = { ...original, bootId };
+        if (original && original.parent === process.pid && original.group === original.pid &&
+            (process.platform === 'darwin' || original.session === original.pid)) this.#original = { ...original, bootId };
         resolve(this.#original);
       });
       child.once('error', () => resolve(undefined));
@@ -102,6 +106,7 @@ export class ManagedExecutor {
   get available() {
     const original = this.#original;
     if (this.#closing || !this.#child.connected || !original) return false;
+    if (this.#child instanceof WindowsJob) return true;
     const current = identity(original.pid);
     return current?.start === original.start && current.parent === process.pid && current.group === original.group;
   }
@@ -110,8 +115,14 @@ export class ManagedExecutor {
     return this.available && this.#idle === sessionIdentity(command) && reusableEcho(command);
   }
 
-  #alone() {
+  async #alone() {
+    if (this.#child instanceof WindowsJob) return await this.#child.members() === 1 && this.available;
     const original = this.#original!;
+    if (process.platform === 'darwin') {
+      const table = macProcesses();
+      return table.some(item => item.pid === original.pid && item.start === original.start) &&
+        !table.some(item => item.pid !== original.pid && (item.parent === original.pid || item.group === original.group));
+    }
     return !readdirSync('/proc').filter(path => /^\d+$/.test(path)).some(path => {
       const member = identity(Number(path));
       return member && member.pid !== original.pid &&
@@ -128,8 +139,17 @@ export class ManagedExecutor {
   }
 
   #kill() {
-    if (!this.#original || !this.#child.pid) this.#child.kill('SIGKILL');
-    else terminate(this.#original, this.#child.pid);
+    if (this.#child instanceof WindowsJob) return this.#child.kill();
+    // Never enumerate arbitrary descendants and signal numeric PIDs. Only
+    // target the private group while its original child leader is attached.
+    const unit = this.#original;
+    const current = unit && identity(unit.pid);
+    if (unit && current && current.parent === process.pid && current.start === unit.start &&
+        current.group === unit.pid && current.session === unit.session && this.#child.exitCode === null &&
+        this.#child.signalCode === null) {
+      try { process.kill(-unit.pid, 'SIGKILL'); return; } catch { /* child exited */ }
+    }
+    this.#child.kill('SIGKILL');
   }
 
   async close() {
@@ -164,7 +184,7 @@ export class ManagedExecutor {
       // Retain the slot and leave disposition to local reconcile.
       this.#unverified = this.#closing = true;
       child.unref();
-      child.channel?.unref();
+      if (!(child instanceof WindowsJob)) child.channel?.unref();
       finish(undefined);
     };
     const onClose = () => {
@@ -205,7 +225,7 @@ export class ManagedExecutor {
         if (message.idle && reusableEcho(command) && message.end.kind !== 'unknown' &&
             message.end.evidence.ref === endRef(command.key)) {
           try {
-            if (this.#alone()) {
+            if (await this.#alone() && !this.#closing) {
               this.#idle = sessionIdentity(command);
               finish(message);
               return;
@@ -215,6 +235,12 @@ export class ManagedExecutor {
         }
       }
     };
+    // A positive sample is diagnostic only. Slot release still requires
+    // the launcher to observe zero members after a clean executor exit.
+    const watch = child instanceof WindowsJob && hooks.onJobCount ? setInterval(async () => {
+      const count = await child.members();
+      if (count > 0 && !this.#closing) hooks.onJobCount?.(count);
+    }, 250) : undefined;
     child.on('message', onMessage);
     child.once('close', onClose);
     const timer = setTimeout(() => {
@@ -227,6 +253,7 @@ export class ManagedExecutor {
       return await finished;
     } finally {
       clearTimeout(timer);
+      clearInterval(watch);
       child.off('message', onMessage);
       child.off('close', onClose);
     }

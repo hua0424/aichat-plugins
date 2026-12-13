@@ -16,7 +16,7 @@ const run = (command, ...args) => execFileSync(command, args, { encoding: 'utf8'
 // pnpm stores identical files as hard links. Its tarball installer reads
 // link entries as empty files, so materialize all regular files on export.
 const tarFlags = ['--hard-dereference', '--owner=0', '--group=0', '--sort=name', '--mtime=@0'];
-assert.equal(run('pnpm', '-v'), '11.9.0');
+assert.equal(run('pnpm', '-v'), '11.9.0', 'Use the actual pnpm 11.9.0 executable (check PATH and Corepack)');
 assert.equal(process.versions.node.split('.')[0], '24');
 mkdirSync(out, { mode: 0o700 });
 for (const dir of ['author', 'lab', 'deps', 'fixture']) mkdirSync(join(out, dir));
@@ -24,7 +24,8 @@ for (const dir of ['author', 'lab', 'deps', 'fixture']) mkdirSync(join(out, dir)
 for (const dir of ['packages/host-adapter-sdk', host, echo]) {
   const file = run('pnpm', '--dir', dir, 'pack', '--pack-destination', out).split('\n').at(-1);
   const files = run('tar', 'tf', file).split('\n');
-  assert(files.every(name => /^package\/(package\.json|dist\/[\w-]+\.(js|d\.ts))$/.test(name)));
+  assert(files.every(name => /^package\/(package\.json|linux-stop\.py|dist\/[\w-]+\.(js|d\.ts))$/.test(name)));
+  assert.equal(files.includes('package/linux-stop.py'), dir === host);
   assert(!files.includes('package/dist/oar.d.ts'));
   const contents = run('tar', 'xOf', file);
   assert(!/workspace:|sourceMappingURL|\/home\/|\/Users\/|BEGIN .*PRIVATE KEY|sk-[\w-]{20}/.test(contents));

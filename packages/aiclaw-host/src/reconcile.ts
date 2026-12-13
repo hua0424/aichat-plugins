@@ -12,6 +12,7 @@ import { opaque, sha } from './protocol.js';
 // A dead leader no longer proves who owns a numeric PGID. Capture positive
 // parentage while the actual executor is still attached to this writer.
 export function observeChildren(unit: ExecutorIdentity): ProcessIdentity[] {
+  if (process.platform !== 'linux') return [];
   const peers: ProcessIdentity[] = [];
   try {
     const path = '/proc/' + unit.pid + '/task/' + unit.pid + '/children';
@@ -48,7 +49,7 @@ export function reconcile(home: string, path: string, selector: string | undefin
     const session = ledger.sessions[sessionKey(d.input)];
     const held = session?.slot === runId;
     const unknown = { phase: d.phase, held, evidence: 'unknown' };
-    if (!unit || !held || d.phase !== 'recovering' || d.key?.runId !== runId ||
+    if (process.platform !== 'linux' || !unit || !held || d.phase !== 'recovering' || d.key?.runId !== runId ||
         d.key.generation !== session.generation || unit.attempt !== d.key.attempt || unit.executionId !== d.key.executionId ||
         !opaque(unit.attempt) || !opaque(unit.executionId) || !Number.isSafeInteger(unit.pid) || unit.pid <= 1 ||
         unit.group !== unit.pid || unit.session !== unit.pid ||

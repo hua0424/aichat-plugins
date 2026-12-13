@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import { launcher } from './windows.js';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -12,10 +14,15 @@ export function startInstance(home: string, path: string, settings: Settings, se
   const identity = settings.aiclawV2;
   const root = join(home, 'v2', sha(JSON.stringify([identity.origin, identity.aiclawId])));
   mkdirSync(root, { recursive: true, mode: 0o700 });
-  chmodSync(root, 0o700);
+  if (process.platform === 'win32') execFileSync(launcher, ['--private', root], { windowsHide: true, timeout: 5000 });
+  else chmodSync(root, 0o700);
   const lock = new DatabaseSync(join(root, 'host.lock'), { timeout: 0 });
   try {
-    lock.exec('BEGIN IMMEDIATE');
+    try { lock.exec('BEGIN EXCLUSIVE'); }
+    catch (error) {
+      if ((error as { errcode?: number }).errcode === 5) throw Error('ALREADY_RUNNING');
+      throw error;
+    }
     const host = new Host(path, root, selector, identity, settingsForRun);
     return { stop: () => host.stop(), done: host.run().finally(() => lock.close()) };
   } catch (error) {

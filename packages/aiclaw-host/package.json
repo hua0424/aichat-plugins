@@ -10,7 +10,7 @@
     }
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node native/build.mjs",
     "lint": "tsc --noEmit",
     "test:run": "node --test test/*.test.mjs",
     "test": "node --test test/*.test.mjs"
@@ -35,6 +35,14 @@
   "files": [
     "dist/*.js",
     "dist/*.d.ts",
-    "!dist/oar.d.ts"
+    "!dist/oar.d.ts",
+    "linux-stop.py",
+    "dist/job.exe"
+  ],
+  "license": "UNLICENSED",
+  "os": [
+    "linux",
+    "darwin",
+    "win32"
   ]
 }

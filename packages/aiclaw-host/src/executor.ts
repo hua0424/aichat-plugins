@@ -1,3 +1,6 @@
+import type { ChildProcess } from 'node:child_process';
+import { subscribe } from 'node:diagnostics_channel';
+import { windowsIPC } from './windows.js';
 import { readFileSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
@@ -50,7 +53,20 @@ async function load(source: AdapterSource, questions = false, images = false): P
   return { adapter, from: installation };
 }
 
+// A detached direct Node child can escape a POSIX group before the
+// observer samples it. Its handle is positive evidence against completion.
+const children = new Set<ChildProcess>();
+if (process.platform !== 'win32') subscribe('child_process', data => {
+  const child = (data as { process: ChildProcess }).process;
+  children.add(child);
+  child.once('exit', () => children.delete(child));
+  child.once('close', () => children.delete(child));
+});
+
 function send(message: object): Promise<void> {
+  if ('type' in message && ['probe', 'ended', 'unsupported'].includes(String(message.type)) && children.size)
+    return Promise.reject(Error('Unverified child'));
+  if (pipe) return pipe(message);
   return new Promise((resolve, reject) => process.send!(message, error => error ? reject(error) : resolve()));
 }
 
@@ -69,11 +85,11 @@ async function close() {
   process.exit(0);
 }
 
-process.on('disconnect', () => { void close().catch(() => process.exit(1)); });
+const disconnect = () => { void close().catch(() => process.exit(1)); };
 type Control = { type: 'social'; key: RunKey; seq: number; result: SocialResult } |
   { type: 'question'; key: RunKey; command: QuestionCommand } |
   { type: 'start'; key: RunKey; skip?: boolean } | { type: 'close' };
-process.on('message', (message: Command | Control) => {
+function receive(message: Command | Control) {
   if (closing) return;
   if (message.type === 'close') {
     void close().catch(() => process.exit(1));
@@ -98,7 +114,12 @@ process.on('message', (message: Command | Control) => {
     used = true;
     void execute(message).catch(() => process.exit(1));
   }
-});
+}
+const pipe = process.platform === 'win32' ? windowsIPC(receive, disconnect) : undefined;
+if (!pipe) {
+  process.on('disconnect', disconnect);
+  process.on('message', receive);
+}
 
 async function execute(command: Command) {
   const { config, source } = command;
