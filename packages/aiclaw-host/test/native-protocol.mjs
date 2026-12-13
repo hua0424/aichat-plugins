@@ -36,6 +36,12 @@ const finish = status => frame('turn/completed', { turn: { id: turnId, status } 
 const tool = { type: 'commandExecution', id: 'PRIVATE-tool', command: 'PRIVATE-argument', status: 'completed' };
 const question = { id: 'PRIVATE:route', header: '路线', question: '走哪条路？',
   options: [{ label: '园林' }, { label: '海岸' }] };
+let twice = false;
+function ask(id, fields) {
+  audit('ask', { id });
+  send({ id, method: 'item/tool/requestUserInput',
+    params: { threadId: sessionId, turnId, itemId: 'item-' + id, questions: [question], ...fields } });
+}
 function appServer({ id, method, params, result }) {
   const reply = result => send({ id, result });
   if (method === 'initialize') return reply({ userAgent: 'codex-cli/' + version });
@@ -54,7 +60,9 @@ function appServer({ id, method, params, result }) {
   if (id === 902) return audit('approval', { declined: result.decision === 'decline' });
   if (id === 901) {
     const answer = result.answers[question.id]?.answers[0];
-    audit('answered', { valid: ['园林', '海岸'].includes(answer) });
+    audit('answered', { id, valid: ['园林', '海岸'].includes(answer), empty: JSON.stringify(result) === '{"answers":{}}' });
+    if (twice) return ask(903);
+    if (!answer && version === '0.172.0') ask(901); // replay after the successful decline
     delta(answer ? answer + '行程' : 'declined');
     return finish('completed');
   }
@@ -75,14 +83,25 @@ function appServer({ id, method, params, result }) {
   frame('item/started', { item: tool });
   frame('item/completed', { item: { ...tool, aggregatedOutput: 'PRIVATE-output' } });
   delta('路线');
-  if (text === 'ask') {
-    const ask = (id, fields) => send({ id, method: 'item/tool/requestUserInput',
-      params: { threadId: sessionId, turnId, itemId: 'item-' + id, questions: [question], ...fields } });
+  if (text === 'ask' || text === 'twice') {
+    twice = text === 'twice';
     ask(898, { turnId: undefined });
     ask(899, { threadId: 'other' });
     ask(900, { turnId: 'other' });
     ask(901);
     return;
+  }
+  if (text === 'failed') return finish('failed');
+  if (text === 'polluted' || text === 'polluted-loss') {
+    const turn = { id: turnId, status: 'failed' };
+    for (const fields of [
+      { turn: { ...turn, id: 'other' } }, { turnId: 'other' }, { turnId: null }, { turnId: '' },
+      { turn: { status: 'failed' } }, { turn: { id: turnId } }, { turn: { id: turnId, status: 'inProgress' } },
+      { threadId: 'other' }, { threadId: undefined },
+    ]) frame('turn/completed', { turn, ...fields });
+    if (text === 'polluted-loss') return process.stdout.write('', () => process.exit(7));
+    delta('继续');
+    return frame('turn/completed', { turnId: undefined, turn: { id: turnId, status: 'completed' } });
   }
   if (text === 'foreign-end') {
     frame('turn/completed', { turnId: 'other', turn: { id: 'other', status: 'failed' } });

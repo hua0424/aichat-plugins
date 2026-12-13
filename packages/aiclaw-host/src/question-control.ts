@@ -14,6 +14,7 @@ export function questionControl(command: Go, session: AdapterSession, update: (v
   const pending = new Map<string, { card: Card; timer: NodeJS.Timeout }>();
   const writes: Promise<void>[] = [];
   let stopped = false;
+  let declining: string | undefined;
   let lastSeq = 0;
   function close(requestId: string) {
     const entry = pending.get(requestId);
@@ -33,15 +34,22 @@ export function questionControl(command: Go, session: AdapterSession, update: (v
     if (stopped || !event || !Number.isSafeInteger(event.seq) || event.seq <= lastSeq) return;
     lastSeq = event.seq;
     if (event.kind === 'approval') return stop('FULL_ACCESS_REQUIRED');
-    if (event.kind === 'question_closed') return close(event.requestId);
+    if (event.kind === 'question_closed') {
+      if (declining === event.requestId) declining = undefined;
+      return close(event.requestId);
+    }
     if (event.kind !== 'question' || seen.has(event.requestId)) return;
     if (command.systemActor) {
       if (seen.size || !enabled) return stop('HUMAN_ACTOR_REQUIRED');
       seen.add(event.requestId);
+      declining = event.requestId;
+      const failed = () => {
+        if (declining === event.requestId) stop('HUMAN_ACTOR_REQUIRED');
+      };
       writes.push(session.answer!(key, event.requestId, { kind: 'declined', reason: 'HUMAN_ACTOR_REQUIRED' })
         .then(result => {
-          if (result !== 'written' && result !== 'confirmed') stop('HUMAN_ACTOR_REQUIRED');
-        }, () => stop('HUMAN_ACTOR_REQUIRED')));
+          if (result !== 'written' && result !== 'confirmed') failed();
+        }, failed));
       return;
     }
     if (ready.questionMode !== 'same_run') return;

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { channelExample, selection } from '../examples/channels.mjs';
 import { questions } from '../examples/question-client.mjs';
 import { cancel } from '../examples/run-cancel.mjs';
 import { sha, world, waitFor } from './host-fixture.mjs';
@@ -13,12 +14,17 @@ const linux = process.platform === 'linux' ? test : test.skip;
 const preload = fileURLToPath(new URL('./execution-barrier.mjs', import.meta.url));
 const confirmed = entry => entry.outbox?.status === 'confirmed';
 
-async function setup(t, frameworkId = 'codex') {
-  const w = await world(t, undefined, { questions: true, streaming: true });
+function installNative(w, frameworkId) {
   writeFileSync(join(w.root, 'check-ipc'), '');
   const source = readFileSync(new URL('./native-protocol.mjs', import.meta.url), 'utf8');
   const binary = join(w.root, frameworkId);
   writeFileSync(binary, '#!' + process.execPath + '\n' + source, { mode: 0o700 });
+  return binary;
+}
+
+async function setup(t, frameworkId = 'codex') {
+  const w = await world(t, undefined, { questions: true, streaming: true });
+  const binary = installNative(w, frameworkId);
   const settings = { aiclawV2: { ...w.base({ frameworkId, model: 'fixture/model' }),
     mockQuestions: true, mockRunPreview: true, mockRunCancel: true } };
   w.config(w.configPath, settings);
@@ -112,6 +118,75 @@ linux('Codex app-server binds native turn, shields preview and answers once acro
   assert.equal(native('prompt').length, 2);
 });
 
+for (const text of ['ask', 'twice']) {
+  linux('Codex system actor declines only the first native request: ' + text, async t => {
+    const { w, create, client, finish } = await channelExample(t, {
+      images: true, social: true, preload,
+      prepare(w, settings, catalog) {
+        installNative(w, 'codex');
+        Object.assign(settings.mockHost, { images: true, social: true });
+        settings.mockHost.oarRuntimes.push(new URL('./social-runtime.mjs', import.meta.url).href);
+        catalog.runtime.builtin = { adapterId: 'aiclaw.oar', frameworkId: 'social-fixture' };
+        catalog.runtime.auto = { adapterId: 'aiclaw.oar', frameworkId: 'codex' };
+      },
+    });
+    for (const id of ['first', 'second']) {
+      await create(id, selection());
+      await client('team', 'main', 'alice', id).configure(id === 'first' ? 'builtin' : 'auto');
+    }
+    const dm = client();
+    await dm.configure('builtin');
+    await finish(await dm.message(text + '-peer'));
+    const run = w.mock.deliveries.get(w.mock.social.messages().at(-1).deliveryId);
+    await finish({ record: run });
+    assert.equal(run.input.message.senderType, 'AICLAW');
+    const entry = w.ledger('second').deliveries['#' + run.input.deliveryId];
+    const native = event => w.events('native', event);
+    const twice = text === 'twice';
+    assert.deepEqual(native('prompt').map(e => e.inputId), [entry.key.attempt]);
+    assert.ok(native('start')[0].questions);
+    assert.deepEqual(native('answered').map(e => [e.id, e.empty]), [[901, true]]);
+    assert.deepEqual(native('ask').map(e => e.id), [898, 899, 900, 901, twice ? 903 : 901]);
+    assert.equal(native('foreign-reply').length + native('unexpected').length, 0);
+    assert.deepEqual(native('interrupt').map(e => e.matched), twice ? [true] : []);
+    assert.deepEqual(native('exit').map(e => e.code), [0]);
+    const ended = w.events('ipc', 'ended').filter(e => e.key.attempt === entry.key.attempt);
+    assert.deepEqual(ended.map(e => e.kind), [twice ? 'aborted' : 'completed']);
+    const exits = w.events('ipc', 'exit').filter(e => e.key.attempt === entry.key.attempt);
+    assert.deepEqual(exits.map(e => e.code), [0]);
+    assert.deepEqual(entry.interactions ?? {}, {});
+    assert.equal(w.events('ipc', 'checked').filter(e => e.type === 'question').length, twice ? 1 : 0);
+    for (const user of ['owner', 'alice', 'first']) {
+      const reader = w.mock.interactions.reader(run, user);
+      assert.equal((await questions(w.mock.origin, run.runId, reader)).status, 404);
+    }
+    assert.equal(run.final.pointer.state, twice ? 'FAILED' : 'COMPLETED');
+    if (twice) assert.equal(run.final.failureCode, 'HUMAN_ACTOR_REQUIRED');
+    else assert.equal(run.final.text, '路线declined');
+    assert.equal(w.mock.counters.replies, twice ? 0 : 1);
+  });
+}
+
+linux('Codex ignores conflicting or incomplete terminal frames until a matching native end', async t => {
+  const { w, launch, native } = await setup(t);
+  await launch();
+  const run = w.mock.trigger({ deliveryId: 'polluted', text: 'polluted' });
+  await w.waitDelivery('polluted', confirmed);
+  assert.equal(run.final.text, '路线继续');
+  assert.equal(native('prompt').length, 1);
+  assert.equal(w.mock.counters.replies, 1);
+});
+
+linux('Codex accepts a matching native failed end', async t => {
+  const { w, launch } = await setup(t);
+  await launch();
+  const run = w.mock.trigger({ deliveryId: 'failed', text: 'failed' });
+  await w.waitDelivery('failed', confirmed);
+  assert.equal(run.final.pointer.state, 'FAILED');
+  assert.deepEqual(w.events('ipc', 'ended').map(e => e.kind), ['failed']);
+  assert.equal(w.mock.counters.replies, 0);
+});
+
 linux('Codex app-server rejects unrelated terminal and text, retries delivery only', async t => {
   const { w, launch, native } = await setup(t);
   await launch();
@@ -140,10 +215,10 @@ linux('Codex app-server cancellation needs interrupted turn and clean executor e
   assert.equal(w.mock.counters.replies, 0);
 });
 
-linux('Codex app-server loss holds slot across Host restart without replay', async t => {
+for (const text of ['crash', 'polluted-loss']) linux('Codex holds slot across Host restart without replay: ' + text, async t => {
   const { w, launch, native } = await setup(t);
   const host = await launch();
-  const run = w.mock.trigger({ deliveryId: 'loss', text: 'crash' });
+  const run = w.mock.trigger({ deliveryId: 'loss', text });
   await w.waitDelivery('loss', e => e.phase === 'recovering');
   w.mock.trigger({ deliveryId: 'loss' });
   await w.waitDelivery('loss', e => e.copies === 2 && e.phase === 'recovering');
@@ -202,3 +277,118 @@ linux('OpenCode full access fails closed in Host, isolated OAR ACP can load and 
   assert.deepEqual(native('prompt').map(e => e.thread), [true, true]);
   assert.ok(native().every(e => e.clean !== false && e.event !== 'unexpected'));
 });
+
+// Only the clock/order tests replace the Codex session. Deliver all records in
+// one stack so no wall-clock delay can decide whether a held question survives.
+async function controlledCodex(t) {
+  const { defaultRuntimes } = await import('@botiverse/oar');
+  const { oarAdapter } = await import('../dist/oar.js');
+  const { questionControl } = await import('../dist/question-control.js');
+  const runtime = defaultRuntimes.require('codex');
+  const id = 'thread';
+  const writes = [], updates = [], aborts = [];
+  const abort = Promise.withResolvers();
+  let seq = 0, observer, attempt;
+  const push = record => observer({ seq: ++seq, sessionId: id, agentPath: [], ...record });
+  const raw = {
+    id, placement: 'isolated', capabilities: {},
+    rawEvents(fn) { observer = fn; return () => {}; },
+    async prompt(_, { inputId }) {
+      attempt = inputId;
+      push({ kind: 'request', direction: 'toRuntime', id: inputId, body: { kind: 'prompt', inputId } });
+      push({ kind: 'response', requestId: inputId, body: { kind: 'accepted', native: { turn: { id: inputId } } } });
+      return { kind: 'accepted', requestId: inputId };
+    },
+    async answerQuestion(requestId, answer) {
+      writes.push([attempt, requestId, answer.kind]);
+      return { kind: 'answered', requestId, response: { requestId, sessionId: id, body: { kind: 'answered' } } };
+    },
+    abort() { aborts.push(attempt); return abort.promise; },
+    async dispose() {},
+    records: () => [{ sessionId: id, agentPath: [], kind: 'response', body: { kind: 'exited' } }],
+  };
+  t.mock.method(runtime, 'installation', async () => ({ kind: 'available', via: 'bundled' }));
+  t.mock.method(runtime, 'sessionCapabilities', () => ({}));
+  t.mock.method(runtime, 'withPlacement', () => ({ session: async () => raw }));
+  const adapter = oarAdapter([], new Map(), true);
+  const config = { address: { frameworkId: 'codex' } };
+  const ready = await adapter.probe(config);
+  const session = await adapter.open(config, ready, { kind: 'create' });
+  const start = attempt => {
+    const key = { runId: 'run', executionId: 'execution', generation: '1', attempt };
+    const control = questionControl({ key, ready, systemActor: true, questions: true }, session, u => updates.push(u));
+    const result = session.run(key, { text: 'ask', images: [] }, control.emit);
+    return { key, control, result };
+  };
+  const ask = () => push({ kind: 'request', direction: 'toApp', id: 'q', body: {
+    kind: 'native', type: 'item/tool/requestUserInput', native: { threadId: id, turnId: attempt,
+      questions: [{ id: 'route', question: '走哪条路？' }] },
+  } });
+  const end = () => push({ kind: 'frame', spanId: attempt, body: { type: 'turn/completed',
+    native: { threadId: id, turn: { id: attempt, status: 'completed' } },
+    events: [{ kind: 'turn_ended', outcome: { kind: 'completed' } }] } });
+  return { raw, session, start, push, ask, end, writes, updates, aborts, abort };
+}
+
+for (const action of ['withdraw', 'answered', 'cancel', 'revoke', 'end', 'close', 'reuse']) {
+  linux('Codex invalidates a claimed decline before the microtask: ' + action, async t => {
+    const c = await controlledCodex(t);
+    const old = c.start('old');
+    c.ask();
+    const duplicate = c.session.answer(old.key, 'q', { kind: 'declined' });
+    c.ask();
+    if (action === 'withdraw') c.push({ kind: 'frame', body: {
+      events: [{ kind: 'app_request_cancelled', requestId: 'q' }] } });
+    if (action === 'answered') c.push({ kind: 'response', requestId: 'q', body: { kind: 'answered' } });
+    if (action === 'withdraw' || action === 'answered') c.ask(); // same ID, different pending object
+    if (action === 'cancel') void c.session.cancel(old.key);
+    if (action === 'revoke') old.control.receive({ action: 'revoke' });
+    if (action === 'close') void c.session.close();
+    if (action === 'end' || action === 'reuse') c.end();
+    if (action === 'reuse') {
+      const next = c.start('new');
+      c.ask();
+      c.ask();
+      assert.equal(await c.session.answer(old.key, 'q', { kind: 'declined' }), 'rejected');
+      await old.result;
+      c.ask();
+      c.end();
+      await next.control.finish(await next.result);
+    } else {
+      await new Promise(resolve => setImmediate(resolve));
+      c.abort.resolve({ kind: 'accepted' });
+      if (action !== 'end') c.end();
+    }
+    await old.control.finish(await old.result);
+    assert.equal(await duplicate, 'rejected');
+    assert.deepEqual(c.writes, action === 'reuse' ? [['new', 'q', 'declined']] : []);
+    assert.deepEqual(c.aborts, action === 'cancel' || action === 'revoke' ? ['old'] : []);
+    assert.deepEqual(c.updates, []);
+  });
+}
+
+for (const failure of ['unknown_request', 'exception']) for (const late of [false, true]) {
+  linux('Codex never replays a failed decline: ' + failure + ', late=' + late, async t => {
+    const c = await controlledCodex(t);
+    const sent = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    c.raw.answerQuestion = () => { c.writes.push('sent'); sent.resolve(); return reply.promise; };
+    const old = c.start('old');
+    c.ask();
+    await sent.promise;
+    c.ask();
+    if (late) c.end();
+    const next = late && c.start('new');
+    if (failure === 'exception') reply.reject(Error('ambiguous delivery'));
+    else reply.resolve({ kind: 'rejected', code: failure, requestId: 'q' });
+    // Observe all continuations from the write before delivering another frame.
+    await new Promise(resolve => setImmediate(resolve));
+    c.abort.resolve({ kind: 'accepted' });
+    c.end();
+    await old.control.finish(await old.result);
+    if (next) await next.control.finish(await next.result);
+    assert.deepEqual(c.writes, ['sent']);
+    assert.deepEqual(c.aborts, late ? [] : ['old']);
+    assert.deepEqual(c.updates, late ? [] : [{ state: 'failed', code: 'HUMAN_ACTOR_REQUIRED' }]);
+  });
+}
