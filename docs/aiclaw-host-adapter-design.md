@@ -40,7 +40,7 @@ SPI 版本独立于 Server 的 `{v:2}`。地址、能力、本地事件、原生
 
 ## 公共 TypeScript SPI
 
-下列签名是拟发布契约。`probe` 可在 GO 前执行纯发现或有界安装检查，真实 Session、模型请求及原生控制只在 GO 后执行。参数均由 Host 构造，闭包隔离实例；适配器无需 Server 客户端、账本、用户凭据或路由实现。
+下列为最初设计快照。实际开发请使用 [SDK 1.0.0 的完整声明](../packages/host-adapter-sdk/src/index.ts)和[离线作者指南](aiclaw-host-adapter-quickstart.md)，其中补充了推理摘要、问答模式、图片输出、社交和取消约定。`probe` 可在 GO 前执行纯发现或有界安装检查，真实 Session、模型请求及原生控制只在 GO 后执行。参数均由 Host 构造，闭包隔离实例；适配器无需 Server 客户端、账本、用户凭据或路由实现。
 
 ```ts
 export type Address = Readonly<{ adapterId: string; frameworkId: string }>;

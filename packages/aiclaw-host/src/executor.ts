@@ -110,7 +110,7 @@ async function execute(command: Command) {
     const framework = adapter.frameworks.find(item => item.id === config.address.frameworkId);
     if (!framework) throw Error('Wrong framework');
     const probe = await adapter.probe(config);
-    if (!probe.ok) throw Error('Probe rejected configuration');
+    if (probe.ok !== true) throw Error('Probe rejected configuration');
     if (typeof probe.installationId !== 'string' || !probe.installationId ||
         typeof probe.nativeVersion !== 'string' || !probe.nativeVersion || !Array.isArray(probe.capabilities))
       throw Error('Invalid probe');

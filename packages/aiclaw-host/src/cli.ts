@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { stdin, stdout } from 'node:process';
@@ -8,6 +9,12 @@ import { candidate, discover, readConfig, saveDefault } from './config.js';
 import { reconcile } from './reconcile.js';
 import { ProtocolError } from './host.js';
 import { opaque } from './protocol.js';
+
+// The installation lock contains local package paths. Display only a stable fingerprint.
+function display(key: string, value: unknown) {
+  return key === 'installationId' && typeof value === 'string'
+    ? 'sha256:' + createHash('sha256').update(value).digest('hex') : value;
+}
 
 async function main() {
   const [command, ...args] = process.argv.slice(2);
@@ -42,7 +49,7 @@ async function main() {
   const settings = readConfig(configPath, selector);
   const { aiclawId, instanceSecret, agent } = settings.aiclawV2;
   if (command === 'discover') {
-    console.log(JSON.stringify(await discover(settings, configPath, agent.frameworkId), null, 2));
+    console.log(JSON.stringify(await discover(settings, configPath, agent.frameworkId), display, 2));
     return;
   }
   if (command === 'configure') {
@@ -61,7 +68,7 @@ async function main() {
     if (!available.length) throw Error('No available adapter');
     let selected = available[0];
     if (available.length > 1) {
-      available.forEach((item, index) => console.log(index + 1, JSON.stringify(item)));
+      available.forEach((item, index) => console.log(index + 1, JSON.stringify(item, display)));
       const prompt = createInterface({ input: stdin, output: stdout });
       try { selected = available[Number(await prompt.question('Adapter number? ')) - 1]; }
       finally { prompt.close(); }
