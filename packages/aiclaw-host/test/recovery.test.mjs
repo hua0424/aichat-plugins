@@ -374,7 +374,12 @@ for (const [path] of paths) {
 
 function assertAborted(w, { key, executor }, skip) {
   const ref = JSON.stringify([key.executionId, key.attempt]);
-  assert.deepEqual(w.events('ipc').filter(item => item.key.runId === key.runId), [
+  const events = w.events('ipc').filter(item => {
+    if (item.event === 'checked' && !Object.hasOwn(item, 'key')) return false;
+    assert.ok(item.key?.runId, 'missing RunKey on ' + item.event);
+    return item.key.runId === key.runId;
+  });
+  assert.deepEqual(events, [
     { event: 'go', key },
     { event: 'start', skip, key },
     ...(skip ? [] : [{ event: 'interrupt', key }]),

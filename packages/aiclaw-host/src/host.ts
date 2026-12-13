@@ -1069,7 +1069,7 @@ export class Host {
       return;
     }
     this.#busy.add(room);
-    let started = false;
+    let stopPending = false;
     let materials: string | undefined;
     let agentInput: Input | undefined;
     try {
@@ -1195,7 +1195,7 @@ export class Host {
               delivery.phase = 'go_committed';
               this.#activeUnits.add(delivery);
               this.#persist();
-              started = true;
+              stopPending = true;
             },
             opened: nativeRef => {
               // A skipped open must not commit a new context or overwrite an existing binding.
@@ -1227,7 +1227,7 @@ export class Host {
           detach();
           invalidateQuestions(delivery);
           if (reply?.type === 'unsupported') {
-            started = false;
+            stopPending = false;
             throw new ImageUnsupported();
           }
           if (reply?.type !== 'ended' || reply.end.kind === 'unknown' || reply.end.evidence.ref !== endRef(key))
@@ -1235,21 +1235,26 @@ export class Host {
           if (reply.idle) {
             if (!unit.matches(command)) throw Error('Unverified idle unit');
             this.#idle.set(room, unit);
-          } else if (!await unit.close()) {
+            stopPending = false;
+          } else if (await unit.close()) {
+            stopPending = false;
+          } else {
+            // Only a validated completion may publish. Keep the GO guard through
+            // validation so a rejected result cannot manufacture a terminal state.
+            delivery.phase = 'recovering';
             if (reply.end.kind !== 'completed' || delivery.revoked || delivery.questionFailure)
               throw Error('Unverified stop');
-            delivery.phase = 'recovering';
           }
-          started = false;
           const { end } = reply;
           if (delivery.revoked) {
             this.#settle(delivery, session, { state: 'CANCELLED' });
           } else if (delivery.questionFailure) {
             this.#settle(delivery, session, { state: 'FAILED', failureCode: delivery.questionFailure });
           } else if (end.kind === 'completed' && end.image !== undefined) {
-            if (!command.images || !ready.capabilities.includes('images') || !validOutput(end.image, key.attempt) || end.text !== '')
+            if (!command.images || !ready.capabilities.includes('images') || !validOutput(end.image, key.attempt) || end.text !== '') {
+              if (stopPending) throw Error('Invalid image result before verified stop');
               this.#settle(delivery, session, { state: 'FAILED', failureCode: 'INVALID_IMAGE_RESULT' });
-            else this.#recordFile(delivery, session, end.image.bytes, end.image.mime);
+            } else this.#recordFile(delivery, session, end.image.bytes, end.image.mime);
           } else if (end.kind === 'completed') {
             const text = markdown(end.text);
             const byteSize = Buffer.byteLength(text);
@@ -1282,13 +1287,15 @@ export class Host {
     } catch (error) {
       this.#authError(error);
       if (this.#closed) return;
-      if (started) {
+      if (stopPending) {
         delivery.phase = 'recovering';
         this.#persist();
       } else {
         const failureCode = error instanceof ImageUnsupported ? 'IMAGES_UNSUPPORTED' :
           error instanceof ProfileVersionUnavailable ? 'PROFILE_VERSION_UNAVAILABLE' : 'LOCAL_EXECUTION_UNAVAILABLE';
-        this.#settle(delivery, session, delivery.cancelRequested ? { state: 'CANCELLED' } : { state: 'FAILED', failureCode });
+        // After start only a trusted aborted end establishes cancellation.
+        const cancelled = delivery.cancelRequested && (delivery.phase === 'queued' || delivery.phase === 'go_committed');
+        this.#settle(delivery, session, cancelled ? { state: 'CANCELLED' } : { state: 'FAILED', failureCode });
       }
     } finally {
       if (materials) rmSync(materials, { recursive: true, force: true });
