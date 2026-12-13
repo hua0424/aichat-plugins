@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { hook, executeShell } from '../../../test/codex-hook.js';
 import type { DispatchNativeReply } from './native-reply.js';
 import { CapabilityEndpoint } from '../../capability/endpoint.js';
 import { CapabilityRegistry, sendMessageCapability } from '../../capability/registry.js';
@@ -58,7 +60,15 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
  if(process.env.PROOF!=='missing')send(proof);
  if(process.env.PROOF==='duplicate')send({...proof,method:'item/completed'});
  if(process.env.PROOF==='conflict')send({...proof,params:{...proof.params,turnId:'another-turn'}});
- if(process.env.PROOF==='conflict-gated'){const gate=setInterval(()=>{if(fs.existsSync(process.env.PROOF_GATE)){clearInterval(gate);send({...proof,params:{...proof.params,turnId:'another-turn'}});}},5);}
+ if(process.env.PROOF==='conflict-gated'){
+  const gate=setInterval(()=>{
+   if(!fs.existsSync(process.env.PROOF_GATE))return;
+   clearInterval(gate);
+   send({...proof,params:{...proof.params,turnId:'another-turn'}});
+   if(process.env.REPLY==='1')for(const [rpcId,turnId] of [[44,id],[45,'another-turn']])
+    send({method:'item/tool/call',id:rpcId,params:{threadId,turnId,callId:'tool-'+rpcId,namespace:null,tool:'aichat_reply',arguments:{content:'must be refused'}}});
+  },5);
+ }
  if(process.env.FLOOD==='1'){for(let n=0;n<4100;n++)send({method:'item/agentMessage/delta',params:{threadId,turnId:id,itemId:'a',delta:'x'}});send({id:r.id,result:{turn:{id,status:'inProgress',items:[]}}});return;}
  if(process.env.PARK==='1')return;
  if(process.env.REPLY==='1'){
@@ -168,39 +178,148 @@ describe('Codex persistent native ordinary-message vertical', () => {
 		}
 		expect(JSON.stringify(wire)).not.toContain('secret-token');
 	});
-	it.each(['recovery', 'publication'])('keeps contradictory proof unknown across the %s await without borrowing cleanup ownership', async (window) => {
-		const f = await fixture({ PROOF: 'conflict-gated', PARK: '1' });
-		const unrelated = { sessionId: 'native-thread', turnId: 'other-owner' };
-		await f.grants.grant(unrelated, 'unrelated-token');
+	const owner = { sessionId: 'native-thread', turnId: 'turn-1' };
+	const other = { sessionId: owner.sessionId, turnId: 'other-owner' };
+	const key = (turnId: string) => createHash('sha256').update(JSON.stringify([owner.sessionId, turnId])).digest('hex');
+
+	async function startConflict(window: 'recovery' | 'publication' | 'natural', existing?: string, reply?: DispatchNativeReply) {
+		const f = await fixture({ PROOF: window === 'natural' ? 'conflict' : 'conflict-gated', PARK: '1', REPLY: reply ? '1' : '0' }, reply);
+		await f.grants.grant(other, 'unrelated-token');
+		if (existing) await f.grants.grant(owner, existing);
+		const original = join(f.grants.directory, `${key(existing ? owner.turnId : other.turnId)}.env`);
+		const { ino, mtimeMs } = await stat(original);
+		const unchanged = async () => expect(await stat(original)).toMatchObject({ ino, mtimeMs });
 		const grant = vi.spyOn(f.grants, 'grant'), revoke = vi.spyOn(f.grants, 'revoke');
-		let release!: () => void, entered!: () => void;
-		const gate = new Promise<void>((resolve) => { release = resolve; }), paused = new Promise<void>((resolve) => { entered = resolve; });
-		if (window === 'recovery') f.input.saveRecovery = async (recovery) => {
-			if (typeof recovery.value === 'object' && recovery.value !== null && 'nativeRef' in recovery.value) { entered(); await gate; }
+		const settlement = vi.fn(() => f.input.conversation.assertCurrent());
+		f.input.assertReplySettlement = settlement;
+		const conflict = Promise.withResolvers<void>(), paused = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+		const received = vi.fn(() => conflict.resolve());
+		const pause = async () => { paused.resolve(); await release.promise; };
+		f.input.saveRecovery = async ({ value }) => {
+			if (!value || typeof value !== 'object' || !('submission' in value)) return;
+			if ('nativeRef' in value) {
+				if (window === 'recovery') await pause();
+				return;
+			}
+			// This listener runs after the driver's synchronous proof processing, even for adjacent frames.
+			f.channels[0].onNotification((method, params) => {
+				if (method === 'item/started' && (params as { turnId: string }).turnId === 'another-turn') received();
+			});
 		};
-		else publicationFault.unlink = async () => { entered(); await gate; };
-		const run = f.driver.createRun(f.input), result = collect(run.events);
-		await paused;
-		const conflict = vi.fn();
-		const unsubscribe = f.channels[0].onNotification((method, params) => {
-			if (method === 'item/started' && typeof params === 'object' && params !== null && 'turnId' in params && params.turnId === 'another-turn') conflict();
+		if (window === 'publication') publicationFault.unlink = pause;
+		const run = f.driver.createRun(f.input), events = run.events[Symbol.asyncIterator]();
+		const first = events.next();
+		let delayed: string | undefined;
+		if (window !== 'natural') {
+			await paused.promise;
+			try {
+				const files = await readdir(f.grants.directory);
+				expect(files.filter(name => name.endsWith('.pending'))).toHaveLength(window === 'publication' ? 1 : 0);
+				expect(files.includes(`${key(owner.turnId)}.env`)).toBe(window === 'publication');
+				if (window === 'publication' && !existing && !reply) {
+					const before = await hook(f.grants, owner.sessionId, owner.turnId, 'printf ran > "$MARKER"');
+					expect(before.code).toBe(0);
+					delayed = JSON.parse(before.stdout).hookSpecificOutput.updatedInput.command;
+					expect(typeof delayed === 'string' && delayed.includes(' && eval ')).toBe(true);
+				}
+				await writeFile(join(f.input.workspace!, 'proof-gate'), 'go');
+				await conflict.promise;
+			} finally { release.resolve(); }
+		}
+		return { f, run, events, first, received, grant, revoke, delayed, settlement, unchanged };
+	}
+
+	async function finishConflict({ f, run, events, received }: Awaited<ReturnType<typeof startConflict>>, check?: () => Promise<void>) {
+		expect((await events.next()).done).toBe(true);
+		await check?.();
+		await run.dispose();
+		await check?.();
+		expect(received).toHaveBeenCalledOnce();
+		expect(f.onNativeBound.mock.calls.map(([ref]) => ref)).toEqual([owner]);
+		const wire = await f.wire();
+		expect(wire.filter(r => r.method?.startsWith('turn/')).map(r => r.method)).toEqual(['turn/start']);
+		expect(wire.some(r => r.result?.success)).toBe(false);
+	}
+
+	it.each(['recovery', 'publication', 'natural'] as const)('fences contradictory proof at %s before yielding unknown', async window => {
+		const trial = await startConflict(window);
+		const { f, first, grant, revoke, received, delayed } = trial;
+		expect(await first).toEqual({ done: false, value: { type: 'error', message: expect.stringContaining('NATIVE_OUTCOME_UNKNOWN: registered native input association ambiguous') } });
+		expect(received).toHaveBeenCalledOnce();
+		// Settlement and the grant call are synchronous neighbours. Use the independent
+		// settlement probe to predict which side of that boundary the real frames took.
+		const conflictOrder = received.mock.invocationCallOrder[0];
+		const settledFirst = (trial.settlement.mock.invocationCallOrder[0] ?? Infinity) < conflictOrder;
+		const published = window === 'natural' ? settledFirst : window === 'publication';
+		if (published) expect(grant.mock.invocationCallOrder[0]).toBeLessThan(conflictOrder);
+		const expected = published ? [owner] : [];
+		const checkGrant = async () => {
+			expect.soft(grant.mock.calls.map(([ref]) => ref)).toEqual(expected);
+			expect.soft(revoke.mock.calls.map(([ref]) => ref)).toEqual(expected);
+			const files = await readdir(f.grants.directory);
+			expect.soft(files.filter(name => name.endsWith('.pending'))).toEqual([]);
+			expect.soft(files.filter(name => name.endsWith('.env')).sort()).toEqual([other, ...expected].map(ref => `${key(ref.turnId)}.env`).sort());
+			expect.soft(files.filter(name => name.endsWith('.revoked'))).toEqual(expected.map(ref => `${key(ref.turnId)}.revoked`));
+			expect(files).not.toContain('.closed');
+		};
+		await checkGrant(); // Consumer is paused on the error, before execute()'s finally.
+		if (published) {
+			const after = await hook(f.grants, owner.sessionId, owner.turnId);
+			expect.soft(after.code).toBe(2);
+			expect.soft(after.stdout.length).toBe(0);
+			expect.soft(after.stderr).toBe('CODEX_TURN_GRANT_UNAVAILABLE\n');
+		}
+		if (window === 'publication') {
+			const marker = join(f.input.workspace!, 'side-effect');
+			expect.soft(await executeShell(delayed!, marker)).toBe(1);
+			expect.soft(existsSync(marker)).toBe(false);
+		}
+		await finishConflict(trial, checkGrant);
+		await trial.unchanged();
+		expect((await hook(f.grants, other.sessionId, other.turnId)).code).toBe(0);
+		await f.driver.disconnect();
+		await expect(stat(f.grants.directory)).rejects.toMatchObject({ code: 'ENOENT' });
+	});
+
+	it.each(['different', 'same'])('never borrows a pre-existing grant with %s token on conflicting proof', async token => {
+		const trial = await startConflict('publication', token === 'same' ? 'secret-token' : 'original-token');
+		const { f, first, revoke } = trial;
+		expect((await first).value).toEqual({ type: 'error', message: expect.stringContaining('NATIVE_OUTCOME_UNKNOWN:') });
+		await finishConflict(trial);
+		await trial.unchanged();
+		expect(trial.grant.mock.calls.map(([ref]) => ref)).toEqual([owner]);
+		expect((await readdir(f.grants.directory)).some(name => name.endsWith('.pending'))).toBe(false);
+		expect.soft(revoke.mock.calls.length).toBe(0);
+		expect.soft((await hook(f.grants, owner.sessionId, owner.turnId)).code).toBe(0);
+	});
+
+	it.each(['recovery', 'publication'] as const)('refuses both host replies after contradictory proof at %s', async window => {
+		const dispatch = vi.fn<DispatchNativeReply>();
+		const trial = await startConflict(window, undefined, dispatch);
+		expect((await trial.first).value).toEqual({ type: 'error', message: expect.stringContaining('NATIVE_OUTCOME_UNKNOWN:') });
+		await finishConflict(trial);
+		await vi.waitFor(async () => {
+			const wire = await trial.f.wire();
+			expect([44, 45].map(id => wire.find(r => r.id === id)?.result?.success)).toEqual([false, false]);
 		});
-		await writeFile(join(f.input.workspace!, 'proof-gate'), 'go');
-		await vi.waitFor(() => expect(conflict).toHaveBeenCalledOnce(), { timeout: 3000 });
-		release();
-		expect(await result).toEqual([{ type: 'error', message: expect.stringContaining('NATIVE_OUTCOME_UNKNOWN: registered native input association ambiguous') }]);
-		unsubscribe(); await run.dispose();
-		expect(grant).toHaveBeenCalledTimes(window === 'recovery' ? 0 : 1);
-		const id = createHash('sha256').update(JSON.stringify(['native-thread', 'turn-1'])).digest('hex');
-		if (window === 'recovery') {
-			expect(await readdir(f.grants.directory)).not.toContain(`${id}.env`);
-			expect(revoke).not.toHaveBeenCalled();
-		} else expect(await readdir(f.grants.directory)).toContain(`${id}.revoked`);
-		const original = createHash('sha256').update(JSON.stringify(['native-thread', 'other-owner'])).digest('hex');
-		expect(await readFile(join(f.grants.directory, `${original}.env`), 'utf8')).toContain("'unrelated-token'");
-		expect(await readdir(f.grants.directory)).not.toContain(`${original}.revoked`);
-		expect((await f.wire()).filter((r) => r.method === 'turn/start')).toHaveLength(1);
-		expect((await f.wire()).filter((r) => r.method === 'turn/interrupt')).toHaveLength(0);
+		expect(dispatch).not.toHaveBeenCalled();
+	});
+
+	it.each([false, true])('reports a contradictory proof revocation fault and closes before yielding (persistent=%s)', async persistent => {
+		publicationFault.revoke = async () => {
+			if (!persistent) publicationFault.revoke = undefined;
+			throw new Error('injected revocation fault');
+		};
+		const trial = await startConflict('publication');
+		const { f, first } = trial;
+		const error = (await first).value;
+		expect(error).toEqual({ type: 'error', message: expect.stringMatching(/^NATIVE_OUTCOME_UNKNOWN: .*CODEX_GRANT_REVOKE_FAILED/) });
+		expect(error.message.includes('CODEX_GRANT_CLEANUP_UNCONFIRMED')).toBe(persistent);
+		await expect(stat(f.grants.directory)).rejects.toMatchObject({ code: 'ENOENT' });
+		await expect(f.channels[0].request('thread/read', { threadId: owner.sessionId })).rejects.toThrow('CODEX_CHANNEL_CLOSED');
+		await finishConflict(trial);
+		await f.driver.disconnect();
+		await expect(stat(f.grants.directory)).rejects.toMatchObject({ code: 'ENOENT' });
 	});
 	it.each([false, true])('rolls back its actual publication on pending unlink failure with cancel-first=%s', async (cancelFirst) => {
 		const f = await fixture({ PARK: '1' }), run = f.driver.createRun(f.input);
@@ -333,21 +452,26 @@ describe('Codex persistent native ordinary-message vertical', () => {
 		expect((await f.wire()).filter((r) => r.method === 'turn/start')).toHaveLength(1);
 		expect((await f.wire()).filter((r) => r.method === 'turn/interrupt')).toEqual([]);
 	});
-	it.each(['missing', 'foreign-client', 'foreign-thread', 'conflict'])('keeps %s input proof unknown, without a grant, resend or implicit interrupt', async (proof) => {
+	it.each(['missing', 'foreign-client', 'foreign-thread'])('keeps %s input proof unknown, without a grant, resend or implicit interrupt', async (proof) => {
 		const f = await fixture({ PROOF: proof });
+		const grant = vi.spyOn(f.grants, 'grant'), revoke = vi.spyOn(f.grants, 'revoke');
 		const run = f.driver.createRun(f.input);
 		expect(await collect(run.events)).toEqual([{ type: 'error', message: expect.stringContaining('NATIVE_OUTCOME_UNKNOWN:') }]);
 		await run.dispose();
-		// The first genuine proof registers the ordinary owner synchronously; later conflict still issues zero grants.
-		expect(f.onNativeBound).toHaveBeenCalledTimes(proof === 'conflict' ? 1 : 0);
-		expect((await readdir(f.grants.directory)).filter((name) => name.endsWith('.env'))).toEqual([]);
+		expect(f.onNativeBound).not.toHaveBeenCalled();
+		expect(grant).not.toHaveBeenCalled();
+		expect(revoke).not.toHaveBeenCalled();
+		expect((await readdir(f.grants.directory)).filter(name => /\.(env|pending|revoked)$/.test(name))).toEqual([]);
 		expect((await f.wire()).filter((r) => r.method === 'turn/start')).toHaveLength(1);
 		expect((await f.wire()).filter((r) => r.method === 'turn/interrupt')).toEqual([]);
 	});
 	it('accepts duplicate started/completed evidence for the same native item exactly once', async () => {
 		const f = await fixture({ PROOF: 'duplicate' });
+		const grant = vi.spyOn(f.grants, 'grant');
 		expect((await collect(f.driver.createRun(f.input).events)).at(-1)?.type).toBe('done');
 		expect(f.onNativeBound).toHaveBeenCalledTimes(1);
+		expect(grant.mock.calls.map(([ref]) => ref)).toEqual([owner]);
+		expect((await f.wire()).filter(r => r.method === 'turn/start')).toHaveLength(1);
 	});
 	it('never replaces or revokes an existing turn grant when safe core attachment is not connected', async () => {
 		const f = await fixture({ ATTACH: '1', PARK: '1' });
@@ -375,7 +499,7 @@ describe('Codex persistent native ordinary-message vertical', () => {
 		const waiting = new Promise<void>((resolve) => { entered = resolve; });
 		const gate = new Promise<void>((resolve) => { release = resolve; });
 		const grant = f.grants.grant.bind(f.grants);
-		vi.spyOn(f.grants, 'grant').mockImplementation(async (ref, token) => { entered(); await gate; await grant(ref, token); });
+		vi.spyOn(f.grants, 'grant').mockImplementation(async (...args) => { entered(); await gate; return grant(...args); });
 		const revoke = vi.spyOn(f.grants, 'revoke');
 		const attached = f.driver.createRun({ ...f.input, runId: 'request-2', replyToken: 'must-not-replace' });
 		const result = collect(attached.events);
@@ -413,7 +537,7 @@ describe('Codex persistent native ordinary-message vertical', () => {
 		const waiting = new Promise<void>((resolve) => { entered = resolve; });
 		const gate = new Promise<void>((resolve) => { release = resolve; });
 		const grant = f.grants.grant.bind(f.grants);
-		vi.spyOn(f.grants, 'grant').mockImplementation(async (ref, token) => { entered(); await gate; await grant(ref, token); });
+		vi.spyOn(f.grants, 'grant').mockImplementation(async (...args) => { entered(); await gate; return grant(...args); });
 		const run = f.driver.createRun(f.input), result = collect(run.events);
 		await waiting;
 		expect(await run.cancel('core-timeout')).toMatchObject({ status: 'unconfirmed' });
@@ -460,8 +584,10 @@ describe('Codex persistent native ordinary-message vertical', () => {
 		const run = f.driver.createRun(f.input);
 		let cancellation: ReturnType<typeof run.cancel> | undefined;
 		const grant = f.grants.grant.bind(f.grants);
-		vi.spyOn(f.grants, 'grant').mockImplementation(async (ref, token) => {
-			await grant(ref, token); setImmediate(() => { cancellation = run.cancel('user stop'); });
+		vi.spyOn(f.grants, 'grant').mockImplementation(async (...args) => {
+			const published = await grant(...args);
+			setImmediate(() => { cancellation = run.cancel('user stop'); });
+			return published;
 		});
 		expect(await collect(run.events)).toEqual([{ type: 'cancelled', reason: 'Codex native stop unconfirmed' }]);
 		expect(await cancellation).toMatchObject({ status: 'unconfirmed' });
@@ -479,8 +605,10 @@ describe('Codex persistent native ordinary-message vertical', () => {
 		vi.spyOn(f.grants, 'revoke').mockRejectedValue(new Error('injected disk full'));
 		let cancellation: ReturnType<typeof run.cancel> | undefined;
 		const grant = f.grants.grant.bind(f.grants);
-		vi.spyOn(f.grants, 'grant').mockImplementation(async (ref, token) => {
-			await grant(ref, token); setImmediate(() => { cancellation = run.cancel('user stop'); });
+		vi.spyOn(f.grants, 'grant').mockImplementation(async (...args) => {
+			const published = await grant(...args);
+			setImmediate(() => { cancellation = run.cancel('user stop'); });
+			return published;
 		});
 		expect(await collect(run.events)).toEqual([{ type: 'cancelled', reason: 'Codex native stop unconfirmed' }]);
 		expect(await cancellation).toMatchObject({ status: 'unconfirmed', reason: expect.stringContaining('CODEX_GRANT_REVOKE_FAILED') });
@@ -505,8 +633,10 @@ describe('Codex persistent native ordinary-message vertical', () => {
 		const abort = new AbortController(); f.input.signal = abort.signal;
 		vi.spyOn(f.grants, 'revoke').mockRejectedValue(new Error('injected disk full'));
 		const grant = f.grants.grant.bind(f.grants);
-		vi.spyOn(f.grants, 'grant').mockImplementation(async (ref, token) => {
-			await grant(ref, token); setImmediate(() => { abort.abort(); });
+		vi.spyOn(f.grants, 'grant').mockImplementation(async (...args) => {
+			const published = await grant(...args);
+			setImmediate(() => { abort.abort(); });
+			return published;
 		});
 		expect(await collect(f.driver.createRun(f.input).events)).toEqual([{ type: 'cancelled', reason: 'Codex native stop unconfirmed' }]);
 		expect((await f.wire()).filter((r) => r.method === 'turn/interrupt')).toHaveLength(1);
