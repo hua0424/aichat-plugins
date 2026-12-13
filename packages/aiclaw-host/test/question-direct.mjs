@@ -86,6 +86,7 @@ export const adapter = {
         if (!result) return { kind: 'aborted', evidence };
         log('consumed', { key, requestId });
         const text = result.route.selected[0] === '1' ? '园林行程' : '海岸行程';
+        log('turn_ended', { key, kind: 'completed' });
         return { kind: 'completed', text: scenario === 'long' ? text.padEnd(262145, '.') : text, evidence };
       },
       async answer(key, requestId, answer) {
