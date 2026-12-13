@@ -60,7 +60,8 @@ process.stdin.on('end',async()=>{try{
 		return [node, '-e', GRANT_BOOTSTRAP, this.helper, this.helperHash].map(quote).join(' ');
 	}
 
-	async grant(ref: NativeRef, token: string, hostOnly = false): Promise<void> {
+	/** Only the call that linked a new file acquires revocation ownership. */
+	async grant(ref: NativeRef, token: string, hostOnly = false): Promise<boolean> {
 		if (this.closed) throw new Error('CODEX_TURN_GRANTS_CLOSED');
 		if (!token || token.length > 256) throw new Error('CODEX_INVALID_TURN_GRANT');
 		const id = key(ref);
@@ -89,6 +90,7 @@ process.stdin.on('end',async()=>{try{
 			}
 		}
 		this.granted.add(id);
+		return published;
 	}
 	async revoke(ref: NativeRef): Promise<void> { await this.tombstone(key(ref)); }
 	private async tombstone(id: string): Promise<void> {
