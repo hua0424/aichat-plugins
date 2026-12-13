@@ -375,6 +375,7 @@ for (const [path] of paths) {
 function assertAborted(w, { key, executor }, skip) {
   const ref = JSON.stringify([key.executionId, key.attempt]);
   assert.deepEqual(w.events('ipc').filter(item => item.key.runId === key.runId), [
+    { event: 'go', key },
     { event: 'start', skip, key },
     ...(skip ? [] : [{ event: 'interrupt', key }]),
     { event: 'ended', key, kind: 'aborted', ref, idle: false },

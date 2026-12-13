@@ -1026,10 +1026,16 @@ export class Host {
   readonly #idle = new Map<string, ManagedExecutor>();
   readonly #units = new Set<ManagedExecutor>();
 
-  #recordResult(delivery: Delivery, session: SessionLock | undefined, payload: Result) {
+  #release(delivery: Delivery, session: SessionLock | undefined) {
+    // Publication can proceed independently while reconcile still owns the slot.
+    if (delivery.phase === 'recovering') return;
     delivery.phase = 'settled';
-    delivery.outbox = { payload, digest: resultDigest(payload), ...(delivery.revoked && { status: 'rejected' }) };
     if (session && session.slot === delivery.runId) delete session.slot;
+  }
+
+  #recordResult(delivery: Delivery, session: SessionLock | undefined, payload: Result) {
+    this.#release(delivery, session);
+    delivery.outbox = { payload, digest: resultDigest(payload), ...(delivery.revoked && { status: 'rejected' }) };
   }
 
   #settle(delivery: Delivery, session: SessionLock | undefined, payload: Result) {
@@ -1050,8 +1056,7 @@ export class Host {
     }
     delivery.outbox = mime ? { image: { mime, byteSize, contentSha256 }, digest: imageResultDigest(mime, byteSize, contentSha256) } :
       { markdown: { byteSize, contentSha256 }, digest: markdownResultDigest(byteSize, contentSha256) };
-    delivery.phase = 'settled';
-    if (session.slot === delivery.runId) delete session.slot;
+    this.#release(delivery, session);
     this.#persist();
   }
 
@@ -1157,7 +1162,7 @@ export class Host {
           if (this.#interruptions.get(delivery) === questions) this.#interruptions.delete(delivery);
         };
         try {
-          const reply = await unit.run(command, 120_000, {
+          const reply = await unit.run(command, {
             skipStart,
             permit: grouped || input.message.kind === 'IMAGES' ? async stage => {
               if (grouped) await this.#permit(delivery, stage);
@@ -1227,7 +1232,14 @@ export class Host {
           }
           if (reply?.type !== 'ended' || reply.end.kind === 'unknown' || reply.end.evidence.ref !== endRef(key))
             throw Error('Unknown attempt');
-          if (reply.idle && unit.matches(command)) this.#idle.set(room, unit);
+          if (reply.idle) {
+            if (!unit.matches(command)) throw Error('Unverified idle unit');
+            this.#idle.set(room, unit);
+          } else if (!await unit.close()) {
+            if (reply.end.kind !== 'completed' || delivery.revoked || delivery.questionFailure)
+              throw Error('Unverified stop');
+            delivery.phase = 'recovering';
+          }
           started = false;
           const { end } = reply;
           if (delivery.revoked) {
@@ -1245,8 +1257,7 @@ export class Host {
               this.#recordFile(delivery, session, Buffer.from(text));
             } else if (byteSize > this.#maxText) {
               delivery.retainedMarkdown = text;
-              delivery.phase = 'settled';
-              delete session.slot;
+              this.#release(delivery, session);
               this.#persist();
             } else this.#settle(delivery, session, { state: 'COMPLETED', result: { kind: 'TEXT', body: { text } } });
           } else if (end.kind === 'aborted') this.#settle(delivery, session, { state: 'CANCELLED' });
