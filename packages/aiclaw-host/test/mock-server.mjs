@@ -18,7 +18,7 @@ const MAX_TEXT = 262144;
 const sha = data => createHash('sha256').update(data).digest('hex');
 const encode = (type, payload, requestId) => JSON.stringify({ v: 2, type, requestId, payload });
 
-async function json(req, limit = 2 * 1024 * 1024) {
+async function readJson(req, limit = 2 * 1024 * 1024) {
   let bytes = 0;
   const chunks = [];
   for await (const chunk of req) {
@@ -30,6 +30,11 @@ async function json(req, limit = 2 * 1024 * 1024) {
 }
 
 export async function createMock({ now = Date.now, root, port = 0, limits, streaming = false, questions = false, management, channels, onGrant } = {}) {
+  async function json(req, limit) {
+    const body = await readJson(req, limit);
+    faults.observeBody?.(req, body);
+    return body;
+  }
   const instances = new Map();
   const tokens = new Map();
   const tickets = new Map();
@@ -74,7 +79,11 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       socket.close();
     }
   }
-  const send = (connection, type, payload, requestId) => connection.ws.send(encode(type, payload, requestId));
+  const send = (connection, type, payload, requestId) => {
+    const frame = encode(type, payload, requestId);
+    faults.observeFrame?.(connection.ws, 'down', JSON.parse(frame));
+    connection.ws.send(frame);
+  };
   const authorized = (record, id) => record && record.input.targetAiclawId === id && visible(record) && instances.get(id)?.active &&
     deliveries.get(record.input.deliveryId) === record &&
     (!record.input.channel ? !(channels && instances.get(id).managed) : (record.sessionRef && channelService?.member(record, record.input.triggerUserId)));
@@ -160,6 +169,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
   }
 
   const server = createServer(async (req, res) => {
+    faults.observeRequest?.(req);
     const requestId = randomUUID();
     const reply = (status, data) => {
       if (status === 429) res.setHeader('Retry-After', '1');
@@ -172,6 +182,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
           res.once('finish', () => req.destroy());
         }
       }
+      faults.observeReply?.(req, status, data);
       res.writeHead(status, { 'Content-Type': 'application/json', 'X-Request-Id': requestId });
       res.end(JSON.stringify(status >= 400 ? { requestId, error: { code: data, message: data } } : data));
     };
@@ -344,7 +355,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
           imageAccess(record) && req.headers['x-aiclaw-protocol'] === imageProtocol &&
           req.headersDistinct['x-aiclaw-protocol']?.length === 1 && req.headersDistinct.authorization.length === 1 &&
           req.headers['content-type'] === 'application/json');
-        await faults.afterResult?.(attempt);
+        await faults.afterResult?.(attempt, data);
         attempt.status = status;
         if (status === 200 && faults.dropResult > 0) { faults.dropResult--; return res.destroy(); }
         return reply(status, data);
@@ -395,6 +406,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   server.on('upgrade', (req, socket, head) => {
+    faults.observeRequest?.(req);
     if (req.url !== '/ws/plugin') return socket.destroy();
     wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws));
   });
@@ -407,6 +419,7 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
       if (binary) return ws.terminate();
       let data;
       try { data = JSON.parse(raw.toString()); } catch { return ws.terminate(); }
+      faults.observeFrame?.(ws, 'up', data);
       if (data.v !== 2 || !data.payload) return ws.terminate();
       const { type, payload, requestId } = data;
       if (type !== 'mock.preview.update' && type !== 'mock.preview.fence')
@@ -510,6 +523,15 @@ export async function createMock({ now = Date.now, root, port = 0, limits, strea
     social: channelService?.social,
     tokenFor: id => [...tokens].find(([, token]) => token === sockets.get(id)?.token)?.[0],
     addInstance, revoke, trigger, store, previews, interactions, channelReader: channelService?.reader,
+    // Seed one already-committed message in a fresh room, before the usual receipt/result path.
+    replayTrigger(input) {
+      if (rooms.has(input.roomId) || deliveries.has(input.deliveryId)) throw Error('Expected a fresh delivery');
+      rooms.set(input.roomId, BigInt(input.message.seq));
+      const record = { input, deadline: Date.parse(input.handoverDeadline), memberEpoch: 1, originalMemberEpoch: 1 };
+      deliveries.set(input.deliveryId, record);
+      send(sockets.get(input.targetAiclawId), 'aiclaw.trigger', input);
+      return record;
+    },
     async refresh(id, runId) {
       const connection = sockets.get(id);
       if (!authorized(runs.get(runId), id) || connection?.ws.readyState !== WebSocket.OPEN)
