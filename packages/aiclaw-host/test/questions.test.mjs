@@ -290,7 +290,7 @@ test('OAR public reader maps multi-select labels and other text to original answ
   for (const [scenario, value] of [['multi', { selected: ['1', '2'] }], ['other', { text: '海边' }]]) {
     const run = await start(scenario);
     const card = await run.card();
-    assert.equal((await run.request(answer(card, '', { route: value }))).status, 202);
+    assert.equal((await run.request(answer(card, '', { [card.questions[0].id]: value }))).status, 202);
     assert.equal((await run.terminal()).text, scenario === 'multi' ? '园林行程' : '海岸行程');
   }
   assert.equal(events('consumed').length, 2);
