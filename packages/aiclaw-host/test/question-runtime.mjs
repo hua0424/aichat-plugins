@@ -43,6 +43,7 @@ export const runtime = defineRuntime({
           setImmediate(async () => {
             if (pending !== turn) return;
             if (input === 'finish-next-tick') return complete('natural');
+            if (input === 'native-tree') await (await import('./tree.mjs')).tree(options.cwd);
             if (input === 'orphan') return (await import('./orphan.mjs')).leaveWorker(options.cwd);
             if (input === 'silent') return end('completed');
             if (input === 'running') return;

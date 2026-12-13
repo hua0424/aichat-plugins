@@ -13,6 +13,7 @@ const choice = { id: 'route', text: '路线', multiple: false, freeText: false, 
 export const adapter = {
   spiVersion: 1, id: 'example.questions', frameworks,
   async probe(config) {
+    if (config.model === 'native-timeout') await (await import('./tree.mjs')).tree(config.cwd);
     const framework = frameworks.find(item => item.id === config.address.frameworkId);
     if (!framework || config.permission !== 'full') return { ok: false };
     return { ok: true, installationId: 'local', nativeVersion: '1', ...framework };
@@ -45,6 +46,7 @@ export const adapter = {
           return text ? { kind, text, evidence } : { kind, evidence };
         }
         log('prompt', { key });
+        if (scenario === 'native-tree') await (await import('./tree.mjs')).tree(config.cwd);
         if (scenario === 'orphan') {
           (await import('./orphan.mjs')).leaveWorker(config.cwd);
           await new Promise(() => {});

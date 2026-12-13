@@ -23,5 +23,6 @@
   },
   "devDependencies": {
     "@aiclaw/host-adapter-sdk": "workspace:1.0.0"
-  }
+  },
+  "license": "UNLICENSED"
 }

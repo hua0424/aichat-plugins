@@ -1,6 +1,6 @@
 import WebSocket from 'ws';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, mkdirSync, mkdtempSync, openAsBlob, readdirSync, rmSync, closeSync } from 'node:fs';
+import { readFileSync, mkdirSync, mkdtempSync, readSync, readdirSync, rmSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { socialProtocol, validSocial, validSocialResult } from './social.js';
@@ -934,9 +934,16 @@ export class Host {
     if (fd === undefined) throw new FileDeliveryError('RESULT_ATTACHMENT_LOCAL_INTEGRITY');
     try {
       if (file.reference) return this.#filePayload(file);
-      const upload = await openAsBlob('/proc/self/fd/' + fd).catch(() => {
-        throw new FileDeliveryError('RESULT_ATTACHMENT_LOCAL_INTEGRITY');
-      });
+      // Read from the verified descriptor, never reopen a pathname.
+      const bytes = Buffer.alloc(file.byteSize);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const n = readSync(fd, bytes, offset, bytes.length - offset, offset);
+        if (!n) throw new FileDeliveryError('RESULT_ATTACHMENT_LOCAL_INTEGRITY');
+        offset += n;
+      }
+      if (sha(bytes) !== file.contentSha256) throw new FileDeliveryError('RESULT_ATTACHMENT_LOCAL_INTEGRITY');
+      const upload = new Blob([bytes]);
       if (!owns()) return;
       if (upload.size !== file.byteSize) throw new FileDeliveryError('RESULT_ATTACHMENT_LOCAL_INTEGRITY');
       const route = image ? 'image-result' : 'markdown-result';
@@ -1168,6 +1175,12 @@ export class Host {
                   throw Error('Image permission expired');
               }
             } : undefined,
+            onJobCount: count => {
+              if (delivery.executor && count > (delivery.executor.jobPeak ?? 0)) {
+                delivery.executor.jobPeak = count;
+                this.#receiptDirty = true;
+              }
+            },
             prepared: executor => {
               available();
               if (delivery.cancelRequested) throw Error('Cancelled');

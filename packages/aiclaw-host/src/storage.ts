@@ -14,6 +14,8 @@ export function saveBytes(file: string, bytes: string | Uint8Array, mode = 0o600
     try { writeFileSync(fd, bytes); fsyncSync(fd); }
     finally { closeSync(fd); }
     renameSync(temp, file);
+    // Win32 does not expose directory fsync through node:fs.
+    if (process.platform === 'win32') return;
     const dir = openSync(dirname(file), 'r');
     try { fsyncSync(dir); } finally { closeSync(dir); }
   } finally { rmSync(temp, { force: true }); }

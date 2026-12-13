@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { attachmentLimit, inlineLimit, markdownProtocol, sha } from './protocol.js';
 
 export interface ResultFile {
@@ -23,22 +23,25 @@ export function markdownCapability(origin: string, enabled: boolean | undefined,
 // Hold the checked inode through upload, including when a pathname is replaced.
 export function verifiedFile(path: string, metadata: ResultFile) {
   try {
+    const before = lstatSync(path, { bigint: true });
+    if (!before.isFile()) return;
     const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     let keep = false;
     try {
-      const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o777) !== 0o400 ||
-          stat.size !== metadata.byteSize || stat.size > attachmentLimit) return;
+      const stat = fstatSync(fd, { bigint: true });
+      if (!stat.isFile() || stat.nlink !== 1n || before.dev !== stat.dev || before.ino !== stat.ino ||
+          (process.platform === 'win32' ? (stat.mode & 0o222n) !== 0n : (stat.mode & 0o777n) !== 0o400n) ||
+          stat.size > attachmentLimit || Number(stat.size) !== metadata.byteSize) return;
       const hash = createHash('sha256');
       const buffer = Buffer.allocUnsafe(64 * 1024);
-      let remaining = stat.size;
+      let remaining = Number(stat.size);
       while (remaining > 0) {
         const n = readSync(fd, buffer, 0, Math.min(remaining, buffer.length), null);
         if (!n) return;
         hash.update(buffer.subarray(0, n));
         remaining -= n;
       }
-      if (fstatSync(fd).size === stat.size && hash.digest('hex') === metadata.contentSha256) {
+      if (fstatSync(fd, { bigint: true }).size === stat.size && hash.digest('hex') === metadata.contentSha256) {
         keep = true;
         return fd;
       }
