@@ -94,7 +94,7 @@ Windows x64 使用普通用户 PowerShell，保留包含空格和中文的构建
 
 - 并发只读循环与连续落账同时运行，至少观察四个不同的完整账本，跨强杀重启继续读取。Windows 再用 FileShare.ReadWrite 拒绝替换，要求启动失败可见、原账字节一致、没有 tmp 残片。Windows 文件共享冲突仍待原生验证。当前未加重试，也不删除目标、复制覆盖或重放业务。若捕获真实瞬时冲突，单独保留原始失败，评估同目录已同步关闭临时文件的短退避。
 - Job 诊断取样与空闲验证各用独立请求编号。超过一秒未知，迟到回包不得认证另一次空闲，缺证保槽。正常三代退出与强杀分开。Linux、macOS 强杀时验证活跃执行器退出，单独探测硬超时覆盖三代。Windows 强杀前另外要求活跃子孙、双采样及 Job 成员数，强杀后检查三个 PID 消失。无原生证据前不得勾选。
-- R1 复核 28 包含 172 个硬链接，原冒烟没有察觉 npm 缺件，原结果不能证明包完整性。旧 Node 评审轮 1272 通过、1 失败、13 跳过。#154 干净对照的 native-driver.test.ts 单文件复现 343 行 conflict（41 通过、1 失败），只统计到一个 .env 条目。基线全套 1273 通过、13 跳过。未改旧包。R2 的单文件和全套按轮见 PR。
+- R1 复核 28 包含 172 个硬链接，原冒烟没有察觉 npm 缺件，原结果不能证明包完整性。旧 Node 评审轮 1272 通过、1 失败、13 跳过。#154 干净对照的 native-driver.test.ts 单文件复现 343 行 conflict（41 通过、1 失败），只统计到一个 .env 条目。基线全套 1273 通过、13 跳过。未改旧包。R2 开发侧两次完整轮各自单文件 42/42，全套均为 1272 通过、1 失败、13 跳过，退出 1。审查侧独立通过另记，详见 PR #155。
 
 ## 3. 发布检查与变更记录
 
@@ -105,5 +105,7 @@ Windows x64 使用普通用户 PowerShell，保留包含空格和中文的构建
 回退演练在本地同源 1.0.0 与 1.0.0-rc.0 之间切换，验证包替换和状态保持。无已发布历史版本可作跨版本迁移验证。实际变更前停止服务、备份私有配置和完整状态、保留原包与锁。验证目标版本与账本兼容后按散列安装、doctor、启动并检查会话锁。异常时停机、恢复原版本与依赖锁。已有 GO 或未知槽不得覆盖成旧快照、重发输入或强解锁。卸载包不删除状态。
 
 ## Linux 完整串行回归
+
+同步 [#156](https://github.com/hua0424/aichat-plugins/pull/156) 后以 `f779d3ede84275cc2bfabe243f5e3be5457470e7` 为差异基线，核对 `git diff --exit-code f779d3ede84275cc2bfabe243f5e3be5457470e7 HEAD -- packages/node pnpm-lock.yaml`。同一轮应覆盖 SDK 外部兼容 10 项、三次安装逐文件比对、十套协议、Host 206 项、native-driver.test.ts 单文件 48 项、旧 Node 全套 1279 项通过及 13 项既有跳过、OpenClaw 33 项。单文件与全套单列，要求零失败、无新增跳过。[主线独立复验](https://github.com/huaaichat/aichatoverview/issues/566#issuecomment-7666477747) 仅作对照。
 
 另需 Python 3、util-linux script、GNU tar、实际 pnpm 11.9.0。两个 Linux 入口都在仓外空目录、无联网和自动切版环境预检真实 pnpm，并在隔离环境再核。若 PATH 仅有错误版本，先指定 `export AICLAW_PNPM=/absolute/path/to/preinstalled/11.9.0/bin/pnpm`，不自动安装。仓根执行 `bash packages/aiclaw-host/native/linux-suite.sh`。从当前提交干净导出，在单个临时目录留存 summary、SHA256SUMS、各 suite 本机原始日志、#563 kit.tar 和 native 目录。检查每条 exit=0 和实际断言数。十套协议沿用现有入口，未新增服务器协议。该命令不改变工作区或仓库设置。

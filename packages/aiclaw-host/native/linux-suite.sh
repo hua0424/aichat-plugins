@@ -9,7 +9,7 @@ source packages/aiclaw-host/compat/pnpm-check.sh
 check_pnpm "$PWD/packages/aiclaw-host/compat/offline.cjs"
 export SOURCE_SHA
 SOURCE_SHA=$(git rev-parse HEAD)
-git diff --check 0a31bd993762d27d79bb3569816c7e327c0f0d68 "$SOURCE_SHA"
+git diff --check f779d3ede84275cc2bfabe243f5e3be5457470e7 "$SOURCE_SHA"
 root=$(mktemp -d)
 echo "Local results under $root"
 mkdir "$root/source" "$root/external" "$root/tools"
