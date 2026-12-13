@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Host, npmNodeBin } from '@aiclaw/host';
@@ -10,13 +10,21 @@ import { createMock } from './mock-server.mjs';
 import { questions } from './question-client.mjs';
 
 const win = process.platform === 'win32';
-const modules = realpathSync('node_modules');
+const modules = resolve('node_modules');
 const version = process.argv[2];
 const read = path => JSON.parse(readFileSync(path));
 const bin = () => npmNodeBin(modules, '@aiclaw/host', version, 'aiclaw-host');
 const cli = bin();
+const alias = resolve('别名 modules');
+symlinkSync(modules, alias, win ? 'junction' : 'dir');
+try { assert.deepEqual(npmNodeBin(alias, '@aiclaw/host', version, 'aiclaw-host'), cli); }
+finally { unlinkSync(alias); }
 assert.equal(typeof Host, 'function');
 await import('@aiclaw/host-adapter-sdk');
+await import('zod');
+await import('@botiverse/oar');
+npmNodeBin(modules, 'fixture-questions', '1.0.0', 'fixture-cli');
+console.log('PASS zod OAR SDK Host imports and bins');
 await assert.rejects(import('@aiclaw/host/dist/executor.js'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
 assert.throws(() => npmNodeBin(modules, '@aiclaw/host', '2.0.0', 'aiclaw-host'));
 if (win) {
@@ -40,6 +48,32 @@ function gone(pid) {
   try { process.kill(pid, 0); return false; }
   catch (e) { return e.code === 'ESRCH'; }
 }
+// Hold this test ledger open for reads and writes, but deny deletion
+// (including replacement) until the test closes its private stdin.
+async function denyReplacement(file, env, command) {
+  const before = readFileSync(file);
+  const holder = spawn(join(env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-Command',
+      '$f=[IO.File]::Open($env:TEST_LEDGER,"Open","Read","ReadWrite"); ' +
+      'try { [Console]::WriteLine("held"); [Console]::ReadLine() | Out-Null } finally { $f.Dispose() }'],
+    { env: { ...env, TEST_LEDGER: file }, windowsHide: true, stdio: 'pipe' });
+  const exit = once(holder, 'exit');
+  let ready = '';
+  holder.stdout.on('data', data => { ready += data; });
+  holder.stderr.resume();
+  try {
+    await until(() => ready.includes('held'));
+    assert.match(command(1, 'start').stderr, /Ledger write failed/);
+    assert.deepEqual(readFileSync(file), before);
+    assert(!readdirSync(join(file, '..')).some(name => name.endsWith('.tmp')));
+    console.log('PASS replacement denied visible error unchanged ledger no temporary files');
+  } finally {
+    holder.stdin.end();
+    const timer = setTimeout(() => holder.kill(), 5000);
+    try { assert.equal((await exit)[0], 0); } finally { clearTimeout(timer); }
+  }
+}
+
 async function scenario(path) {
   const home = resolve(path);
   const direct = path === 'direct';
@@ -85,7 +119,10 @@ async function scenario(path) {
     ...(!direct && { oarRuntimes: [new URL('./question-runtime.mjs', import.meta.url).href] }),
   } };
   writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
-  const ledger = () => read(join(home, 'v2', readdirSync(join(home, 'v2'))[0], 'ledger.json'));
+  const ledgerPath = () => join(home, 'v2', readdirSync(join(home, 'v2'))[0], 'ledger.json');
+  const ledger = () => read(ledgerPath());
+  const snapshots = new Set();
+  let monitor, readFailed = false;
   let host, exit;
   let logs = '';
   async function start() {
@@ -136,6 +173,10 @@ async function scenario(path) {
     await stop(true);
     await start();
     console.log('PASS', path, 'doctor exclusive lock kill restart');
+    monitor = setInterval(() => {
+      try { snapshots.add(JSON.stringify(ledger())); }
+      catch { readFailed = true; }
+    }, 5);
     const deliveryId = randomUUID();
     const record = mock.trigger({ deliveryId, text: 'native-tree', roomId: 'tree' });
     const audit = () => readFileSync(join(home, path + '.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
@@ -169,14 +210,28 @@ async function scenario(path) {
     assert.equal((await until(() => record.final)).text, '园林行程');
     await until(() => ids.every(gone));
     assert.equal(audit().filter(row => row.event === 'consumed').length, 1);
+    console.log('PASS', path, 'normal three exited preview 2 answer 1');
     await stop(false);
     await start();
-    const active = mock.trigger({ deliveryId: randomUUID(), roomId: 'active', text: 'running' });
+    if (win) for (const name of ['finish', 'child', 'grandchild']) rmSync(join(home, name));
+    const activeId = randomUUID();
+    const active = mock.trigger({ deliveryId: activeId, roomId: 'active', text: win ? 'native-tree' : 'running' });
     await until(() => audit().filter(row => row.event === 'prompt').length === 2);
     const pid = audit().at(-1).pid;
+    const activePids = [pid];
+    if (win) {
+      const [worker, leaf] = await until(snapshot);
+      assert.equal(worker.parent, pid);
+      assert.equal(leaf.parent, worker.pid);
+      activePids.push(worker.pid, leaf.pid);
+      await until(() => ledger().deliveries['#' + activeId].executor.jobPeak >= 3);
+      await until(() => snapshot()?.every(item => item.pulse > Math.max(worker.pulse, leaf.pulse)));
+    }
+    assert(activePids.every(id => !gone(id)));
     await stop(true);
     await start();
-    await until(() => gone(pid));
+    await until(() => activePids.every(gone));
+    console.log('PASS Host crash verified exits', activePids.length);
     const args = ['reconcile', '--run', active.runId];
     const state = JSON.parse(command(0, ...args).stdout);
     assert.deepEqual(state, { phase: 'recovering', held: true, evidence: 'unknown' });
@@ -184,12 +239,17 @@ async function scenario(path) {
     const busy = mock.trigger({ deliveryId: randomUUID(), roomId: 'active', text: 'plain' });
     assert.equal((await until(() => busy.final)).failureCode, 'RUN_BUSY');
     await stop(false);
+    clearInterval(monitor);
+    assert(!readFailed && snapshots.size >= 4);
+    console.log('PASS concurrent reads distinct ledger versions', snapshots.size);
+    if (win) await denyReplacement(ledgerPath(), env, command);
     command(1, ...args, '--stop');
     assert.deepEqual(JSON.parse(command(0, ...args).stdout), state);
     assert.equal(audit().filter(row => row.event === 'prompt').length, 2);
     assert(!logs.includes(secret) && !logs.includes(home));
-    console.log('PASS', path, '3 exited preview 2 answer 1 crash held busy no replay');
+    console.log('PASS', path, 'active executor exited after Host crash held busy no replay');
   } finally {
+    clearInterval(monitor);
     try { await stop(true); }
     finally { await mock.close(); }
   }

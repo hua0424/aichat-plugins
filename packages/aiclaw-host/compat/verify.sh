@@ -2,14 +2,16 @@
 # Run in a fresh unpacked kit. Do not inherit user configuration or a pnpm store.
 set -euo pipefail
 umask 077
+source ./pnpm-check.sh
+check_pnpm "$PWD/offline.cjs"
 if [[ ${1:-} != isolated ]]; then
   mkdir tools home
   ln -s "$(readlink -f "$(command -v node)")" tools/node
-  ln -s "$(readlink -f "$(command -v pnpm)")" tools/pnpm
-  exec env -i HOME="$PWD/home" PATH="$PWD/tools:/usr/bin:/bin" COREPACK_ENABLE_NETWORK=0 bash verify.sh isolated
+  ln -s "$checked_pnpm" tools/pnpm
+  exec env -i HOME="$PWD/home" PATH="$PWD/tools:/usr/bin:/bin" COREPACK_ENABLE_NETWORK=0 pnpm_config_manage_package_manager_versions=false bash verify.sh isolated
 fi
-export NODE_OPTIONS="--require=$PWD/offline.cjs"
-test "$(pnpm --version)" = 11.9.0
+export NODE_OPTIONS="--require=\"$PWD/offline.cjs\""
+test "$checked_pnpm" = "$(readlink -f tools/pnpm)"
 test "$(node -p 'process.versions.node.split(".")[0]')" = 24
 (
   cd author

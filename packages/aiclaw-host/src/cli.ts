@@ -53,8 +53,10 @@ async function main() {
     const ready = candidates.filter(item => 'ready' in item);
     console.log(JSON.stringify({ platform: process.platform, arch: process.arch, node: process.version,
       adapters: ready.map(item => ({ id: item.pin.id, version: item.pin.version })) }));
-    const selected = agent.adapterId ?? settings.agentDefaults?.[agent.frameworkId]?.adapterId;
-    if (!ready.some(item => !selected || selected === item.pin.id)) process.exitCode = 1;
+    const stored = agent.adapterId === undefined ? settings.agentDefaults?.[agent.frameworkId] : undefined;
+    const selected = agent.adapterId ?? stored?.adapterId;
+    if ((stored && stored.frameworkId !== agent.frameworkId) ||
+        !ready.some(item => selected === undefined || selected === item.pin.id)) process.exitCode = 1;
     return;
   }
   if (command === 'discover') {

@@ -87,6 +87,7 @@ for (const name of ['mock-server', 'markdown-store', 'images', 'social', 'groups
 for (const name of ['compat.mjs', 'consumer.ts']) cpSync(host + '/compat/' + name, join(out, 'lab', name));
 cpSync(host + '/examples/question-client.mjs', join(out, 'lab/question-client.mjs'));
 cpSync(host + '/compat/offline.cjs', join(out, 'offline.cjs'));
+cpSync(host + '/compat/pnpm-check.sh', join(out, 'pnpm-check.sh'));
 cpSync(host + '/compat/verify.sh', join(out, 'verify.sh'));
-run('tar', 'cf', out + '.tar', ...tarFlags, '-C', out, 'author', 'lab', 'deps', 'dependencies.json', 'verify.sh', 'offline.cjs',
+run('tar', 'cf', out + '.tar', ...tarFlags, '-C', out, 'author', 'lab', 'deps', 'dependencies.json', 'pnpm-check.sh', 'verify.sh', 'offline.cjs',
   'aiclaw-host-adapter-sdk-1.0.0.tgz', 'aiclaw-host-1.0.0.tgz', 'example-aiclaw-echo-1.0.0.tgz', 'fixture-questions-1.0.0.tgz');

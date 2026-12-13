@@ -1,4 +1,5 @@
 // Run from a copied kit. No pnpm, TypeScript or workspace at consumption.
+import { inventory, verifyArchive } from './archive.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -6,6 +7,9 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symli
 import { tmpdir, release } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+console.log('consume start', new Date().toISOString());
+process.on('exit', code => console.log('consume end', new Date().toISOString(), 'exit', code));
 
 // Keep filesystem paths, npm diagnostics and arbitrary exception text local.
 process.on('uncaughtException', error => {
@@ -63,9 +67,11 @@ try {
   if (win) console.log('Framework compiler present on disk',
     existsSync(join(env.SystemRoot, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe')));
   const files = Object.keys(meta.files);
+  assert.equal(files.length, 28);
   for (const name of files) {
     assert(/^[a-zA-Z0-9@._+-]+\.tgz$/.test(name));
     const path = join(kit, 'packages', name);
+    verifyArchive(path, meta.contents[name]);
     assert.equal(createHash('sha256').update(readFileSync(path)).digest('hex'), meta.files[name]);
   }
   cpSync(join(kit, 'packages'), join(home, 'packages'), { recursive: true });
@@ -77,11 +83,23 @@ try {
     const expected = { ...meta.dependencies, '@aiclaw/host': { version },
       '@aiclaw/host-adapter-sdk': { version: '1.0.0' }, 'fixture-questions': { version: '1.0.0' } };
     assert.equal(Object.keys(lock).length, Object.keys(expected).length);
+    let count = 0;
     for (const [name, pkg] of Object.entries(expected)) {
       const data = lock['node_modules/' + name];
       assert.equal(data.version, pkg.version);
       assert(data.resolved.startsWith('file:../packages/') && data.integrity.startsWith('sha512-'));
+      const filename = data.resolved.slice('file:../packages/'.length);
+      const entries = inventory(join(cwd, 'node_modules', name));
+      assert.deepEqual(entries, meta.contents[filename]);
+      count += entries.length;
     }
+    for (const path of ['zod/index.js', '@botiverse/oar/dist/forms/types.js'])
+      assert(readFileSync(join(cwd, 'node_modules', path)).length > 0);
+    if (win) {
+      const exe = readFileSync(join(cwd, 'node_modules/@aiclaw/host/dist/job.exe'));
+      assert.equal(createHash('sha256').update(exe).digest('hex'), meta.jobSha256);
+    }
+    console.log('PASS installed', version, 'packages 27 files', count);
     run('installed.mjs', version);
   }
   stage = 'clean-install';
@@ -97,11 +115,20 @@ try {
   install('install', tar(host));
   verify('1.0.0');
   console.log('PASS upgrade 1.0.0');
+  function stateHashes() {
+    return ['direct', 'oar'].map(route => {
+      const state = inventory(join(cwd, route));
+      assert(state.some(([path]) => path === 'config.jsonc'));
+      assert(state.some(([path]) => path.endsWith('/ledger.json')));
+      return state;
+    });
+  }
   stage = 'uninstall';
+  const before = stateHashes();
   install('uninstall', ...Object.keys(JSON.parse(readFileSync(join(cwd, 'package.json'))).dependencies));
   for (const path of ['@aiclaw/host', '@aiclaw/host-adapter-sdk', '.bin/aiclaw-host', '.bin/aiclaw-host.cmd',
     '.bin/aiclaw-host.ps1', 'fixture-questions']) assert(!existsSync(join(cwd, 'node_modules', path)));
-  assert(existsSync(join(cwd, 'direct/config.jsonc')));
+  assert.deepEqual(stateHashes(), before);
   console.log('PASS uninstall user data retained');
 } catch {
   console.error('FAIL', stage);

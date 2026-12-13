@@ -5,8 +5,11 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { createRequire } from 'node:module';
+import { tar, inventory, verifyArchive } from './archive.mjs';
 import { fileURLToPath } from 'node:url';
+
+console.log('pack start', new Date().toISOString());
+process.on('exit', code => console.log('pack end', new Date().toISOString(), 'exit', code));
 
 // Keep filesystem paths, npm diagnostics and arbitrary exception text local.
 process.on('uncaughtException', error => {
@@ -27,20 +30,21 @@ assert(!existsSync(out));
 mkdirSync(out, { mode: 0o700 });
 const scratch = join(out, 'stage');
 mkdirSync(scratch);
+Object.assign(process.env, { TEMP: scratch, TMP: scratch, TMPDIR: scratch });
 const npm = resolve(process.env.NPM_CLI || join(process.execPath, process.platform === 'win32'
   ? '../node_modules/npm/bin/npm-cli.js' : '../../lib/node_modules/npm/bin/npm-cli.js'));
-const tar = createRequire(npm)('tar');
+
 const offline = join(here, 'compat/offline.cjs');
 function run(cwd, ...args) {
   return execFileSync(process.execPath, ['--require', offline, npm, '--offline', '--ignore-scripts',
     '--no-audit', '--no-fund', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-    env: { HOME: scratch, USERPROFILE: scratch, SYSTEMROOT: process.env.SystemRoot,
+    env: { TEMP: scratch, TMP: scratch, TMPDIR: scratch, HOME: scratch, USERPROFILE: scratch, SYSTEMROOT: process.env.SystemRoot,
       npm_config_userconfig: join(scratch, 'empty'), npm_config_cache: join(scratch, 'cache') } }).trim();
 }
 assert.equal(run(scratch, '-v'), '11.9.0');
 const head = process.env.SOURCE_SHA ?? execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 const meta = { head, platform: process.platform, arch: process.arch, node: process.version, npm: '11.9.0',
-  lock: sha('pnpm-lock.yaml'), files: {}, dependencies: {} };
+  lock: sha('pnpm-lock.yaml'), files: {}, contents: {}, dependencies: {} };
 assert.match(head, /^[a-f0-9]{40}$/);
 const packages = join(out, 'packages');
 mkdirSync(packages);
@@ -49,13 +53,20 @@ const stage = name => {
   mkdirSync(path);
   return path;
 };
+function record(filename, files) {
+  const path = join(packages, filename);
+  verifyArchive(path, files);
+  meta.files[filename] = sha(path);
+  meta.contents[filename] = files;
+}
 function pack(dir, pkg, expected) {
   write(join(dir, 'package.json'), pkg);
+  const files = inventory(dir);
   const [info] = JSON.parse(run(dir, 'pack', '--json', '--pack-destination', packages));
   const paths = info.files.map(f => f.path).sort();
   assert.deepEqual(paths, ['package.json', ...expected].sort());
   const path = join(packages, info.filename);
-  meta.files[info.filename] = sha(path);
+  record(info.filename, files);
   console.log('npm pack', pkg.name, pkg.version, paths.length, sha(path));
 }
 const closure = new Map();
@@ -71,10 +82,11 @@ function dependency(modules, name) {
   const licenseFiles = readdirSync(root).filter(f => /^(licen[sc]e|notice|copyright)/i.test(f));
   assert(licenseFiles.length > 0);
   // These tarballs are offline test inputs only. Retain bundled notices.
-  tar.c({ cwd: root, file: join(packages, file), prefix: 'package', portable: true,
-    gzip: true, sync: true, noMtime: true, filter: path =>
-      !/(^|[\\/])(node_modules|test|tests|examples)([\\/]|$)|\.map$/.test(path) }, readdirSync(root).sort());
-  meta.files[file] = sha(join(packages, file));
+  const dir = stage('dependency-' + closure.size);
+  const files = inventory(root, dir);
+  tar.c({ cwd: dir, file: join(packages, file), prefix: 'package', portable: true,
+    gzip: true, sync: true, noMtime: true }, readdirSync(dir).sort());
+  record(file, files);
   meta.dependencies[name] = { version: pkg.version, license: pkg.license, licenseFiles };
   const siblings = root.slice(0, -name.length);
   for (const dep of [...Object.keys(pkg.dependencies ?? {}), ...Object.keys(pkg.peerDependencies ?? {})])
@@ -105,13 +117,22 @@ for (const name of ['host-adapter-sdk', 'aiclaw-host']) {
     pkg.os = [process.platform];
     if (process.platform === 'win32') {
       files.push('dist/job.exe');
+      assert(!readdirSync(join(source, 'dist')).some(f => /\.pdb$/i.test(f)));
+      meta.jobSha256 = sha(join(source, 'dist/job.exe'));
       pkg.cpu = ['x64'];
     }
     if (process.platform === 'linux') files.push('linux-stop.py');
   }
   for (const file of files) {
     const path = join(source, file);
-    const text = readFileSync(path, 'utf8');
+    const bytes = readFileSync(path);
+    const text = bytes.toString('utf8');
+    if (file === 'dist/job.exe') {
+      assert.equal(bytes.toString('ascii', 0, 2), 'MZ');
+      for (const value of [text, bytes.toString('utf16le'), bytes.toString('utf16le', 1)]) {
+        assert(!/\.pdb\b|[a-z]:[\\/]|\\\\[^\\]+\\|[\\/](users|home|tmp)[\\/]/i.test(value));
+      }
+    }
     assert(!/workspace:|sourceMappingURL|[\\/]home[\\/]|[\\/]Users[\\/]|BEGIN [A-Z ]*PRIVATE KEY-----|sk-[\w-]{20}/i.test(text));
     cpSync(path, join(dir, file));
   }
@@ -125,6 +146,9 @@ for (const file of scripts) cpSync(join(here, file.startsWith('question-') || fi
   'test' : 'native', file), join(fixture, file));
 pack(fixture, { name: 'fixture-questions', version: '1.0.0', type: 'module', private: true,
   bin: { 'fixture-cli': 'worker.js' }, exports: './question-direct.mjs' }, scripts);
+assert.equal(Object.keys(meta.files).length, 28);
+console.log('PASS archives', Object.keys(meta.files).length, 'files', Object.values(meta.contents).flat().length, 'links 0');
+cpSync(join(here, 'native/archive.mjs'), join(out, 'archive.mjs'));
 const lab = join(out, 'lab');
 mkdirSync(lab);
 for (const name of ['mock-server', 'markdown-store', 'images', 'social', 'groups', 'channels', 'management',

@@ -71,7 +71,16 @@ static class Job {
             // The writer owns the sole input handle. Losing it closes the unnamed Job.
             var monitor = new Thread(() => {
                 try {
-                    while (Console.ReadLine() == "count") Console.WriteLine(Active(job));
+                    string line;
+                    while ((line = Console.ReadLine()) != null) {
+                        long request;
+                        if (!line.StartsWith("count ", StringComparison.Ordinal) ||
+                            !long.TryParse(line.Substring(6), out request)) break;
+                        long count;
+                        try { count = Active(job); }
+                        catch (IOException) { count = -1; }
+                        Console.WriteLine("{0} {1}", request, count);
+                    }
                 } catch (Exception) {}
                 Environment.Exit(2);
             });

@@ -24,12 +24,40 @@ export function windowsIPC(receive: (message: any) => void, disconnect: () => vo
     pipe.write(frame(data), error => error ? reject(error) : resolve()));
 }
 
+// Diagnostic replies may arrive after their deadline. An idle check
+// always asks for its own observation, even if a sample is in flight.
+export class JobCounts {
+  #next = 0;
+  readonly #pending = new Map<number, (value: number) => void>();
+
+  async request(write: (line: string) => void) {
+    const id = ++this.#next;
+    const count = Promise.withResolvers<number>();
+    this.#pending.set(id, count.resolve);
+    const timeout = setTimeout(() => count.resolve(-1), 1000);
+    try {
+      write('count ' + id + '\n');
+      return await count.promise;
+    } catch { return -1; }
+    finally { clearTimeout(timeout); this.#pending.delete(id); }
+  }
+
+  receive(line: string) {
+    const match = /^(\d+) (\d+|-1)$/.exec(line);
+    if (match) this.#pending.get(Number(match[1]))?.(Number(match[2]));
+  }
+
+  close() {
+    for (const resolve of this.#pending.values()) resolve(-1);
+    this.#pending.clear();
+  }
+}
+
 export class WindowsJob extends EventEmitter {
   readonly #launcher: ChildProcessWithoutNullStreams;
   readonly #server = createServer();
   #pipe?: Socket;
-  #pending?: Promise<number>;
-  #count?: (value: number) => void;
+  readonly #counts = new JobCounts();
   readonly ready: Promise<ExecutorIdentity | undefined>;
   get connected() { return Boolean(this.#pipe?.writable && this.#launcher.exitCode === null && !this.#launcher.killed); }
 
@@ -76,7 +104,7 @@ export class WindowsJob extends EventEmitter {
         const [pid, start] = line.split(' ');
         identified = true;
         leader.resolve({ pid: Number(pid), parent: child.pid!, start, group: 0, session: 0, bootId: 'job:' + randomUUID() });
-      } else this.#count?.(Number(line));
+      } else this.#counts.receive(line);
     });
     this.ready = Promise.all([hello.promise, leader.promise]).then(([pid, unit]) => {
       clearTimeout(timer);
@@ -88,7 +116,7 @@ export class WindowsJob extends EventEmitter {
       if (server.listening) server.close();
       hello.resolve(0);
       leader.resolve(undefined);
-      this.#count?.(-1);
+      this.#counts.close();
       if (this.#pipe) await drained.promise;
       this.emit('close', code);
     });
@@ -96,14 +124,7 @@ export class WindowsJob extends EventEmitter {
 
   async members() {
     if (!this.connected) return -1;
-    if (this.#count) return this.#pending!;
-    const count = Promise.withResolvers<number>();
-    this.#pending = count.promise;
-    this.#count = count.resolve;
-    const timeout = setTimeout(() => { count.resolve(-1); this.kill(); }, 1000);
-    this.#launcher.stdin.write('count\n');
-    try { return await count.promise; }
-    finally { clearTimeout(timeout); this.#count = undefined; }
+    return this.#counts.request(line => this.#launcher.stdin.write(line));
   }
 
   send(message: object, callback: (error?: Error | null) => void) {
