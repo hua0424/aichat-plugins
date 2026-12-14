@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { createServer } from 'node:http';
 import { randomUUID, createHash } from 'node:crypto';
 import { once } from 'node:events';
@@ -18,20 +19,24 @@ const MAX_TEXT = 262144;
 const sha = data => createHash('sha256').update(data).digest('hex');
 const encode = (type, payload, requestId) => JSON.stringify({ v: 2, type, requestId, payload });
 
-async function readJson(req, limit = 2 * 1024 * 1024) {
+async function readJson(req, limit = 2 * 1024 * 1024, { strictUtf8 = false } = {}) {
   let bytes = 0;
   const chunks = [];
-  for await (const chunk of req) {
+  // Keep the socket writable for the error envelope. reply() drains unread bytes.
+  const input = strictUtf8 ? req.iterator({ destroyOnReturn: false }) : req;
+  for await (const chunk of input) {
     bytes += chunk.length;
     if (bytes > limit) throw Error('request too large');
     chunks.push(chunk);
   }
-  return JSON.parse(Buffer.concat(chunks).toString());
+  const data = Buffer.concat(chunks, bytes);
+  if (strictUtf8 && !isUtf8(data)) throw Error('invalid UTF-8');
+  return JSON.parse(data.toString());
 }
 
 export async function createMock({ now = Date.now, root, port = 0, limits, streaming = false, questions = false, management, channels, onGrant } = {}) {
-  async function json(req, limit) {
-    const body = await readJson(req, limit);
+  async function json(req, limit, options) {
+    const body = await readJson(req, limit, options);
     faults.observeBody?.(req, body);
     return body;
   }

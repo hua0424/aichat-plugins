@@ -265,7 +265,8 @@ export function socialApi({ db, auth, groups, images, users, instances, sockets,
     if (upload ? !imageHeader(req) || req.headersDistinct['x-social-command']?.length !== 1 ||
         !/^[a-f0-9]{64}$/.test(req.headers['x-content-sha256']) :
       req.method !== 'POST' || req.headers['content-type'] !== 'application/json') return reply(400, 'INVALID_PROTOCOL');
-    const call = upload ? JSON.parse(Buffer.from(req.headers['x-social-command'], 'base64url')) : await json(req, 300000);
+    const call = upload ? JSON.parse(Buffer.from(req.headers['x-social-command'], 'base64url')) :
+      await json(req, undefined, { strictUtf8: true });
     if (!validCommand(call, upload)) return reply(400, 'INVALID_ARGUMENT');
     const { action, requestId, target } = call;
     attempts.push({ action, requestId, runId });

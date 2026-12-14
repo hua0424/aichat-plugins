@@ -174,7 +174,7 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
     if (req.method !== 'POST' || req.headers['content-type'] !== 'application/json' ||
         req.headersDistinct['x-aiclaw-channels']?.length !== 1 || req.headers['x-aiclaw-channels'] !== channelProtocol)
       return reply(400, 'INVALID_PROTOCOL');
-    const input = await json(req, 300000);
+    const input = await json(req, undefined, { strictUtf8: true });
     const grouped = !!groups?.link(id, input?.roomId);
     if (grouped && !groupHeader(req)) return reply(400, 'INVALID_PROTOCOL');
     const mentions = grouped && input.action === 'message' ? input.mentions : undefined;

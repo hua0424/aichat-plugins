@@ -111,7 +111,7 @@ export class Host {
   #profile?: Profile;
   #profileRead?: Promise<void>;
   #profilePoll?: AbortController;
-  #token?: string;
+  #session?: { token: string; channels: boolean };
   #connection?: Connection;
   #closed = false;
   readonly #shutdown = new AbortController();
@@ -191,7 +191,7 @@ export class Host {
   async #request(stage: Stage, path: string, { body, range, head, timeout = 8_000, upload, headers: extra }:
     { body?: object; head?: boolean; range?: string; timeout?: number; upload?: Blob; headers?: Record<string, string> } = {}) {
     const headers = new Headers(extra);
-    const token = stage === 'login' ? undefined : this.#token;
+    const token = stage === 'login' ? undefined : this.#session?.token;
     if (token) headers.set('Authorization', `Bearer ${token}`);
     if (body) headers.set('Content-Type', 'application/json');
     if (range) headers.set('Range', range);
@@ -296,7 +296,7 @@ export class Host {
   }
 
   async #connect() {
-    if (!this.#token) {
+    if (!this.#session) {
       const { aiclawId, instanceSecret } = this.#identity;
       const offer = previewOffered(this.#identity.origin, this.#identity.mockRunPreview);
       const questions = previewOffered(this.#identity.origin, this.#identity.mockQuestions);
@@ -320,7 +320,9 @@ export class Host {
         throw new ProtocolError('login', 'Invalid plugin login');
       if (this.#identity.managed && reply.capabilities.management?.protocol !== managementProtocol)
         throw new ProtocolError('login', 'Management protocol unavailable');
-      if (this.#identity.managed?.channels && reply.capabilities.channels?.protocol !== channelProtocol)
+      const channels = headers['X-AIClaw-Channels'] === channelProtocol &&
+        reply.capabilities.channels?.protocol === channelProtocol;
+      if (this.#identity.managed?.channels && !channels)
         throw new ProtocolError('login', 'Channels protocol unavailable');
       if (this.#identity.managed?.groups && reply.capabilities.groups?.protocol !== groupProtocol)
         throw new ProtocolError('login', 'Groups protocol unavailable');
@@ -330,7 +332,8 @@ export class Host {
       if (this.#identity.managed?.social && (!this.#imagesEnabled || reply.capabilities.social?.protocol !== socialProtocol ||
           !questions || reply.capabilities.questions?.protocol !== questionProtocol))
         throw new ProtocolError('login', 'Social protocol unavailable');
-      this.#token = reply.accessToken;
+      // Channel negotiation belongs to the loopback login, including tickets renewed under it.
+      this.#session = { token: reply.accessToken, channels };
       this.#maxText = Math.min(inlineLimit, reply.capabilities.maxTextBytes);
       this.#maxMarkdown = markdownCapability(this.#identity.origin, this.#identity.mockMarkdownResult,
         reply.capabilities.markdownResult);
@@ -346,7 +349,8 @@ export class Host {
     if (this.#closed) return;
     const url = new URL('/ws/plugin', this.#identity.origin);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(url, { maxPayload: 1024 * 1024, handshakeTimeout: 5000 });
+    const maxPayload = (this.#session.channels ? 2 : 1) * 1024 * 1024;
+    const ws = new WebSocket(url, { maxPayload, handshakeTimeout: 5000 });
     const connection: Connection = { ws, sending: new Set(), requests: new AbortController() };
     this.#connection = connection;
     const timer = setTimeout(() => { if (!connection.epoch) ws.terminate(); }, 5000);
@@ -356,6 +360,12 @@ export class Host {
       if (this.#connection !== connection || connection.closing) return;
       try {
         if (binary) throw new ProtocolError('ws', 'Unexpected binary frame');
+        // Even a negotiated channel must authenticate its new socket before sending large requests.
+        if (!connection.epoch && (!Buffer.isBuffer(raw) || raw.length > 1024 * 1024)) {
+          connection.closing = true;
+          ws.close(1009);
+          return;
+        }
         this.#handle(connection, JSON.parse(raw.toString()));
       } catch (error) {
         this.#fatal(error instanceof ProtocolError ? error : new ProtocolError('ws', 'Invalid WS frame'));
@@ -376,7 +386,7 @@ export class Host {
     if (error.stage === 'login' || this.#relogin)
       throw new ProtocolError(error.stage, 'Authentication rejected');
     this.#relogin = true;
-    this.#token = undefined;
+    this.#session = undefined;
   }
 
   async run() {
@@ -420,7 +430,7 @@ export class Host {
     } finally {
       this.stop();
       clearInterval(repeats);
-      this.#token = undefined;
+      this.#session = undefined;
       await Promise.all([...this.#units].map(unit => unit.close()));
       await Promise.all(this.#executions);
       if (this.#receiptDirty) this.#persist();
@@ -523,7 +533,7 @@ export class Host {
     }
     if ('event' in update && update.event.kind !== 'tool') {
       const { kind, text } = update.event;
-      const secrets = [this.#identity.instanceSecret, this.#token].filter((value): value is string => Boolean(value));
+      const secrets = [this.#identity.instanceSecret, this.#session?.token].filter((value): value is string => Boolean(value));
       const candidate = stream.textTail[kind] + text;
       const credential = /bearer\s+|sk-[a-z0-9_-]{8}|-----begin [a-z ]*private key|(?:api[_-]?key|token|password|secret)["']?\s*[:=]/i;
       if (secrets.some(secret => candidate.includes(secret)) || credential.test(candidate))
@@ -889,7 +899,7 @@ export class Host {
   #authError(error: unknown) {
     if (this.#closed) return;
     if (error instanceof ProtocolError) this.#fatal(error);
-    if (error instanceof HttpError && error.status === 401 && error.token === this.#token) {
+    if (error instanceof HttpError && error.status === 401 && error.token === this.#session?.token) {
       this.#requestAuth ??= error;
       this.#connection?.ws.terminate();
     }
