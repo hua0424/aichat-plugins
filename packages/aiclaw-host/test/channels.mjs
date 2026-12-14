@@ -64,7 +64,12 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
   const images = auth.images && imageStore({ db, root, now, faults, counters, attachmentReads });
   const groups = auth.server && groupApi({ db, auth, owner, users, instances, faults, json, changed });
   const social = auth.social && groups && images && socialApi({ db, auth, groups, images, users, instances,
-    sockets, current, request, trigger, deliveries, commands, channels, key, json, faults });
+    sockets, current, request, trigger, deliveries, commands, channels, key, json, faults, groupState });
+  function groupState(record, initiator = false) {
+    const final = record.final?.pointer.replyMessageId && previews.read(record).final;
+    if (final && !initiator) delete final.runId;
+    return { state: record.final || record.stopped ? 'DONE' : 'BUSY', ...(final && { final }) };
+  }
   function roomFor(id, roomId) {
     const room = auth.rooms.find(r => r.id === id && r.roomId === roomId);
     if (social) {
@@ -263,15 +268,13 @@ export function channelApi({ auth, owner, root, instances, sockets, deliveries, 
         if ((grouped || social) && !member(record, actor)) continue;
         const { message, channel } = record.input;
         const invalid = grouped && !record.final && !member(record, message.senderId);
-        const published = grouped && record.final?.pointer.replyMessageId && previews.read(record).final;
-        if (published && actor !== message.senderId) delete published.runId;
         messages.push({ messageId: message.messageId, generation: channel.generation, senderId: message.senderId,
           text: message.body.text,
           ...(record.final?.failureCode === 'IMAGES_UNSUPPORTED' && actor === message.senderId &&
             { failureCode: 'IMAGES_UNSUPPORTED', hint: '当前框架不支持图片，请更换框架后重试。' }),
           ...(!grouped && record.event?.type === 'IMAGE' && { image: record.event.attachment }), ...(item.body === 'RUN_BUSY' ? { unread: true, executed: false, reason: item.body } :
-            grouped ? { state: record.final || record.stopped ? 'DONE' : 'BUSY',
-              ...(published && { final: published }), ...(actor === message.senderId && !invalid && { runId: record.runId }) } :
+            grouped ? { ...groupState(record, actor === message.senderId),
+              ...(actor === message.senderId && !invalid && { runId: record.runId }) } :
             { runId: record.runId, final: record.final?.pointer, warning: item.body.warning }) });
       }
       if (social) messages.push(...social.timeline(id, roomId, channelId, actor));

@@ -26,6 +26,13 @@ export async function script(path, text, files, attempt, call, ask) {
     await run('conflict', command.image ? { ...command, image: { ...image, bytes: jpeg, mime: 'image/jpeg' } }
       : { ...command, text: 'different' });
   };
+  if (text === 'wake-text' || text === 'wake-image') {
+    await send('sent', { action: 'sendMessage', text: text.replace('wake-', 'reply-'),
+      requestId: 'req-' + attempt, target: team });
+    return;
+  }
+  if (text === 'reply-text') return { text: 'public reply' };
+  if (text === 'reply-image') return { text: '', image };
   if (text === 'chain' || text === 'image-chain' || files.length) {
     const requestId = 'send-' + attempt;
     const cmd = text === 'chain' ? { action: 'sendMessage', text, target: team, requestId } :
@@ -41,7 +48,8 @@ export async function script(path, text, files, attempt, call, ask) {
     return;
   }
   if (text === 'ask-peer' || text === 'twice-peer') {
-    return run('sent', { action: 'sendMessage', text: text.split('-')[0], requestId: 'req-' + attempt, target: team });
+    await run('sent', { action: 'sendMessage', text: text.split('-')[0], requestId: 'req-' + attempt, target: team });
+    return;
   }
   if (text === 'friends') {
     await run('find', { action: 'findPeople', query: 'bo' });

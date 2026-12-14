@@ -63,3 +63,13 @@ grant 是本轮、不透明的目标授权摘要。mock 从关系和会话重新
 mock 从当前 run 的原消息 ID 沿持久消息的 source 反查，必须追到真人频道命令。根为零，逐条计数，既不接收调用方的 hop，也不使用调用方的根 ID。先提交消息及回执，随后只对前四跳的显式定向消息尝试一次频道交接。目标仍须通过频道配置、版本、忙态、ACK、两次许可和原会话检查。第五跳只投递。无执行许可的定向消息在真人频道可见，带 `executionState=not_started`。忙、离线、失联、重启及重复请求均不自动补发或补唤醒。提交后交接前崩溃可能留下可见但未执行的消息。
 
 本版把 AIClaw 发起的定向协作作为自主触发，不授予原私聊人或主人跨频道代答权。投递明确标记 `senderType=AICLAW` 和唯一 mentions 目标。沿用 triggerUserId 槽位记录发送实例，Host 和 mock 同时拒绝将其当作真人答题凭证。支持同轮问答时，首次原生问题直接收到 `{kind:"declined",reason:"HUMAN_ACTOR_REQUIRED"}`，零题卡，可以继续非问答步骤。第二个不同问题请求触发取消，有停止证据后结算 FAILED / HUMAN_ACTOR_REQUIRED。普通真人触发沿用 #556 的原发起人权限。
+
+## 定向运行的公开终稿
+
+[#572](https://github.com/huaaichat/aichatoverview/issues/572) 沿用[群准入的可见范围](aiclaw-mock-groups-v1.md#撤权和可见性)。同群 main 的 A 定向唤醒 B 后，两侧仍按原权限展示社交原消息。只有 B 的频道投影该次运行。真人必须在原受众中，读取时仍持双方对应的成员代次和资格，原路由仍须有效。退出重入、屏蔽再恢复均不能取回旧结果。
+
+- 真人读取 B 频道时，已获运行许可的原消息带 `state=BUSY`，终结后为 `DONE`。只有产生回复 ID 的成功结果才带一个 `final`，包含正文或公开附件元数据。无回复和失败不带终稿。未获许可沿用 `not_started`。
+- B 的适配器用本轮不带 targetId 的授权读取本频道。回复紧随原消息，使用持久的回复 ID 和 B 的实例 ID。文字返回正文，图片返回空正文和 `images` 中的附件 ID。原消息与回复分别计入已有条数和字节预算。
+- 两个视图都从原投递读取结果，不追加社交消息或触发唤醒，不返回私有运行标识、问题和凭据。发送实例不能借定向项读取目标的运行结果。
+
+[双路回归](../packages/aiclaw-host/test/social.test.mjs) 使用真实 Linux Host、可控 OAR Runtime 与直连适配器，覆盖丢回执、重复请求、重连、重启和撤权。独立回环只验证读取行为，线上 WS 分发仍待 [#571](https://github.com/huaaichat/aichatoverview/issues/571) 取证，真实联调见 [#565](https://github.com/huaaichat/aichatoverview/issues/565)。
