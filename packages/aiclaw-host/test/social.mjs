@@ -34,7 +34,7 @@ export function validCommand(call, upload = false) {
 // Single writer. A receipt IS the friendship transition or message. Dispatch is
 // attempted once after commit. Neither recovery nor a lost HTTP reply can wake twice.
 export function socialApi({ db, auth, groups, images, users, instances, sockets, current, request, trigger,
-  deliveries, commands, channels, key, json, faults }) {
+  deliveries, commands, channels, key, json, faults, groupState }) {
   db.exec('CREATE TABLE IF NOT EXISTS social (id TEXT PRIMARY KEY, data TEXT NOT NULL)');
   const insert = db.prepare('INSERT INTO social VALUES (?,?)');
   const rows = new Map(db.prepare('SELECT * FROM social ORDER BY rowid').all().map(r => [r.id, JSON.parse(r.data)]));
@@ -157,10 +157,23 @@ export function socialApi({ db, auth, groups, images, users, instances, sockets,
     row.audience[id][actor] === viewer(row, id, actor);
   const project = row => ({ messageId: row.messageId, senderId: row.from, text: row.text,
     ...(row.image && { images: [row.image.attachmentId] }) });
+  // The post is shared. Its execution belongs only to the addressed instance.
+  function targetRun(row, id) {
+    if (row.targetId !== id) return;
+    const record = deliveries.get(row.deliveryId);
+    if (record?.runId && record.socialId === row.key && record.input.roomId === row.roomId &&
+        record.input.channel.channelId === row.channelId && record.input.channel.generation === row.targetGeneration &&
+        allowed(record, row.from)) return record;
+  }
   function timeline(id, roomId, channelId, actor) {
     return messages().filter(r => r.roomId === roomId && r.channelId === channelId && visible(r, id, actor))
-      .map(row => ({ ...project(row), ...(row.targetId && !deliveries.get(row.deliveryId)?.runId &&
-        { executionState: 'not_started', hint: '已发到频道，AIClaw 未读取' }) }));
+      .map(row => {
+        const message = project(row);
+        if (row.targetId && !deliveries.get(row.deliveryId)?.runId)
+          return { ...message, executionState: 'not_started', hint: '已发到频道，AIClaw 未读取' };
+        const record = targetRun(row, id);
+        return record ? { ...message, ...groupState(record) } : message;
+      });
   }
   async function download(req, res, url, reply) {
     const actor = users.get(req.headers.authorization);
@@ -175,9 +188,18 @@ export function socialApi({ db, auth, groups, images, users, instances, sockets,
     const result = [];
     const posts = messages().filter(r => r.roomId === roomId && r.channelId === channelId &&
       [r.from, r.targetId].includes(id) && validRoute(r));
+    function appendReply(record) {
+      if (record?.final?.pointer.replyMessageId) result.push({ messageId: record.final.pointer.replyMessageId,
+        senderId: id, text: record.final.text ?? '', ...(record.event?.type === 'IMAGE' &&
+          { images: [record.event.attachment.attachmentId] }) });
+    }
+    function appendPost(row) {
+      result.push(project(row));
+      appendReply(targetRun(row, id));
+    }
     let position = 0, next = 0;
     for (const item of commands.values()) {
-      while (next < posts.length && posts[next].position <= position) result.push(project(posts[next++]));
+      while (next < posts.length && posts[next].position <= position) appendPost(posts[next++]);
       position++;
       if (item.key !== key(id, roomId, channelId) || !item.record ||
           !(item.status === 202 || item.body === 'RUN_BUSY')) continue;
@@ -188,11 +210,9 @@ export function socialApi({ db, auth, groups, images, users, instances, sockets,
       if (message.kind !== 'TEXT' && message.kind !== 'IMAGES') continue;
       result.push({ messageId: message.messageId, senderId: message.senderId, text: message.body.text,
         ...(message.body.images && { images: message.body.images.map(m => m.attachmentId) }) });
-      if (record.final?.pointer.replyMessageId) result.push({ messageId: record.final.pointer.replyMessageId,
-        senderId: id, text: record.final.text ?? '', ...(record.event?.type === 'IMAGE' &&
-          { images: [record.event.attachment.attachmentId] }) });
+      appendReply(record);
     }
-    for (; next < posts.length; next++) result.push(project(posts[next]));
+    for (; next < posts.length; next++) appendPost(posts[next]);
     const recent = [];
     let budget = 960000;
     for (const message of result.reverse()) {

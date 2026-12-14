@@ -32,6 +32,97 @@ function image(w, row, actor = 'alice', id = 'first', attachmentId = row.image.a
 }
 
 for (const [path, runtime] of [['direct', 'direct'], ['oar', 'builtin']]) {
+  test(path + ' directed wake publishes one target-channel text or image final and one history reply', async t => {
+    const { w, host, client, dm, finish, ready, group, checked } = await socialExample(t, runtime);
+    const source = client('team');
+    const target = (actor = 'bob') => client('team', 'main', actor, 'second');
+    const inspect = client('dm', 'main', 'alice', 'second');
+    await inspect.configure(runtime);
+    const plan = client('team', 'plan', 'alice', 'second');
+    await plan.create(['alice']);
+    const read = async from => {
+      await finish(await from.message('inspect'));
+      return events(w, path, 'read-team-main').at(-1).messages;
+    };
+    const history = [], published = [];
+    await checked(group('carol', 'block', { id: 'first', blocked: true }));
+    for (const kind of ['text', 'image']) {
+      const gate = Promise.withResolvers();
+      const count = published.length;
+      w.mock.faults.dropSocial = 1;
+      w.mock.faults.beforeSocial = call => {
+        if (call.action === 'listRooms' && w.mock.social.messages().length > count) return gate.promise;
+      };
+      let row, record;
+      try {
+        await finish(await source.message('wake-' + kind));
+        assert.equal(w.mock.social.messages().length, count + 1);
+        row = w.mock.social.messages().at(-1);
+        record = w.mock.deliveries.get(row.deliveryId);
+        await waitFor(() => record.socialStarted, 'target start');
+        const original = { messageId: row.messageId, senderId: 'first', text: 'reply-' + kind };
+        history.push(original);
+        assert.deepEqual((await target().read()).messages, [...published, { ...original, state: 'BUSY' }]);
+      } finally {
+        gate.resolve();
+        delete w.mock.faults.beforeSocial;
+      }
+      await finish({ record });
+      const { pointer } = record.final;
+      assert.equal(pointer.state, 'COMPLETED');
+      assert.ok(pointer.replyMessageId);
+      const image = kind === 'image';
+      if (image) assert.equal(record.event.attachment.contentSha256, sha(png));
+      else assert.equal(record.final.text, 'public reply');
+      published.push({ ...history.at(-1), state: 'DONE', final: {
+        state: 'COMPLETED', roomId: 'team', terminal: true, inReplyTo: row.messageId,
+        replyMessageId: pointer.replyMessageId, replySeq: pointer.replySeq,
+        ...(image ? { attachment: record.event.attachment } : { text: 'public reply' }),
+      } });
+      history.push({ messageId: pointer.replyMessageId, senderId: 'second', text: image ? '' : 'public reply',
+        ...(image && { images: [record.event.attachment.attachmentId] }) });
+      assert.deepEqual((await target().read()).messages, published);
+      assert.deepEqual(await read(inspect), history);
+      assert.deepEqual(events(w, path, 'read-team-plan').at(-1), { messages: [] });
+      assert.deepEqual(events(w, path, 'read-dm-main').at(-1).messages.map(m => m.text), Array(count + 1).fill('inspect'));
+    }
+    assert.deepEqual(events(w, path, 'duplicate'), events(w, path, 'sent'));
+    assert.deepEqual(events(w, path, 'conflict'), Array(2).fill({ error: 'REQUEST_CONFLICT' }));
+    assert.equal(new Set(history.map(m => m.messageId)).size, 4);
+    assert.deepEqual((await plan.read()).messages, []);
+    const sourcePosts = history.filter(m => m.senderId === 'first');
+    assert.deepEqual((await source.read()).messages.slice(-2), sourcePosts);
+    assert.deepEqual((await read(dm)).filter(m => m.senderId !== 'alice'), sourcePosts);
+    const previous = w.mock.sockets.get('second');
+    w.mock.disconnect('second');
+    await ready('second', previous);
+    assert.deepEqual((await target().read()).messages, published);
+    host.child.kill('SIGKILL');
+    await host.done;
+    await w.restartMock();
+    w.launch(['serve']);
+    await ready('first');
+    await ready('second');
+    assert.equal(w.mock.counters.replies, 2);
+    assert.deepEqual((await target().read()).messages, published);
+    assert.deepEqual(await read(inspect), history);
+    assert.equal(w.events(path, 'prompt').filter(e => e.text.startsWith('reply-')).length, 2);
+
+    await checked(group('carol', 'block', { id: 'first', blocked: false }));
+    assert.deepEqual((await target('carol').read()).messages, []);
+    await checked(group('bob', 'leave', { roomId: 'team' }));
+    assert.equal((await target().call('read')).status, 404);
+    await checked(group('alice', 'inviteUser', { roomId: 'team', user: 'bob' }));
+    await checked(group('bob', 'join', { roomId: 'team' }));
+    assert.deepEqual((await target().read()).messages, []);
+    assert.deepEqual((await target('alice').read()).messages, published);
+    for (const blocked of [true, false]) {
+      await checked(group('server', 'blockUser', { id: 'second', user: 'first', blocked }));
+      assert.deepEqual((await target('alice').read()).messages, []);
+      assert.deepEqual(await read(inspect), []);
+    }
+  });
+
   test(path + ' durable text and image chains: only four wakes, no duplicate across response loss and restart', async t => {
     const { w, host, chain, client, ready } = await socialExample(t, runtime);
     for (const text of ['chain', 'image-chain']) {
@@ -51,6 +142,8 @@ for (const [path, runtime] of [['direct', 'direct'], ['oar', 'builtin']]) {
       }
       const timeline = await client('team', 'main', 'bob', 'second').read();
       assert.equal(timeline.messages.at(-1).executionState, 'not_started');
+      assert.equal(timeline.messages.at(-1).state, undefined);
+      assert.ok(timeline.messages.every(m => !m.final && !m.runId));
       assert.deepEqual(timeline.messages.slice(-5).map(m => m.messageId), rows.map(r => r.messageId));
       assert.equal(w.mock.social.attempts.filter(a => a.action === (text === 'chain' ? 'sendMessage' : 'sendImage')).length, 11);
       console.log(path, text, stats.map(r => r.wakes), 'attempts 11 sends', rows.length);
@@ -75,7 +168,8 @@ for (const [path, runtime] of [['direct', 'direct'], ['oar', 'builtin']]) {
   });
 
   test(path + ' questions without a human decline once, permit work, then cancel and fail on a second request', async t => {
-    const { w, dm, finish } = await socialExample(t, runtime);
+    const { w, dm, finish, client } = await socialExample(t, runtime);
+    const second = client('team', 'main', 'bob', 'second');
     for (const text of ['ask', 'twice']) {
       await finish(await dm.message(text + '-peer'));
       const row = w.mock.social.messages().at(-1);
@@ -84,6 +178,8 @@ for (const [path, runtime] of [['direct', 'direct'], ['oar', 'builtin']]) {
       const failure = text === 'twice';
       assert.equal(record.final.pointer.state, failure ? 'FAILED' : 'NO_REPLY');
       assert.equal(record.final.failureCode, failure ? 'HUMAN_ACTOR_REQUIRED' : undefined);
+      assert.deepEqual((await second.read()).messages.at(-1),
+        { messageId: row.messageId, senderId: 'first', text, state: 'DONE' });
       assert.deepEqual(local(w, record).interactions ?? {}, {});
       assert.deepEqual(w.events(path, 'refusal').at(-1).response, { kind: 'declined', reason: 'HUMAN_ACTOR_REQUIRED' });
       assert.deepEqual(events(w, path, 'continued').at(-1), { requests: [] });
@@ -92,6 +188,8 @@ for (const [path, runtime] of [['direct', 'direct'], ['oar', 'builtin']]) {
         assert.equal((await questions(w.mock.origin, record.runId, reader)).status, 404);
       }
     }
+    await finish(await second.message('inspect'));
+    assert.deepEqual(events(w, path, 'read-team-main').at(-1).messages.map(m => m.text), ['ask', 'twice', 'inspect']);
     assert.equal(w.events(path, 'cancel').length, 1);
     assert.equal(w.mock.counters.replies, 0);
   });

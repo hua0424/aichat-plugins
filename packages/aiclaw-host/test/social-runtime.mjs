@@ -30,7 +30,9 @@ export const runtime = defineRuntime({
         });
         return kernel.control({ kind: 'prompt', input, ...opts }, () => {
           setImmediate(async () => {
-            await script('oar', input, opts.images, opts.inputId, calls.get(kernel.sessionId), ask);
+            const reply = await script('oar', input, opts.images, opts.inputId, calls.get(kernel.sessionId), ask);
+            if (reply?.image) kernel.frame({ type: 'aiclaw/output-image.v1', native: reply.image, events: [] }, at);
+            else if (reply) kernel.frame({ type: 'text', native: {}, events: [{ kind: 'text_delta', text: reply.text }] }, at);
             kernel.frame({ type: 'end', native: {}, events: [{ kind: 'turn_ended', inputId: opts.inputId,
               outcome: { kind: aborted ? 'aborted' : 'completed' } }] }, at);
           });
