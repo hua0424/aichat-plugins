@@ -1,4 +1,4 @@
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { jpeg, png } from './image-script.mjs';
@@ -10,6 +10,8 @@ export async function script(path, text, files, attempt, call, ask) {
   log(path, 'prompt', { text, attempt, image: files.length === 1 && png.equals(readFileSync(files[0].path)),
     env: Object.keys(process.env), available: !!call });
   if (!call) return;
+  const envelope = join(process.env.HOME, 'envelope.json');
+  if (existsSync(envelope) && text !== 'send-envelope' && text !== 'hold-envelope') return;
   const rooms = await call({ action: 'listRooms' });
   log(path, 'rooms', rooms);
   const team = rooms.rooms?.find(t => t.targetId);
@@ -26,6 +28,16 @@ export async function script(path, text, files, attempt, call, ask) {
     await run('conflict', command.image ? { ...command, image: { ...image, bytes: jpeg, mime: 'image/jpeg' } }
       : { ...command, text: 'different' });
   };
+  if (text === 'hold-envelope') {
+    while (existsSync(envelope)) await delay(20);
+    return;
+  }
+  if (text === 'send-envelope') {
+    const body = JSON.parse(readFileSync(envelope, 'utf8'));
+    for (const [label, target] of [['post', here], ['wake', team]])
+      await run(label, { action: 'sendMessage', text: body, requestId: label + '-' + attempt, target });
+    return;
+  }
   if (text === 'wake-text' || text === 'wake-image') {
     await send('sent', { action: 'sendMessage', text: text.replace('wake-', 'reply-'),
       requestId: 'req-' + attempt, target: team });
