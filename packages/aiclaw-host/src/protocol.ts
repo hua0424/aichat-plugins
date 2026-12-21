@@ -97,7 +97,7 @@ export function trigger(value: unknown, imagesEnabled = false, socialEnabled = f
 
 export type Result =
   | { state: 'COMPLETED'; result: { kind: 'TEXT'; body: { text: string } } }
-  | { state: 'FAILED'; failureCode: string }
+  | { state: 'FAILED'; failureCode: string; failureSummary?: string }
   | { state: 'NO_REPLY' | 'CANCELLED' };
 
 export type ImageResult = { state: 'COMPLETED'; result: {

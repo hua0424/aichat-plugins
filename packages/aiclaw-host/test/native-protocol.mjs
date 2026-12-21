@@ -1,9 +1,10 @@
 // Copied to a private PATH as "codex" or "opencode". Only stdin/stdout, no tools or providers.
-import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
-const root = process.env.HOME;
+const textMode = existsSync(join(process.env.PATH, 'text-only'));
+const root = textMode ? process.env.PATH : process.env.HOME;
 if (process.env.PATH !== root) throw Error('Expected private fixture PATH');
 const codex = basename(process.argv[1]) === 'codex';
 const args = process.argv.slice(2);
@@ -19,11 +20,18 @@ if (args.includes('--help')) {
 }
 if (args.includes('--version')) {
   audit('version', { clean });
-  console.log(codex ? 'codex-cli ' + version : '1.18.30');
+  console.log(codex ? 'codex-cli ' + version : textMode ? '1.19.6' : '1.18.30');
   process.exit(0);
 }
 if (args[0] !== (codex ? 'app-server' : 'acp')) process.exit(2);
-audit('start', { clean, cwd: process.cwd() === root, full: args.includes('sandbox_mode="danger-full-access"'),
+const policy = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? '{}');
+const login = join(process.env.HOME, '.local/share/opencode/auth.json');
+const nativeLogin = textMode && existsSync(login) && !policy.provider &&
+  !JSON.stringify(process.env).includes(JSON.parse(readFileSync(login))['opencode-go'].key);
+audit('start', { clean, nativeLogin, textOnly: textMode && process.env.HOME !== root &&
+  process.env.OPENCODE_DISABLE_PROJECT_CONFIG === '1' && policy.permission['*'] === 'deny' &&
+  policy.agent.build.permission['*'] === 'deny' && policy.agent.title.disable && policy.agent.summary.disable,
+  cwd: process.cwd() === root, full: args.includes('sandbox_mode="danger-full-access"'),
   questions: args.includes('features.default_mode_request_user_input=true') });
 
 const send = data => console.log(JSON.stringify({ jsonrpc: '2.0', ...data }));
@@ -125,9 +133,21 @@ function acp({ id, method, params, result }) {
     return reply({ configOptions: [{ id: 'model', name: 'Model', type: 'select',
       currentValue: params.value, options: [{ value: params.value, name: 'Fixture' }] }] });
   }
+  if (textMode && method === 'session/cancel') {
+    audit('interrupt', { matched: params.sessionId === sessionId });
+    return send({ id: prompt.id, result: { stopReason: 'cancelled' } });
+  }
   if (method === 'session/prompt') {
     prompt = { id, text: params.prompt[0].text };
     audit('prompt', { thread: params.sessionId === sessionId });
+    if (textMode) {
+      send({ method: 'session/update', params: { sessionId, update: {
+        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'final answer' } } } });
+      if (prompt.text === 'hold') return;
+      if (prompt.text === 'lost') return process.stdout.write('', () => process.exit(7));
+      if (prompt.text === 'unrecognized') return send({ id, error: { code: -32999, message: 'unexpected' } });
+      return reply({ stopReason: prompt.text });
+    }
     return send({ id: 800, method: 'session/request_permission', params: { sessionId,
       toolCall: { toolCallId: 'fixture' }, options: [
         { kind: 'allow_once', name: 'Once', optionId: 'once' },

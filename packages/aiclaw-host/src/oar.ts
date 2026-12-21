@@ -1,11 +1,12 @@
 import { appRequestKind, userQuestionOf, createRuntimeRegistry, defaultRuntimes, promptAndWait } from '@botiverse/oar';
 import type { Runtime, Event, AvailableInstallation } from '@botiverse/oar';
-import type { Social, Capability, Config, End, OutputImage, HostAdapter, PublicEventBody, Question, QuestionMode } from '@aiclaw/host-adapter-sdk';
+import type { Social, Capability, End, OutputImage, PublicEventBody, Question, QuestionMode } from '@aiclaw/host-adapter-sdk';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { validOutput } from './images.js';
-import { runKey } from './execution.js';
+import { openCodeEnd, openCodeEnvironment } from './opencode.js';
+import { endRef, runKey, type LocalConfig, type LocalAdapter } from './execution.js';
 import { previewLimits } from './run-preview.js';
 
 export const oarVersion = '0.147.0';
@@ -22,7 +23,7 @@ function codexEnd(type: string, native: unknown, thread: string, span: string) {
 
 export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runtime, QuestionMode>(),
   questionsEnabled = false, imagesEnabled = false,
-  bridges = new Map<Runtime, (sessionId: string, call: Social) => () => void>()): HostAdapter {
+  bridges = new Map<Runtime, (sessionId: string, call: Social) => () => void>()): LocalAdapter {
   const registry = createRuntimeRegistry([...defaultRuntimes.list(), ...extra]);
   const frameworks = ['codex', 'opencode', ...extra.map(runtime => runtime.id)].map(id => {
     const runtime = registry.require(id);
@@ -35,11 +36,16 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
     return { id, capabilities, questionMode };
   });
 
-  async function inspect(config: Config) {
+  async function inspect(config: LocalConfig) {
     const runtime = registry.require(config.address.frameworkId);
-    const installation = await runtime.installation?.({ timeoutMs: 4_000 });
+    const installation = await runtime.installation?.({ timeoutMs: runtime.id === 'opencode' && !Object.hasOwn(config, 'permission') ? 15_000 : 4_000 });
     if (installation?.kind !== 'available') throw new Error('OAR installation unavailable');
-    if (runtime.id === 'opencode') throw new Error('OpenCode full access has not been verified');
+    if (runtime.id === 'opencode' && Object.hasOwn(config, 'permission'))
+      throw new Error('OpenCode full access has not been verified');
+    if (runtime.id === 'opencode' && (extra.length || config.address.adapterId !== 'aiclaw.oar' ||
+        installation.via !== 'executable' || installation.version !== '1.19.6' || config.persona))
+      throw new Error('Unsupported OpenCode text configuration');
+    const env = runtime.id === 'opencode' ? openCodeEnvironment(config.model) : undefined;
     const declaration = runtime.sessionCapabilities?.(installation);
     if (config.persona && (declaration?.refusedSessionOptions?.systemPrompt ||
         runtime.resumedSessionOptions?.systemPrompt?.provided !== 'immediate')) {
@@ -59,10 +65,10 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
     const framework = frameworks.find(item => item.id === runtime.id)!;
     const questionMode = framework.questionMode === 'same_run' && declaration?.refusedSessionOptions?.userQuestions
       ? 'unverified' : framework.questionMode;
-    return { runtime, installation: resolved, ready: {
+    return { runtime, env, installation: resolved, ready: {
       questionMode,
       ok: true as const, nativeVersion, installationId,
-      capabilities: framework.capabilities.filter(cap => (cap !== 'images' || declaration?.images === true) &&
+      capabilities: runtime.id === 'opencode' ? ['resume' as const] : framework.capabilities.filter(cap => (cap !== 'images' || declaration?.images === true) &&
         (cap !== 'questions' || questionMode === 'same_run')),
     } };
   }
@@ -74,12 +80,12 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
       catch { return { ok: false, reason: 'OAR configuration or installation unavailable' }; }
     },
     async open(config, probe, target) {
-      const { runtime, installation, ready } = await inspect(config);
+      const { runtime, installation, ready, env } = await inspect(config);
       if (ready.installationId !== probe.installationId || ready.nativeVersion !== probe.nativeVersion)
         throw new Error('OAR installation changed');
       const selected = runtime.execution === 'process' ? runtime.withPlacement('isolated') : runtime;
       const session = await selected.session(installation, {
-        cwd: config.cwd, model: config.model,
+        cwd: config.cwd, model: config.model, ...(env ? { env } : {}),
         ...(questionsEnabled && ready.questionMode === 'same_run' ? { userQuestions: 'host' as const } : {}),
         ...(config.persona ? { systemPrompt: config.persona } : {}),
         ...(target.kind === 'resume' ? { resume: target.nativeRef } : {}),
@@ -87,6 +93,10 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
       if (session.placement !== 'isolated' && !(extra.includes(runtime) && session.placement === 'in_process')) {
         await session.dispose();
         throw new Error('Unverified OAR placement');
+      }
+      if (env && session.model().value !== config.model) {
+        await session.dispose();
+        throw Error('OpenCode model mismatch');
       }
       const questionMode = ready.questionMode === 'same_run' && (!questionsEnabled || typeof session.answerQuestion !== 'function')
         ? 'unverified' : ready.questionMode;
@@ -140,6 +150,7 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
         capabilities: ready.capabilities.filter(cap => (cap !== 'images' || session.capabilities.images === true) &&
           (cap !== 'questions' || questionMode === 'same_run')),
         async run(key, input, emit, social): Promise<End> {
+          if (env && (input.images.length || input.text.trimStart().startsWith('/'))) return { kind: 'failed', evidence: { ref: endRef(key) } };
           const unbind = social && bridges.get(runtime)?.(session.id, social);
           const ended: Extract<Event, { kind: 'turn_ended' }>[] = [];
           let requiresNewMessage = false;
@@ -278,6 +289,7 @@ export function oarAdapter(extra: readonly Runtime[] = [], modes = new Map<Runti
             }
             const outcome = await promptAndWait(session, input.text, options);
             if (outcome.kind !== 'ended') return { kind: 'unknown' };
+            if (env) return openCodeEnd(session, key, promptId, outcome, ended, run.cancelled);
             const observed = ended.find(event => event.seq > outcome.result.seq &&
               (event.inputId === key.attempt || event.inputIds?.includes(key.attempt) ||
                 (event.inputId === undefined && event.inputIds === undefined)));

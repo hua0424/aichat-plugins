@@ -70,6 +70,10 @@ export function resolveAgent(settings: Settings, session?: SessionLock, requeste
     ? { adapterId: agent.adapterId, frameworkId: agent.frameworkId }
     : Object.hasOwn(settings.agentDefaults ?? {}, agent.frameworkId) ? settings.agentDefaults?.[agent.frameworkId] : undefined);
   if (!address || (!session && address.frameworkId !== agent.frameworkId)) throw Error('Adapter selection required');
+  // A locked text session cannot supply a missing opt-in or mask a changed grant.
+  if (session && session.config.permission === undefined &&
+      (agent.adapterId !== 'aiclaw.oar' || agent.frameworkId !== 'opencode' || Object.hasOwn(agent, 'permission')))
+    throw Error('Locked OpenCode configuration changed');
   settings.aiclawV2.agent = session ? { ...session.config, ...address } : agent;
   return { address, choice };
 }

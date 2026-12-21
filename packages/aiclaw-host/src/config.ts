@@ -1,7 +1,7 @@
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import type { Address, Config, Ready } from '@aiclaw/host-adapter-sdk';
-import type { AdapterSource, PackagePin } from './execution.js';
+import type { Address, Ready } from '@aiclaw/host-adapter-sdk';
+import type { AdapterSource, LocalConfig, PackagePin } from './execution.js';
 import { managed } from './managed.js';
 import { saveBytes } from './storage.js';
 import type { Catalog, Choice, Policy } from './resources.js';
@@ -16,7 +16,7 @@ interface InstanceSettings {
   mockRunPreview?: boolean;
   mockQuestions?: boolean;
   mockRunCancel?: boolean;
-  agent: Omit<Config, 'address' | 'persona'> & { frameworkId: string; adapterId?: string };
+  agent: Omit<LocalConfig, 'address' | 'persona'> & { frameworkId: string; adapterId?: string };
   oarRuntimes?: string[];
 }
 interface LocalSettings {
@@ -62,12 +62,16 @@ export function sources(settings: Settings, from: string): AdapterSource[] {
 export async function candidate(settings: Settings, from: string, address: Address, persona?: string) {
   const { cwd, model, permission } = settings.aiclawV2.agent;
   const source = sources(settings, from).find(item => item.pin.id === address.adapterId);
-  if (!source || !id.test(address.frameworkId) || permission !== 'full' ||
+  const { agent, managed: managedInstance } = settings.aiclawV2;
+  const textOnly = !managedInstance && !Object.hasOwn(agent, 'permission') &&
+    agent.adapterId === 'aiclaw.oar' && agent.frameworkId === 'opencode' &&
+    address.adapterId === agent.adapterId && address.frameworkId === agent.frameworkId && !source?.runtimes;
+  if (!source || !id.test(address.frameworkId) || (!textOnly && permission !== 'full') ||
       typeof model !== 'string' || !model || !isAbsolute(cwd)) throw Error('Invalid local agent configuration');
   const canonical = realpathSync(cwd);
   if (!statSync(canonical).isDirectory()) throw Error('Invalid working directory');
-  const config: Config = { address, cwd: canonical, model, permission, ...(persona ? { persona } : {}) };
-  const probe = await managed({ type: 'probe', source, config }, 5_000);
+  const config: LocalConfig = { address, cwd: canonical, model, ...(textOnly ? {} : { permission }), ...(persona ? { persona } : {}) };
+  const probe = await managed({ type: 'probe', source, config }, textOnly ? 20_000 : 5_000);
   if (probe?.type !== 'probe') throw Error('Adapter probe failed');
   return { config, source, ready: probe.ready };
 }
@@ -127,7 +131,7 @@ export function saveDefault(path: string, address: Address) {
 export interface SessionLock {
   choice?: Choice;
   packageName?: string;
-  config: Config;
+  config: LocalConfig;
   ready: Ready;
   version: string;
   generation: string;

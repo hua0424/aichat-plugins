@@ -177,28 +177,33 @@ test('private TEXT: wrong epoch or identity ignored, lost ACK and NOT_FOUND neve
   v.assertExecution(counts(), null, 0);
 });
 
-test('private TEXT: no negotiated extensions, over-limit output stays whole locally and unconfirmed', async t => {
+test('private TEXT: no negotiated extensions, over-limit output stays local and FAILED retries after lost ACK', async t => {
   const r = await replay(t);
   const { first, wire, mock, w, entry, counts } = r;
   const trigger = v.trigger(first.epoch, 'preview-long');
+  mock.faults.dropResult = 1;
   writeFileSync(join(w.root, 'release-long'), '');
   const record = mock.replayTrigger(trigger.payload);
-  await waitFor(() => entry()?.outbox?.status === 'rejected', 'unsupported Markdown result');
-  assert.equal(entry().outbox.reason, 'RESULT_ATTACHMENT_UNSUPPORTED');
+  await waitFor(() => entry()?.outbox?.status === 'confirmed', 'confirmed failure');
+  const failed = { state: 'FAILED', failureCode: 'RESULT_TEXT_TOO_LARGE', failureSummary: '回复过长，原稿已保留在本机。请缩短请求。' };
+  const digest = sha('FAILED\nRESULT_TEXT_TOO_LARGE');
+  assert.deepEqual(entry().outbox, { payload: failed, digest, status: 'confirmed' });
   const full = '你好🚀\n接着 最后✅' + '猫'.repeat(87371) + '🍵\n';
   assert.equal(Buffer.byteLength(full), 262145);
-  assert.deepEqual(entry().outbox.markdown, { byteSize: 262145, contentSha256: sha(full) });
+  assert.deepEqual(entry().retainedMarkdownFile, { byteSize: 262145, contentSha256: sha(full) });
   const dir = dirname(w.ledgerPath(actor));
   const files = readdirSync(dir).filter(name => name.endsWith('.md'));
-  assert.equal(files.length, 1);
+  assert.deepEqual(files, ['retained-' + sha(JSON.stringify([deliveryId, runId])) + '.md']);
   assert.ok(readFileSync(join(dir, files[0]), 'utf8') === full);
-  assert.equal(record.final, undefined);
+  assert.equal(record.final.digest, digest);
   assert.equal(mock.store.attempts.length, 0);
-  assert.deepEqual(await mock.query(actor, 'run.query', { runId }), v.snapshot('rpc', 'UNKNOWN_AFTER_RESTART').payload);
+  const snapshot = { runId, ...failed, terminal: true };
+  assert.deepEqual(await mock.query(actor, 'run.query', { runId }), snapshot);
   const ack = requestId(wire, 'aiclaw.received');
   const rpc = requestId(wire, 'run.query');
   verifyFrames(wire, first, [['down', trigger], ['up', v.ack(ack, first.epoch)], ['down', v.receipt(ack, true)],
-    ['down', v.query(rpc)], ['up', v.snapshot(rpc, 'UNKNOWN_AFTER_RESTART')]], true);
-  verifyHttp(r, [first], 0);
-  v.assertExecution(counts(), 'preview-long', 0);
+    ['down', v.query(rpc)], ['up', { v: 2, type: 'run.snapshot', requestId: rpc, payload: snapshot }]], true);
+  const body = { connectionEpoch: first.epoch, ...failed };
+  assert.deepEqual(verifyHttp(r, [first], 2), [body, body]);
+  v.assertExecution(counts(), 'preview-long', 2, 0);
 });

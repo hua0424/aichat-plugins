@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
@@ -285,23 +285,66 @@ test('running OAR attempt survives WS replacement without new open or prompt', a
   assert.equal(w.mock.counters.replies, 1);
 });
 
+test('negotiated TEXT limit fails only above the normalized UTF-8 boundary and releases the room', async t => {
+  const w = await world(t);
+  const { mock } = w;
+  mock.faults.capability = undefined;
+  mock.faults.observeReply = (req, status, data) => {
+    if (req.url === '/api/v2/plugin/session') data.capabilities.maxTextBytes = 4;
+  };
+  const settings = { aiclawV2: w.base({ adapterId: 'aiclaw.oar', frameworkId: 'fixture', model: 'fixture' }) };
+  settings.aiclawV2.oarRuntimes = [fixtureRuntime(w.root)];
+  w.config(w.configPath, settings);
+  const host = w.start();
+  await host.ready();
+  const send = async (deliveryId, text) => {
+    writeFileSync(join(w.root, 'result.json'), JSON.stringify(text));
+    mock.trigger({ deliveryId, roomId: 'limit', text: 'scripted-result' });
+    return w.waitDelivery(deliveryId, entry => entry.outbox?.status === 'confirmed');
+  };
+  const over = await send('over', '猫x\r\n');
+  const failed = { state: 'FAILED', failureCode: 'RESULT_TEXT_TOO_LARGE', failureSummary: '回复过长，原稿已保留在本机。请缩短请求。' };
+  assert.equal(over.retainedMarkdown, '猫x\n');
+  assert.equal(over.phase, 'settled');
+  assert.deepEqual(over.outbox, { payload: failed, digest: sha('FAILED\nRESULT_TEXT_TOO_LARGE'), status: 'confirmed' });
+  assert.deepEqual(mock.resultAttempts.map(item => item.payload), [failed]);
+  assert.equal(mock.counters.replies, 0);
+  const exact = await send('exact', '猫\r\n');
+  assert.deepEqual(exact.outbox.payload, { state: 'COMPLETED', result: { kind: 'TEXT', body: { text: '猫\n' } } });
+  host.child.kill('SIGTERM');
+  await host.done;
+  await w.start().ready();
+  assert.equal(w.ledger().deliveries['#over'].retainedMarkdown, '猫x\n');
+  assert.deepEqual(await mock.query('a', 'run.query', { runId: over.runId }), { runId: over.runId, ...failed, terminal: true });
+  assert.equal(mock.store.attempts.length, 0);
+  assert.equal(mock.counters.replies, 1);
+});
+
 test('INLINE enforces canonical UTF-8 byte size and retains a longer Markdown result', async t => {
   const w = await world(t);
   const settings = { aiclawV2: w.base({ adapterId: 'aiclaw.oar', frameworkId: 'fixture', model: 'fixture' }) };
   settings.aiclawV2.oarRuntimes = [fixtureRuntime(w.root)];
   w.config(w.configPath, settings);
-  await w.start().ready();
+  const host = w.start();
+  await host.ready();
   // Keep the input itself below the wire limit. The fixture expands one specific input.
   w.mock.trigger({ deliveryId: 'inline-max', roomId: 'limit', text: 'inline-max' });
   const exact = await w.waitDelivery('inline-max', entry => entry.outbox?.status === 'confirmed');
   assert.equal(Buffer.byteLength(exact.outbox.payload.result.body.text), 262144);
   assert.ok(exact.outbox.payload.result.body.text.endsWith('\n'));
   w.mock.trigger({ deliveryId: 'inline-over', roomId: 'limit', text: 'inline-over' });
-  const over = await w.waitDelivery('inline-over', entry => entry.outbox?.status === 'rejected');
+  const over = await w.waitDelivery('inline-over', entry => entry.outbox?.status === 'confirmed');
   const root = dirname(w.ledgerPath());
-  const file = readdirSync(root).find(name => name.endsWith('.md'));
-  assert.equal(readFileSync(join(root, file)).length, 262145);
-  assert.equal(over.outbox.reason, 'RESULT_ATTACHMENT_UNSUPPORTED');
+  const file = 'retained-' + sha(JSON.stringify(['inline-over', over.runId])) + '.md';
+  assert.deepEqual(readdirSync(root).filter(name => /^(retained|result)-/.test(name)), [file]);
+  const bytes = readFileSync(join(root, file));
+  assert.equal(bytes.length, 262145);
+  assert.equal(over.outbox.payload.failureCode, 'RESULT_TEXT_TOO_LARGE');
+  host.child.kill('SIGTERM');
+  await host.done;
+  await w.start().ready();
+  assert.deepEqual(readFileSync(join(root, file)), bytes);
+  if (process.platform !== 'win32') assert.equal(statSync(join(root, file)).mode & 0o777, 0o400);
   assert.equal(w.mock.store.attempts.length, 0);
   assert.equal(w.mock.counters.replies, 1);
   assert.deepEqual(w.events('oar', 'open').map(item => item.target), ['create', 'resume']);

@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Social, SocialResult, AdapterSession, End, HostAdapter, RunKey } from '@aiclaw/host-adapter-sdk';
 
-import { endRef, reusableEcho, runKey, sessionIdentity, type AdapterSource, type Command } from './execution.js';
+import { endRef, reusableEcho, runKey, sessionIdentity, type AdapterSource, type Command, type LocalAdapter } from './execution.js';
 import { validOutput } from './images.js';
 import { questionControl } from './question-control.js';
 import type { QuestionCommand } from './questions.js';
@@ -31,7 +31,7 @@ function resolvePackage(source: AdapterSource) {
   throw Error('Missing adapter package');
 }
 
-async function load(source: AdapterSource, questions = false, images = false): Promise<{ adapter: HostAdapter; from: string }> {
+async function load(source: AdapterSource, questions = false, images = false): Promise<{ adapter: LocalAdapter; from: string }> {
   if (source.pin.id === 'aiclaw.oar') {
     const { oarAdapter } = await import('./oar.js');
     const modules = await Promise.all((source.runtimes ?? []).map(url => import(url)));
@@ -123,6 +123,8 @@ if (!pipe) {
 
 async function execute(command: Command) {
   const { config, source } = command;
+  if (config.permission !== 'full' && (Object.hasOwn(config, 'permission') || source.pin.id !== 'aiclaw.oar' ||
+      config.address.frameworkId !== 'opencode' || source.runtimes)) throw Error('Missing grant');
   let session = idle?.session;
   if (!session) {
     const { adapter, from } = await load(source, command.type === 'go' && command.questions,
