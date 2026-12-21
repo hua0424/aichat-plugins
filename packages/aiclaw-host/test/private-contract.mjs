@@ -40,10 +40,10 @@ const pointer = { runId, state: 'COMPLETED', roomId: 'r_direct', inReplyTo: 'm_q
 const digest = '135bc2a38e3ca0926c4ece69adc811886fd975383f6369cc2c13a24f096302b1';
 
 // Business observations independent of sockets and fixture implementation.
-export function assertExecution({ grants, go, prompts, posts, replies }, input, expectedPosts) {
+export function assertExecution({ grants, go, prompts, posts, replies }, input, expectedPosts, expectedReplies = expectedPosts ? 1 : 0) {
   const count = input ? 1 : 0;
   assert.deepEqual([grants, go.length, prompts.length, posts, replies],
-    [count, count, count, expectedPosts, expectedPosts ? 1 : 0]);
+    [count, count, count, expectedPosts, expectedReplies]);
   if (count) {
     assert.equal(go[0].key.runId, runId);
     assert.deepEqual(prompts[0].key, go[0].key);

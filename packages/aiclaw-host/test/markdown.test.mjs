@@ -34,8 +34,8 @@ async function setup(t, adapter, limits) {
   return w;
 }
 
-function localFile(w, record) {
-  return join(dirname(w.ledgerPath()), 'result-' + sha(JSON.stringify([record.input.deliveryId, record.runId])) + '.md');
+function localFile(w, record, prefix = 'result') {
+  return join(dirname(w.ledgerPath()), prefix + '-' + sha(JSON.stringify([record.input.deliveryId, record.runId])) + '.md');
 }
 
 function get(mock, event, token = mock.store.reader(event.roomId), options = {}) {
@@ -151,14 +151,16 @@ for (const adapter of ['echo', 'oar']) {
       const host = w.start();
       await host.ready();
       const record = w.result('disabled-' + i);
-      const entry = await w.waitDelivery(record.input.deliveryId, rejected);
-      assert.equal(entry.outbox.reason, 'RESULT_ATTACHMENT_UNSUPPORTED');
-      assert.deepEqual(readFileSync(localFile(w, record)), bytes);
-      assert.equal((await w.mock.query('a', 'run.query', { runId: record.runId })).terminal, false);
+      const entry = await w.waitDelivery(record.input.deliveryId, confirmed);
+      assert.equal(entry.outbox.payload.failureCode, 'RESULT_TEXT_TOO_LARGE');
+      assert.deepEqual(readFileSync(localFile(w, record, 'retained')), bytes);
+      assert.equal(existsSync(localFile(w, record)), false);
+      assert.deepEqual(await w.mock.query('a', 'run.query', { runId: record.runId }),
+        { runId: record.runId, ...entry.outbox.payload, terminal: true });
       host.child.kill('SIGTERM');
       await host.done;
     }
-    assert.deepEqual(w.counts(), [4, 0, 0, 0]);
+    assert.deepEqual(w.counts(), [4, 0, 4, 0]);
   });
 
   test(adapter + ' interrupted PUT, lost upload and parallel-snapshot with lost POST', async t => {

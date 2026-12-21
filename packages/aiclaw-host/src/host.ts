@@ -49,6 +49,7 @@ interface Delivery extends QuestionLedger {
   persona?: string;
   outbox?: Outbox;
   retainedMarkdown?: string;
+  retainedMarkdownFile?: ResultFile;
 }
 const revocable = (delivery: Delivery) => !!delivery.triggerDigest;
 
@@ -68,6 +69,11 @@ interface Connection {
   closing?: boolean;
   authFailed?: boolean;
   recovery?: Iterator<Delivery>;
+}
+interface ReceiptChain {
+  connection: Connection;
+  epoch: string;
+  expired: string[];
 }
 interface LivePreview {
   seq: number;
@@ -90,6 +96,8 @@ const keyOf = (id: string) => '#' + id;
 const profileBudget = 5_000;
 const pendingLimit = 1024;
 const recoveryLimit = 64;
+const textTooLarge = { state: 'FAILED', failureCode: 'RESULT_TEXT_TOO_LARGE',
+  failureSummary: '回复过长，原稿已保留在本机。请缩短请求。' } as const;
 
 export async function parseJson(response: Response, stage: Stage) {
   if (!response.body) throw new ProtocolError(stage, 'Missing JSON response');
@@ -116,7 +124,7 @@ export class Host {
   #closed = false;
   readonly #shutdown = new AbortController();
   #failure?: ProtocolError;
-  #acks = new Map<string, { delivery: Delivery; expires: number; retries: number; recovery: boolean }>();
+  #acks = new Map<string, { delivery: Delivery; expires: number; retries: number; recovery: boolean; chain?: ReceiptChain }>();
   #receiptDirty = false;
   #requestAuth?: HttpError;
   #authFailures = 0;
@@ -449,13 +457,19 @@ export class Host {
       !connection.closing && connection.ws.readyState === WebSocket.OPEN;
   }
 
-  #receiptRequest(connection: Connection, delivery: Delivery, receiptOnly: boolean, retries = 0, recovery = false) {
+  #receiptRequest(connection: Connection, delivery: Delivery, receiptOnly: boolean, retries = 0, recovery = false,
+    chain?: ReceiptChain) {
     if (this.#acks.size >= pendingLimit) return;
+    if (!this.#identity.managed) {
+      if (!this.#isReady(connection) || delivery.revoked) return;
+      chain ??= { connection, epoch: connection.epoch!, expired: [] };
+    }
     const id = randomUUID();
-    this.#acks.set(id, { delivery, expires: performance.now() + 800 * (retries + 1), retries, recovery });
+    const expires = performance.now() + 800 * (retries + 1);
     const { deliveryId, connectionEpoch } = delivery.input;
     this.#send(connection, receiptOnly ? 'aiclaw.receipt.query' : 'aiclaw.received',
       { deliveryId, ...(!receiptOnly && { connectionEpoch }), triggerDigest: delivery.triggerDigest }, id);
+    this.#acks.set(id, { delivery, expires, retries, recovery, chain });
   }
 
   #recoverReceipts(connection: Connection) {
@@ -500,8 +514,11 @@ export class Host {
     for (const [id, entry] of this.#acks) {
       if (entry.expires > now) continue;
       this.#acks.delete(id);
-      if (!entry.delivery.runId && !entry.delivery.conflict && !entry.delivery.notFound && entry.retries < 3)
-        this.#receiptRequest(connection, entry.delivery, true, entry.retries + 1, entry.recovery);
+      if (!entry.delivery.runId && !entry.delivery.conflict && !entry.delivery.notFound && entry.retries < 3) {
+        // Only timed-out sends survive, owned by the next request in this chain.
+        entry.chain?.expired.push(id);
+        this.#receiptRequest(connection, entry.delivery, true, entry.retries + 1, entry.recovery, entry.chain);
+      }
     }
     this.#recoverReceipts(connection);
     if (now - this.#lastHeartbeat >= 60_000) {
@@ -812,7 +829,12 @@ export class Host {
       const original = this.#ledger.deliveries[key];
       if (original) {
         original.copies++;
-        if (JSON.stringify(original.input) !== JSON.stringify(input)) original.conflict = true;
+        if (JSON.stringify(original.input) !== JSON.stringify(input)) {
+          original.conflict = true;
+          if (!this.#identity.managed) {
+            for (const [id, item] of this.#acks) if (item.delivery === original) this.#acks.delete(id);
+          }
+        }
         this.#persist();
         if (!original.runId && !original.conflict && !original.notFound &&
             ![...this.#acks.values()].some(item => item.delivery === original))
@@ -825,12 +847,29 @@ export class Host {
       }
     }
     if (type === 'aiclaw.receipt' && opaque(requestId)) {
-      const pending = this.#acks.get(requestId);
+      let current = requestId;
+      let pending = this.#acks.get(current);
+      if (!pending && !this.#identity.managed && payload.state === 'RECEIVED') {
+        for (const [id, item] of this.#acks) {
+          if (item.delivery.input.deliveryId === payload.deliveryId && item.chain?.expired.includes(requestId)) {
+            current = id;
+            pending = item;
+            break;
+          }
+        }
+      }
       if (!pending || pending.delivery.input.deliveryId !== payload.deliveryId) return;
-      this.#acks.delete(requestId);
+      const { chain } = pending;
+      if (chain && (chain.connection !== connection || chain.epoch !== connection.epoch || !this.#isReady(connection) ||
+          (payload.connectionEpoch !== undefined && payload.connectionEpoch !== chain.epoch))) return;
+      // A stale response has no authority to end the live query unless it can bind.
+      const { runId } = payload;
+      const received = payload.state === 'RECEIVED' && opaque(runId) && !this.#findRun(runId);
+      if (current !== requestId && !received) return;
+      this.#acks.delete(current);
       if (pending.recovery) this.#recoverReceipts(connection);
       const { delivery } = pending;
-      if (delivery.conflict || delivery.runId || delivery.notFound) return;
+      if (delivery.conflict || delivery.runId || delivery.notFound || (chain && delivery.revoked)) return;
       if (payload.state === 'NOT_FOUND') {
         delivery.notFound = true;
         // The original trigger is already durable. Batch tombstones from the recovery scan.
@@ -838,12 +877,12 @@ export class Host {
         else this.#persist();
         return;
       }
-      if (payload.state !== 'RECEIVED' || !opaque(payload.runId) || this.#findRun(payload.runId)) return;
+      if (!received) return;
       const deadline = performance.now() + profileBudget;
-      delivery.runId = payload.runId;
+      delivery.runId = runId;
       delivery.phase = 'queued';
       this.#persist();
-      this.#heartbeat(connection, payload.runId, 'QUEUED');
+      this.#heartbeat(connection, runId, 'QUEUED');
       const execution = this.#execute(delivery, deadline).catch(error =>
         this.#fatal(error instanceof ProtocolError ? error : new ProtocolError('ledger', 'Run processing failed')));
       this.#executions.add(execution);
@@ -1057,12 +1096,19 @@ export class Host {
   #recordFile(delivery: Delivery, session: SessionLock, bytes: Uint8Array, mime?: ImageFile['mime']) {
     const { length: byteSize } = bytes;
     const contentSha256 = sha(bytes);
-    const path = join(this.root, (mime ? imageFilename : markdownFilename)(delivery.input.deliveryId, delivery.runId!));
+    // Older Hosts clean up unreferenced result-* uploads on startup.
+    const localOnly = !mime && !this.#maxMarkdown;
+    const path = join(this.root, localOnly ? `retained-${sha(JSON.stringify([delivery.input.deliveryId, delivery.runId]))}.md` :
+      (mime ? imageFilename : markdownFilename)(delivery.input.deliveryId, delivery.runId!));
     try { saveBytes(path, bytes, 0o400); }
     catch {
       const error = new ProtocolError('ledger', 'Result file write failed');
       this.#fatal(error);
       throw error;
+    }
+    if (localOnly) {
+      delivery.retainedMarkdownFile = { byteSize, contentSha256 };
+      return this.#settle(delivery, session, textTooLarge);
     }
     delivery.outbox = mime ? { image: { mime, byteSize, contentSha256 }, digest: imageResultDigest(mime, byteSize, contentSha256) } :
       { markdown: { byteSize, contentSha256 }, digest: markdownResultDigest(byteSize, contentSha256) };
@@ -1272,8 +1318,11 @@ export class Host {
               this.#recordFile(delivery, session, Buffer.from(text));
             } else if (byteSize > this.#maxText) {
               delivery.retainedMarkdown = text;
-              this.#release(delivery, session);
-              this.#persist();
+              if (!this.#maxMarkdown) this.#settle(delivery, session, textTooLarge);
+              else {
+                this.#release(delivery, session);
+                this.#persist();
+              }
             } else this.#settle(delivery, session, { state: 'COMPLETED', result: { kind: 'TEXT', body: { text } } });
           } else if (end.kind === 'aborted') this.#settle(delivery, session, { state: 'CANCELLED' });
           else if (end.kind === 'no_reply') this.#settle(delivery, session, { state: 'NO_REPLY' });
