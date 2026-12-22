@@ -14,7 +14,6 @@
     "validate:mock": "python3 docs/validate-aiclaw-mock-markdown-result.py && node docs/validate-aiclaw-mock-run-preview.mjs && node docs/validate-aiclaw-mock-questions.mjs && node docs/validate-aiclaw-mock-management.mjs && node docs/validate-aiclaw-mock-channels.mjs && node docs/validate-aiclaw-mock-groups.mjs && node docs/validate-aiclaw-mock-images.mjs && node docs/validate-aiclaw-mock-social.mjs && node docs/validate-aiclaw-mock-run-cancel.mjs"
   },
   "devDependencies": {
-    "typescript": "^5.7.0",
-    "vitest": "^2.1.8"
+    "typescript": "^5.7.0"
   }
 }
