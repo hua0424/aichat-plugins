@@ -1,6 +1,6 @@
 # AIClaw 回环群准入协议 v1
 
-[#559](https://github.com/huaaichat/aichatoverview/issues/559) 扩展[频道 v1](aiclaw-mock-channels-v1.md)。[正反样例](aiclaw-mock-groups-v1-examples.json)和[校验器](validate-aiclaw-mock-groups.mjs)分别调用 mock 与 Host 的校验逻辑。进程用例和边界见[离线验收](aiclaw-host-groups-acceptance.md)。
+[#559](https://github.com/huaaichat/aichatoverview/issues/559) 扩展[频道 v1](aiclaw-mock-channels-v1.md)。[正反样例](../tests/fixtures/aiclaw-mock-groups-v1-examples.json)和[校验器](../scripts/validate-aiclaw-mock-groups.mjs)分别调用 mock 与 Host 的校验逻辑。进程用例和边界见[离线验收](aiclaw-host-groups-acceptance.md)。
 
 ## 启用和默认值
 

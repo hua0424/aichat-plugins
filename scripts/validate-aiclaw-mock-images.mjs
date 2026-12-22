@@ -5,7 +5,7 @@ import { imageProtocol as server, maxImage } from '../packages/aiclaw-host/test/
 import { imageProtocol, trigger, sha, attachmentLimit, imageResultDigest } from '../packages/aiclaw-host/dist/protocol.js';
 import { validOutput } from '../packages/aiclaw-host/dist/images.js';
 
-const data = JSON.parse(readFileSync(new URL('./aiclaw-mock-images-v1-examples.json', import.meta.url)));
+const data = JSON.parse(readFileSync(new URL('../tests/fixtures/aiclaw-mock-images-v1-examples.json', import.meta.url)));
 const { protocol, message, trigger: input, output, result, rejectMessages, rejectMetadata, rejectOutput } = data;
 assert.equal(protocol, server);
 assert.equal(protocol, imageProtocol);

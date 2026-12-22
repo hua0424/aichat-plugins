@@ -1,6 +1,6 @@
 # Server V2 交接与决策
 
-开发入口为 [Server V2 详设](aiclaw-server-v2-design.md)，先按 [验收规格](aiclaw-server-v2-verification.md) 复用 [V2 正反样例](aiclaw-server-v2-examples.json)。原 0.3.5 历史稿（详细设计、二审交接、旧契约与旧校验器 `validate-aiclaw-contract.py`）已于 `#584` 清理，留存于 Git 历史 `a4b6784e`。真实插件后续工作见 [Issue 草稿](aiclaw-real-plugin-issue-draft.md)。旧稿的 T 编号与伞仓 04 独立。
+开发入口为 [Server V2 详设](aiclaw-server-v2-design.md)，先按 [验收规格](aiclaw-server-v2-verification.md) 复用 [V2 正反样例](../tests/fixtures/aiclaw-server-v2-examples.json)。原 0.3.5 历史稿（详细设计、二审交接、旧契约与旧校验器 `validate-aiclaw-contract.py`）已于 `#584` 清理，留存于 Git 历史 `a4b6784e`。真实插件与双适配器完成门槛已归并至 [双适配器共用契约](aiclaw-server-v2-verification.md#双适配器共用契约) 与 [双 Codex 默认路由](aiclaw-server-v2-verification.md#双-codex-默认路由)（原 `#552` 历史草稿 `aiclaw-real-plugin-issue-draft.md` 已于 `#584` 清理，留存于 Git 历史 `a4b6784e`）。旧稿的 T 编号与伞仓 04 独立。
 
 ## 固定版本与差异
 

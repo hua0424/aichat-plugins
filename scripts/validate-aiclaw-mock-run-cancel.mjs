@@ -4,7 +4,7 @@ import { validCancel, cancelProtocol } from '../packages/aiclaw-host/dist/run-ca
 import { cancelProtocol as server, validCancelBody, validCancelResponse } from '../packages/aiclaw-host/test/question-rpc.mjs';
 import { protocol } from '../packages/aiclaw-host/examples/run-cancel.mjs';
 
-const examples = JSON.parse(readFileSync(new URL('aiclaw-mock-run-cancel-v1-examples.json', import.meta.url)));
+const examples = JSON.parse(readFileSync(new URL('../tests/fixtures/aiclaw-mock-run-cancel-v1-examples.json', import.meta.url)));
 const { request, response, http } = examples;
 for (const name of [protocol, server, cancelProtocol, examples.protocol]) assert.equal(name, 'aiclaw.mock.run-cancel.v1');
 assert.equal(request.v, 2);

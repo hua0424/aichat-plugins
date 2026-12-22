@@ -10,7 +10,7 @@
 - **`packages/host-adapter-sdk` (`@aiclaw/host-adapter-sdk@1.0.0`)**: Standalone local adapter SPI type package (`spiVersion: 1`) with zero OAR/Host dependency.
 - **`packages/host-echo` (`@example/aiclaw-echo@1.0.0`)**: Minimal direct third-party adapter example depending only on `@aiclaw/host-adapter-sdk`.
 
-V1 packages (`@aichat/node`, `aichat-claw`), `docs/dsh-driver.md`, and `0.3.5` historical drafts/`validate-aiclaw-contract.py` were removed in `#584` and remain accessible in Git history (`a4b6784e`).
+V1 packages (`@aichat/node`, `aichat-claw`), `docs/dsh-driver.md`, `0.3.5` historical drafts/`validate-aiclaw-contract.py`, and the retired `#552` draft `docs/aiclaw-real-plugin-issue-draft.md` (whose completion gates were merged into `docs/aiclaw-server-v2-verification.md`) were removed in `#584` and remain accessible in Git history (`a4b6784e`).
 
 ## Development Commands
 
@@ -46,7 +46,7 @@ CLI subcommands (`packages/aiclaw-host/src/cli.ts`): `discover`, `configure`, `d
 - **Production V2 protocol** (`packages/aiclaw-host/src/host.ts`, `src/protocol.ts`):
   - HTTP: `POST /api/v2/plugin/session`, `GET /api/v2/plugin/profile`, `POST /api/v2/realtime/tickets`, `POST /api/v2/plugin/runs/{runId}/result`, `GET/HEAD /api/v2/plugin/deliveries/{deliveryId}/attachments/{attachmentId}/content`.
   - WS (`/ws/plugin`, JSON `{v:2,type,requestId?,payload}`): `ws.auth`, `ws.ready`, `ws.ping`/`ws.pong`, `ws.reconnect`, `ws.error`, `aiclaw.trigger`, `aiclaw.received`, `aiclaw.receipt.query`/`aiclaw.receipt`, `aiclaw.config.updated`, `run.heartbeat`, `run.query`/`run.snapshot`, `history.sessions.*`/`history.records.*`.
-- **Active loopback mock extension protocols** (explicitly negotiated, loopback only): `markdown-result`, `run-preview`, `questions`, `run-cancel`, `management`, `channels`, `groups`, `images`, `social` — specs in `docs/aiclaw-mock-*-v1.md` and validators in `docs/validate-aiclaw-mock-*`.
+- **Active loopback mock extension protocols** (explicitly negotiated, loopback only): `markdown-result`, `run-preview`, `questions`, `run-cancel`, `management`, `channels`, `groups`, `images`, `social` — specs in `docs/aiclaw-mock-*-v1.md`, JSON fixtures in `tests/fixtures/*-examples.json`, and validators in `scripts/validate-aiclaw-mock-*`.
 - **Packaging**:
   - `packages/aiclaw-host/compat/pack.mjs` builds the offline SDK compatibility kit (`kit.tar`) and requires root `node_modules/typescript` (keep `typescript` in root `devDependencies` and `shamefully-hoist=true` in `.npmrc`).
   - `packages/aiclaw-host/native/pack.mjs` builds private OS release candidates and asserts exact `@botiverse/oar@0.147.0`, `ws@8.19.0`, and `closure.size === 24` runtime dependencies — always prune `pnpm-lock.yaml` in place instead of regenerating from scratch.
@@ -58,4 +58,4 @@ CLI subcommands (`packages/aiclaw-host/src/cli.ts`): `discover`, `configure`, `d
 3. **Stop evidence & no force-unlock:** Missing termination evidence keeps the session slot in `recovering` and reports non-terminal `UNKNOWN_AFTER_RESTART`. Normal `reconcile` is read-only; `--stop` requires exclusive lock and verified process identity (Linux `pidfd`).
 4. **Minimal executor environment:** Server credentials, Bearer tokens, tickets, and HTTP clients stay inside the Host process; managed executors receive only allowlisted env vars and scoped IPC.
 5. **#582 Linux Agent compatibility:** Isolated OpenCode text mode (`src/opencode.ts`, `test/opencode-text.test.mjs`) and Codex app-server turn/question/completion handling (`src/oar.ts`, `test/agent-compatibility.test.mjs`, `test/native-protocol.mjs`) remain under `packages/aiclaw-host`.
-6. **Doc validator assertions:** Keep `docs/aiclaw-real-plugin-issue-draft.md` and the `(aiclaw-mock-run-preview-v1.md)` link in `docs/aiclaw-host-preview-acceptance.md`; active mock validators check them.
+6. **Doc validator assertions:** `scripts/validate-aiclaw-mock-markdown-result.py` checks links across 8 active docs (`docs/aiclaw-mock-markdown-result-v1.md`, `README.md`, `docs/aiclaw-server-v2-{design,verification,handoff}.md`, `docs/aiclaw-host-adapter-{design,quickstart}.md`, `docs/aiclaw-host-markdown-acceptance.md`) and requires `(../tests/fixtures/aiclaw-mock-markdown-result-v1-examples.json)`; `scripts/validate-aiclaw-mock-run-preview.mjs` requires `(../tests/fixtures/aiclaw-mock-run-preview-v1-examples.json)` in `docs/aiclaw-mock-run-preview-v1.md` and `(aiclaw-mock-run-preview-v1.md)` in `docs/aiclaw-host-preview-acceptance.md`.

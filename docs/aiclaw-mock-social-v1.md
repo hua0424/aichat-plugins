@@ -1,6 +1,6 @@
 # AIClaw 主动社交 v1 回环协议
 
-[#561](https://github.com/huaaichat/aichatoverview/issues/561) 沿用原 0.3.5 历史稿（Git 历史 `a4b6784e`）中 NB3 和 §7 的来源、跳数、普通回复和问答决策。下列接口只在插件和独立回环 mock 之间使用。冻结的线上 Server V2 保持原协议；旧 V1 包已于 `#584` 清理。[正反向量](aiclaw-mock-social-v1-examples.json) · [校验器](validate-aiclaw-mock-social.mjs) · [双路径示例](../packages/aiclaw-host/examples/social.mjs) · [验收记录](aiclaw-host-social-acceptance.md)
+[#561](https://github.com/huaaichat/aichatoverview/issues/561) 沿用原 0.3.5 历史稿（Git 历史 `a4b6784e`）中 NB3 和 §7 的来源、跳数、普通回复和问答决策。下列接口只在插件和独立回环 mock 之间使用。冻结的线上 Server V2 保持原协议；旧 V1 包已于 `#584` 清理。[正反向量](../tests/fixtures/aiclaw-mock-social-v1-examples.json) · [校验器](../scripts/validate-aiclaw-mock-social.mjs) · [双路径示例](../packages/aiclaw-host/examples/social.mjs) · [验收记录](aiclaw-host-social-acceptance.md)
 
 ## 协商和本机接口
 

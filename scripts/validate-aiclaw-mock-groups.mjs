@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { groupProtocol, validGroupCommand, mentionsTarget } from '../packages/aiclaw-host/test/groups.mjs';
 import { groupProtocol as host, matchesPermit, revocations } from '../packages/aiclaw-host/dist/groups.js';
 
-const data = JSON.parse(readFileSync(new URL('./aiclaw-mock-groups-v1-examples.json', import.meta.url)));
+const data = JSON.parse(readFileSync(new URL('../tests/fixtures/aiclaw-mock-groups-v1-examples.json', import.meta.url)));
 const { protocol, accept, reject, mentions, revoked, badRevocations, permit, badPermits } = data;
 assert.equal(protocol, groupProtocol);
 assert.equal(protocol, host);

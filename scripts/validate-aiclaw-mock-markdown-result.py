@@ -6,11 +6,12 @@ from pathlib import Path
 import re
 
 
-DOCS = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
+DOCS = ROOT / "docs"
+FIXTURES_DIR = ROOT / "tests" / "fixtures"
 SPEC = DOCS / "aiclaw-mock-markdown-result-v1.md"
-FIXTURES = json.loads(
-    SPEC.with_name(f"{SPEC.stem}-examples.json").read_text(encoding="utf-8")
-)
+FIXTURES_PATH = FIXTURES_DIR / f"{SPEC.stem}-examples.json"
+FIXTURES = json.loads(FIXTURES_PATH.read_text(encoding="utf-8"))
 PROTOCOL = "aiclaw.mock.markdown-result.v1"
 
 
@@ -128,11 +129,13 @@ if __name__ == "__main__":
         raise SystemExit("Run this validator with Python assertions enabled.")
     spec = SPEC.read_text(encoding="utf-8")
     assert PROTOCOL in spec
+    assert f"(../tests/fixtures/{FIXTURES_PATH.name})" in spec
     check_http(check_vectors(), spec)
     for doc in (
-        SPEC, DOCS.parent / "README.md", DOCS / "aiclaw-server-v2-design.md",
+        SPEC, ROOT / "README.md", DOCS / "aiclaw-server-v2-design.md",
         DOCS / "aiclaw-server-v2-verification.md", DOCS / "aiclaw-server-v2-handoff.md",
-        DOCS / "aiclaw-real-plugin-issue-draft.md",
+        DOCS / "aiclaw-host-adapter-design.md", DOCS / "aiclaw-host-adapter-quickstart.md",
+        DOCS / "aiclaw-host-markdown-acceptance.md",
     ):
         check_links(doc)
     print("OK: 4 digest vectors, 4 invalid encodings, 3 wire examples, 15 scenarios and document links")

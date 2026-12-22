@@ -1,6 +1,6 @@
 # AIClaw 好友、群与主动消息离线验收
 
-对应 [#561](https://github.com/huaaichat/aichatoverview/issues/561)。基线为 #151 合并点 `a4ab451b02f7e3905c75eb66e0858c6f462fa718`，代码和进程测试固定在 `1be27ddf726d9b84b70ea90f732d9780be23bfd7`。另见[协议](aiclaw-mock-social-v1.md)、[正反例](aiclaw-mock-social-v1-examples.json)、[可执行示例](../packages/aiclaw-host/examples/social.mjs)和[进程断言](../packages/aiclaw-host/test/social.test.mjs)。
+对应 [#561](https://github.com/huaaichat/aichatoverview/issues/561)。基线为 #151 合并点 `a4ab451b02f7e3905c75eb66e0858c6f462fa718`，代码和进程测试固定在 `1be27ddf726d9b84b70ea90f732d9780be23bfd7`。另见[协议](aiclaw-mock-social-v1.md)、[正反例](../tests/fixtures/aiclaw-mock-social-v1-examples.json)、[可执行示例](../packages/aiclaw-host/examples/social.mjs)和[进程断言](../packages/aiclaw-host/test/social.test.mjs)。
 
 ## 怎样复跑
 
@@ -21,8 +21,8 @@ for f in packages/host-adapter-sdk/dist/*.js packages/host-echo/dist/*.js packag
 do
   node --check "$f"
 done
-python3 docs/validate-aiclaw-mock-markdown-result.py
-for f in docs/validate-aiclaw-mock-*.mjs
+python3 scripts/validate-aiclaw-mock-markdown-result.py
+for f in scripts/validate-aiclaw-mock-*.mjs
 do
   node "$f"
 done

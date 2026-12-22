@@ -52,8 +52,8 @@ for f in packages/host-adapter-sdk/dist/*.js packages/host-echo/dist/*.js packag
 do
   node --check "$f"
 done
-for f in docs/validate-aiclaw-*.py; do python3 "$f"; done
-for f in docs/validate-aiclaw-mock-*.mjs; do node "$f"; done
+for f in scripts/validate-aiclaw-*.py; do python3 "$f"; done
+for f in scripts/validate-aiclaw-mock-*.mjs; do node "$f"; done
 node --test --test-concurrency=1 packages/aiclaw-host/test/*.test.mjs
 ```
 

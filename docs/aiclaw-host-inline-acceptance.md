@@ -13,7 +13,7 @@ pnpm build
 node --check packages/aiclaw-host/dist/cli.js
 pnpm lint
 pnpm --filter @aiclaw/host test:run
-python3 docs/validate-aiclaw-mock-markdown-result.py
+python3 scripts/validate-aiclaw-mock-markdown-result.py
 git diff --check
 ```
 

@@ -1,6 +1,6 @@
 # AIClaw 回环业务问答 v1
 
-对应 [#556](https://github.com/huaaichat/aichatoverview/issues/556)。本协议限插件与独立 mock。冻结 03 的 trigger、receipt、心跳、查询、历史和终稿格式沿用 [V2 设计](aiclaw-server-v2-design.md)。[正反样例](aiclaw-mock-questions-v1-examples.json) 可用 `node docs/validate-aiclaw-mock-questions.mjs` 离线校验，进程命令见[验收记录](aiclaw-host-questions-acceptance.md)。
+对应 [#556](https://github.com/huaaichat/aichatoverview/issues/556)。本协议限插件与独立 mock。冻结 03 的 trigger、receipt、心跳、查询、历史和终稿格式沿用 [V2 设计](aiclaw-server-v2-design.md)。[正反样例](../tests/fixtures/aiclaw-mock-questions-v1-examples.json) 可用 `node scripts/validate-aiclaw-mock-questions.mjs` 离线校验，进程命令见[验收记录](aiclaw-host-questions-acceptance.md)。
 
 ## 协商和本机 SPI
 

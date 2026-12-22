@@ -1,6 +1,6 @@
 # AIClaw Host 完整 Markdown 结果验收
 
-对应 [#554](https://github.com/huaaichat/aichatoverview/issues/554)，基线为 [#144 的 INLINE 验收](aiclaw-host-inline-acceptance.md)。本轮使用[插件/mock v1](aiclaw-mock-markdown-result-v1.md)和[固定样例](aiclaw-mock-markdown-result-v1-examples.json)。
+对应 [#554](https://github.com/huaaichat/aichatoverview/issues/554)，基线为 [#144 的 INLINE 验收](aiclaw-host-inline-acceptance.md)。本轮使用[插件/mock v1](aiclaw-mock-markdown-result-v1.md)和[固定样例](../tests/fixtures/aiclaw-mock-markdown-result-v1-examples.json)。
 
 ## 复跑
 
@@ -15,7 +15,7 @@ pnpm build
 node --check packages/aiclaw-host/dist/cli.js
 pnpm lint
 pnpm --filter @aiclaw/host test:run
-python3 docs/validate-aiclaw-mock-markdown-result.py
+python3 scripts/validate-aiclaw-mock-markdown-result.py
 git diff --check
 ```
 

@@ -4,7 +4,7 @@ import { channelProtocol, validCommand, validResult } from '../packages/aiclaw-h
 import { channelProtocol as host, validChannel, completeChoice, configure, resetState, sameVersion,
   sessionKey } from '../packages/aiclaw-host/dist/channels.js';
 
-const examples = JSON.parse(readFileSync(new URL('./aiclaw-mock-channels-v1-examples.json', import.meta.url)));
+const examples = JSON.parse(readFileSync(new URL('../tests/fixtures/aiclaw-mock-channels-v1-examples.json', import.meta.url)));
 const { protocol, accept, reject, results } = examples;
 assert.equal(protocol, channelProtocol);
 assert.equal(protocol, host);

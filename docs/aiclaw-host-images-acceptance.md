@@ -1,6 +1,6 @@
 # AIClaw 图片收发与大附件落盘验收
 
-[#560](https://github.com/huaaichat/aichatoverview/issues/560) 基于 #150 合并点 `dace369f860395387fd7d16113563d9f143da51e`。验收代码 `f2e2351e6c135b31724d369ef6f9c37b64530b6c`。参见[图片 v1](aiclaw-mock-images-v1.md)、[正反例](aiclaw-mock-images-v1-examples.json)、[双路径示例](../packages/aiclaw-host/examples/images.mjs)和[进程测试](../packages/aiclaw-host/test/images.test.mjs)。
+[#560](https://github.com/huaaichat/aichatoverview/issues/560) 基于 #150 合并点 `dace369f860395387fd7d16113563d9f143da51e`。验收代码 `f2e2351e6c135b31724d369ef6f9c37b64530b6c`。参见[图片 v1](aiclaw-mock-images-v1.md)、[正反例](../tests/fixtures/aiclaw-mock-images-v1-examples.json)、[双路径示例](../packages/aiclaw-host/examples/images.mjs)和[进程测试](../packages/aiclaw-host/test/images.test.mjs)。
 
 ## 干净离线复跑
 
@@ -22,8 +22,8 @@ for f in packages/host-adapter-sdk/dist/*.js packages/host-echo/dist/*.js packag
 do
   node --check "$f"
 done
-python3 docs/validate-aiclaw-mock-markdown-result.py
-for f in docs/validate-aiclaw-mock-*.mjs
+python3 scripts/validate-aiclaw-mock-markdown-result.py
+for f in scripts/validate-aiclaw-mock-*.mjs
 do
   node "$f"
 done

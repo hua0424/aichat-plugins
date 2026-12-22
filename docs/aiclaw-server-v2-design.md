@@ -1,6 +1,6 @@
 # AIClaw 主机对接 Server V2 详设
 
-本页是 Server V2 开发入口。与 [交接和决策](aiclaw-server-v2-handoff.md)、[契约验收规格](aiclaw-server-v2-verification.md)、[V2 正反样例](aiclaw-server-v2-examples.json) 配套。本机执行与第三方接入见 [Host agent 适配器详设](aiclaw-host-adapter-design.md)。线上使用 `/api/v2`、`/ws/plugin` 与数字 `v:2`。“极简 V1”是冻结 03 的基础能力。首次对外开放的发布范围另含私聊超限回复附件。原 0.3.5 历史稿及其 `/v1` 契约校验器已于 `#584` 清理（如需查阅历史方案请访问 Git 历史 `a4b6784e`）。
+本页是 Server V2 开发入口。与 [交接和决策](aiclaw-server-v2-handoff.md)、[契约验收规格](aiclaw-server-v2-verification.md)、[V2 正反样例](../tests/fixtures/aiclaw-server-v2-examples.json) 配套。本机执行与第三方接入见 [Host agent 适配器详设](aiclaw-host-adapter-design.md)。线上使用 `/api/v2`、`/ws/plugin` 与数字 `v:2`。“极简 V1”是冻结 03 的基础能力。首次对外开放的发布范围另含私聊超限回复附件。原 0.3.5 历史稿及其 `/v1` 契约校验器已于 `#584` 清理（如需查阅历史方案请访问 Git 历史 `a4b6784e`）。
 
 ## 接入边界
 

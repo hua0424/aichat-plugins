@@ -1,6 +1,6 @@
 # AIClaw 群准入与撤权离线验收
 
-[#559](https://github.com/huaaichat/aichatoverview/issues/559) 以 #149 合并点 `a56e4b9c064f517e9d784b7e3cb73f27dbf0d6f8` 为基线。代码提交 `3073c6ff7c38ad16bcb5002200f88abff9266027`。附[群准入 v1](aiclaw-mock-groups-v1.md)、[样例](aiclaw-mock-groups-v1-examples.json)和[进程测试](../packages/aiclaw-host/test/groups.test.mjs)。
+[#559](https://github.com/huaaichat/aichatoverview/issues/559) 以 #149 合并点 `a56e4b9c064f517e9d784b7e3cb73f27dbf0d6f8` 为基线。代码提交 `3073c6ff7c38ad16bcb5002200f88abff9266027`。附[群准入 v1](aiclaw-mock-groups-v1.md)、[样例](../tests/fixtures/aiclaw-mock-groups-v1-examples.json)和[进程测试](../packages/aiclaw-host/test/groups.test.mjs)。
 
 ## 干净离线复跑
 
@@ -21,8 +21,8 @@ for f in packages/host-adapter-sdk/dist/*.js packages/host-echo/dist/*.js packag
 do
   node --check "$f"
 done
-python3 docs/validate-aiclaw-mock-markdown-result.py
-for f in docs/validate-aiclaw-mock-*.mjs
+python3 scripts/validate-aiclaw-mock-markdown-result.py
+for f in scripts/validate-aiclaw-mock-*.mjs
 do
   node "$f"
 done

@@ -28,8 +28,8 @@ for f in packages/host-adapter-sdk/dist/*.js packages/host-echo/dist/*.js packag
 do
   node --check "$f"
 done
-python3 docs/validate-aiclaw-mock-markdown-result.py
-for f in docs/validate-aiclaw-mock-*.mjs
+python3 scripts/validate-aiclaw-mock-markdown-result.py
+for f in scripts/validate-aiclaw-mock-*.mjs
 do
   node "$f"
 done

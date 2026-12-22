@@ -55,8 +55,8 @@ pnpm lint
 node --check packages/aiclaw-host/dist/cli.js
 node --check packages/aiclaw-host/examples/preview-client.mjs
 pnpm --filter @aiclaw/host test:run
-python3 docs/validate-aiclaw-mock-markdown-result.py
-node docs/validate-aiclaw-mock-run-preview.mjs
+python3 scripts/validate-aiclaw-mock-markdown-result.py
+node scripts/validate-aiclaw-mock-run-preview.mjs
 git diff ae816d54e6e0e2648fec5d1d208f59e6f298c861 HEAD --check
 ```
 

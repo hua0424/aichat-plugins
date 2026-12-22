@@ -4,9 +4,9 @@ import { previewStore, previewProtocol, previewLimits } from '../packages/aiclaw
 import { RunReply } from '../packages/aiclaw-host/examples/preview-client.mjs';
 
 const spec = 'aiclaw-mock-run-preview-v1';
-const examples = JSON.parse(readFileSync(new URL(`./${spec}-examples.json`, import.meta.url), 'utf8'));
-const readDoc = name => readFileSync(new URL(`./${name}.md`, import.meta.url), 'utf8');
-assert.ok(readDoc(spec).includes(`(${spec}-examples.json)`));
+const examples = JSON.parse(readFileSync(new URL(`../tests/fixtures/${spec}-examples.json`, import.meta.url), 'utf8'));
+const readDoc = name => readFileSync(new URL(`../docs/${name}.md`, import.meta.url), 'utf8');
+assert.ok(readDoc(spec).includes(`(../tests/fixtures/${spec}-examples.json)`));
 assert.ok(readDoc('aiclaw-host-preview-acceptance').includes(`(${spec}.md)`));
 assert.equal(examples.protocol, previewProtocol);
 assert.equal(examples.scope.protocol, previewProtocol);

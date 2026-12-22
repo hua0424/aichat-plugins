@@ -4,7 +4,7 @@ import { socialProtocol, validSocial, validSocialResult } from '../packages/aicl
 import { socialProtocol as mock, validCommand } from '../packages/aiclaw-host/test/social.mjs';
 
 const { protocol, calls, image, rejectPatches, rejectResults, chain, target } =
-  JSON.parse(readFileSync(new URL('./aiclaw-mock-social-v1-examples.json', import.meta.url)));
+  JSON.parse(readFileSync(new URL('../tests/fixtures/aiclaw-mock-social-v1-examples.json', import.meta.url)));
 assert.equal(protocol, socialProtocol);
 assert.equal(protocol, mock);
 assert.deepEqual(calls[4][1].rooms[0], target);

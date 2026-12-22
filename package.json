@@ -11,7 +11,7 @@
     "lint": "pnpm -r lint",
     "test": "pnpm -r --if-present test",
     "test:run": "pnpm -r --if-present test:run",
-    "validate:mock": "python3 docs/validate-aiclaw-mock-markdown-result.py && node docs/validate-aiclaw-mock-run-preview.mjs && node docs/validate-aiclaw-mock-questions.mjs && node docs/validate-aiclaw-mock-management.mjs && node docs/validate-aiclaw-mock-channels.mjs && node docs/validate-aiclaw-mock-groups.mjs && node docs/validate-aiclaw-mock-images.mjs && node docs/validate-aiclaw-mock-social.mjs && node docs/validate-aiclaw-mock-run-cancel.mjs"
+    "validate:mock": "python3 scripts/validate-aiclaw-mock-markdown-result.py && node scripts/validate-aiclaw-mock-run-preview.mjs && node scripts/validate-aiclaw-mock-questions.mjs && node scripts/validate-aiclaw-mock-management.mjs && node scripts/validate-aiclaw-mock-channels.mjs && node scripts/validate-aiclaw-mock-groups.mjs && node scripts/validate-aiclaw-mock-images.mjs && node scripts/validate-aiclaw-mock-social.mjs && node scripts/validate-aiclaw-mock-run-cancel.mjs"
   },
   "devDependencies": {
     "typescript": "^5.7.0"

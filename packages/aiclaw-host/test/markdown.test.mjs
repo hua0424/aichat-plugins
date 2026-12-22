@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fixtureRuntime, read, secret, sha, waitFor, world } from './host-fixture.mjs';
 
-const examples = read(new URL('../../../docs/aiclaw-mock-markdown-result-v1-examples.json', import.meta.url));
+const examples = read(new URL('../../../tests/fixtures/aiclaw-mock-markdown-result-v1-examples.json', import.meta.url));
 const { protocol, resultVectors, scenarios } = examples;
 const vector = resultVectors.find(item => item.case === 'first-attachment');
 const textOf = item => 'a'.repeat(item.prefixAsciiA ?? 0) + item.text;

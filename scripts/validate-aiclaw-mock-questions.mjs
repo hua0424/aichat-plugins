@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { questionProtocol, validQuestions, validAnswer } from '../packages/aiclaw-host/src/questions.ts';
 import { questionProtocol as mockProtocol, validSubmission } from '../packages/aiclaw-host/test/question-rpc.mjs';
 
-const examples = JSON.parse(readFileSync(new URL('./aiclaw-mock-questions-v1-examples.json', import.meta.url)));
+const examples = JSON.parse(readFileSync(new URL('../tests/fixtures/aiclaw-mock-questions-v1-examples.json', import.meta.url)));
 const { card, accept, reject, invalidQuestions, invalidOverrides } = examples;
 assert.equal(questionProtocol, examples.protocol);
 assert.equal(mockProtocol, questionProtocol);

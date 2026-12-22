@@ -35,8 +35,12 @@ run() {
 syntax() {
   local file
   for file in packages/host-adapter-sdk/dist/*.js packages/host-echo/dist/*.js "$host"/dist/*.js "$host"/examples/*.mjs \
-    "$host"/test/*.mjs "$host"/compat/*.{mjs,cjs} "$host"/native/*.{mjs,js}; do
+    "$host"/test/*.mjs "$host"/compat/*.{mjs,cjs} "$host"/native/*.{mjs,js} scripts/validate-aiclaw*.mjs; do
     node --check "$file" || return 1
+    echo "$file"
+  done
+  for file in scripts/validate-aiclaw*.py; do
+    python3 -B -c 'import pathlib, sys; compile(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), sys.argv[1], "exec")' "$file" || return 1
     echo "$file"
   done
   bash -n "$host/native/linux-suite.sh" && bash -n "$host/compat/verify.sh" && bash -n "$host/compat/pnpm-check.sh"
@@ -70,8 +74,8 @@ run sdk-external external
 run native-pack node "$host/native/pack.mjs" linux "$root/native"
 )
 run native-consume node "$root/native/consume.mjs" linux "$SOURCE_SHA"
-for file in docs/validate-aiclaw*.py; do run "$(basename "$file")" python3 "$file"; done
-for file in docs/validate-aiclaw-mock-*.mjs; do run "$(basename "$file")" node "$file"; done
+for file in scripts/validate-aiclaw*.py; do run "$(basename "$file")" python3 "$file"; done
+for file in scripts/validate-aiclaw-mock-*.mjs; do run "$(basename "$file")" node "$file"; done
 run agent-compatibility node --test "$host/test/agent-compatibility.test.mjs"
 run host node --test --test-concurrency=1 "$host"/test/*.test.mjs
 (cd "$root" && sha256sum summary *.log > SHA256SUMS)

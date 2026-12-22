@@ -4,7 +4,7 @@ import { managementProtocol, validPolicy, validChoice } from '../packages/aiclaw
 import { managementProtocol as mock, validPolicy as acceptPolicy, validResources } from '../packages/aiclaw-host/test/management.mjs';
 import { validPage } from '../packages/aiclaw-host/test/history-rpc.mjs';
 
-const examples = JSON.parse(readFileSync(new URL('./aiclaw-mock-management-v1-examples.json', import.meta.url)));
+const examples = JSON.parse(readFileSync(new URL('../tests/fixtures/aiclaw-mock-management-v1-examples.json', import.meta.url)));
 const { inventory, command: { policy }, accept, reject, pages, invalidPages } = examples;
 assert.equal(managementProtocol, examples.protocol);
 assert.equal(mock, examples.protocol);

@@ -1,6 +1,6 @@
 # AIClaw 主机、实例与历史离线验收
 
-[#557](https://github.com/huaaichat/aichatoverview/issues/557) 基于 #147 合并点 `6ee96b97666e1815fc59885f1b843243a47c32fa`。[回环管理 v1](aiclaw-mock-management-v1.md) 描述权限、配置、协商和分页。[独立校验样例](aiclaw-mock-management-v1-examples.json)覆盖策略、资源和历史页。执行器使用 OAR 0.147.0 可控 Runtime 及独立直连测试包。
+[#557](https://github.com/huaaichat/aichatoverview/issues/557) 基于 #147 合并点 `6ee96b97666e1815fc59885f1b843243a47c32fa`。[回环管理 v1](aiclaw-mock-management-v1.md) 描述权限、配置、协商和分页。[独立校验样例](../tests/fixtures/aiclaw-mock-management-v1-examples.json)覆盖策略、资源和历史页。执行器使用 OAR 0.147.0 可控 Runtime 及独立直连测试包。
 
 ## 快速示例
 
@@ -29,10 +29,10 @@ node --check packages/aiclaw-host/dist/cli.js
 node --check packages/aiclaw-host/examples/preview-client.mjs
 node --check packages/aiclaw-host/examples/question-client.mjs
 node --check packages/aiclaw-host/examples/management.mjs
-python3 docs/validate-aiclaw-mock-markdown-result.py
-node docs/validate-aiclaw-mock-run-preview.mjs
-node docs/validate-aiclaw-mock-questions.mjs
-node docs/validate-aiclaw-mock-management.mjs
+python3 scripts/validate-aiclaw-mock-markdown-result.py
+node scripts/validate-aiclaw-mock-run-preview.mjs
+node scripts/validate-aiclaw-mock-questions.mjs
+node scripts/validate-aiclaw-mock-management.mjs
 git diff --check 6ee96b97666e1815fc59885f1b843243a47c32fa HEAD
 node --test --test-concurrency=1 packages/aiclaw-host/test/*.test.mjs
 ```
