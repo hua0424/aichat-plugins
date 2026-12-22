@@ -18,7 +18,8 @@ umask 077
 base=40d1577cc3dc76f92223271deec2438c16be364e
 head=$(git rev-parse HEAD)
 git diff --check "$base" "$head"
-git diff --exit-code "$base" "$head" -- packages/node pnpm-lock.yaml
+# 历史基线对比（#584 已清理旧 V1 包；如需复核历史提交请切回 a4b6784e）
+# git diff --exit-code "$base" "$head" -- packages/node pnpm-lock.yaml
 out=$(mktemp -d)
 echo "$out"
 mkdir -p "$out"/{old,r1,fixed,tools,home/.cache,home/.local/share/pnpm/store}
@@ -45,8 +46,7 @@ compile_export() (
   isolated env NODE_OPTIONS="--require=$PWD/$host/compat/offline.cjs" bash -ec '
     pnpm install --offline --frozen-lockfile --ignore-scripts
     pnpm build
-    node --check packages/node/dist/cli.js
-    node --check packages/claw/dist/index.js
+    node --check packages/aiclaw-host/dist/cli.js
   '
 )
 compile_export "$out/old"

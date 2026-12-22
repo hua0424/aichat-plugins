@@ -1,6 +1,6 @@
 # AIClaw 回环频道协议 v1
 
-对应 [#558](https://github.com/huaaichat/aichatoverview/issues/558)。配套[正反样例](aiclaw-mock-channels-v1-examples.json)、[离线校验](validate-aiclaw-mock-channels.mjs)及[进程验收](aiclaw-host-channels-acceptance.md)。以下仅适用于独立回环 mock，线上 V2 不增加接口。
+对应 [#558](https://github.com/huaaichat/aichatoverview/issues/558)。配套[正反样例](../tests/fixtures/aiclaw-mock-channels-v1-examples.json)、[离线校验](../scripts/validate-aiclaw-mock-channels.mjs)及[进程验收](aiclaw-host-channels-acceptance.md)。以下仅适用于独立回环 mock，线上 V2 不增加接口。
 
 ## 协商与权限
 

@@ -1,6 +1,6 @@
 # AIClaw 好友、群与主动消息离线验收
 
-对应 [#561](https://github.com/huaaichat/aichatoverview/issues/561)。基线为 #151 合并点 `a4ab451b02f7e3905c75eb66e0858c6f462fa718`，代码和进程测试固定在 `1be27ddf726d9b84b70ea90f732d9780be23bfd7`。另见[协议](aiclaw-mock-social-v1.md)、[正反例](aiclaw-mock-social-v1-examples.json)、[可执行示例](../packages/aiclaw-host/examples/social.mjs)和[进程断言](../packages/aiclaw-host/test/social.test.mjs)。
+对应 [#561](https://github.com/huaaichat/aichatoverview/issues/561)。基线为 #151 合并点 `a4ab451b02f7e3905c75eb66e0858c6f462fa718`，代码和进程测试固定在 `1be27ddf726d9b84b70ea90f732d9780be23bfd7`。另见[协议](aiclaw-mock-social-v1.md)、[正反例](../tests/fixtures/aiclaw-mock-social-v1-examples.json)、[可执行示例](../packages/aiclaw-host/examples/social.mjs)和[进程断言](../packages/aiclaw-host/test/social.test.mjs)。
 
 ## 怎样复跑
 
@@ -17,19 +17,16 @@ python3 --version
 pnpm install --offline --frozen-lockfile --ignore-scripts
 pnpm build
 pnpm lint
-for f in packages/node/dist/cli.js packages/claw/dist/index.js packages/aiclaw-host/dist/cli.js packages/aiclaw-host/examples/*.mjs
+for f in packages/host-adapter-sdk/dist/*.js packages/host-echo/dist/*.js packages/aiclaw-host/dist/cli.js packages/aiclaw-host/examples/*.mjs
 do
   node --check "$f"
 done
-python3 docs/validate-aiclaw-contract.py
-python3 docs/validate-aiclaw-mock-markdown-result.py
-for f in docs/validate-aiclaw-mock-*.mjs
+python3 scripts/validate-aiclaw-mock-markdown-result.py
+for f in scripts/validate-aiclaw-mock-*.mjs
 do
   node "$f"
 done
 node --test --test-concurrency=1 packages/aiclaw-host/test/*.test.mjs
-pnpm --filter @aichat/node test:run --no-file-parallelism
-pnpm --filter aichat-claw test:run
 for name in social images groups channels
 do
   node packages/aiclaw-host/examples/$name.mjs
@@ -77,7 +74,9 @@ alice 的私聊使 first 获得根运行。随后两个 AIClaw 在 team/main 交
 | 旧 Node | 首轮 142.11 秒，1272 通过、13 跳过、1 失败。同目录整套复跑 143.35 秒，1273 通过、13 跳过、0 失败 |
 | Git | 基线至交付头 diff --check 通过。旧 Node、OpenClaw 和 pnpm-lock.yaml 未改 |
 
-旧 Node 失败为 `keeps conflict input proof unknown, without a grant, resend or implicit interrupt`。在 [native-driver.test.ts 第 343 行](../packages/node/src/agent/codex/native-driver.test.ts#L343)，预期目录中有 0 个 .env，实际看到 1 个。见 [#559 的基线复现](aiclaw-host-groups-acceptance.md#失败与复跑)和 [#560 的同项记录](aiclaw-host-images-acceptance.md#回归与复跑记录)。本次单文件复跑 42/42。另将 #151 原合并点导出到新目录，做相同的冻结离线安装后执行单文件，同样 42/42。两端 packages/node 的树均为 `4115071627bedc6cbe8f69c96f84785252ad0d55`。该竞态仍有调度不确定性，本票未修复。
+旧 Node 失败为 `keeps conflict input proof unknown, without a grant, resend or implicit interrupt`。在 `packages/node/src/agent/codex/native-driver.test.ts:343`（旧 V1 仓，见 Git 历史 `a4b6784e`），预期目录中有 0 个 .env，实际看到 1 个。见 [#559 的基线复现](aiclaw-host-groups-acceptance.md#失败与复跑)和 [#560 的同项记录](aiclaw-host-images-acceptance.md#回归与复跑记录)。本次单文件复跑 42/42。另将 #151 原合并点导出到新目录，做相同的冻结离线安装后执行单文件，同样 42/42。两端 packages/node 的树均为 `4115071627bedc6cbe8f69c96f84785252ad0d55`。该竞态仍有调度不确定性，本票未修复。
+
+> 历史注记：旧 V1 包（`@aichat/node`、`aichat-claw`）与 `0.3.5` 契约校验器已于 `#584` 清理；以下两条仅记录当时复跑命令，如需执行请切回 Git 历史 `a4b6784e`。
 
 ```bash
 pnpm --filter @aichat/node test:run --no-file-parallelism src/agent/codex/native-driver.test.ts

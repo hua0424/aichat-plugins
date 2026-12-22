@@ -77,6 +77,6 @@ Host 本机约定为实例配置 `mockMarkdownResult: true` 且 origin 使用回
 
 ## 样例与验证
 
-[固定正反样例](aiclaw-mock-markdown-result-v1-examples.json)含生成式正文、期望摘要及 HTTP/恢复场景。仓库根目录执行 `python3 docs/validate-aiclaw-mock-markdown-result.py`，仅需 Python 3 标准库和仓库文件。线上的并发和进程崩溃断言由 [mock 验收](aiclaw-server-v2-verification.md#markdown-结果附件-mock-验收) 执行；此离线校验覆盖协议标识、固定字节和摘要向量、结构及本协议的链接。
+[固定正反样例](../tests/fixtures/aiclaw-mock-markdown-result-v1-examples.json)含生成式正文、期望摘要及 HTTP/恢复场景。仓库根目录执行 `python3 scripts/validate-aiclaw-mock-markdown-result.py`，仅需 Python 3 标准库和仓库文件。线上的并发和进程崩溃断言由 [mock 验收](aiclaw-server-v2-verification.md#markdown-结果附件-mock-验收) 执行；此离线校验覆盖协议标识、固定字节和摘要向量、结构及本协议的链接。
 
 后端就绪后，对照能力声明和路由、run/连接/成员授权、协议及错误映射、摘要域和历史记录兼容、对象存储与发布事务、配额和保留期、下载完整性和 HuLa 的消息投影。再用真实双副本和客户端验证 [首次对外开放](aiclaw-server-v2-verification.md#首次对外开放验收)。

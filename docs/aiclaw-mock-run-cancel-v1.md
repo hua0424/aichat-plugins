@@ -8,4 +8,4 @@ mock 以 requestId 关联原 socket，在派发前和答复前复核。mock.run.
 
 排队时封住 GO，打开中阻止 prompt，运行中只向原执行单元请求中断并关闭题卡。受理后仍占槽，直至可证明未开始或原回合已结束且单元无遗留工作。自然完成可先胜出，只有终态证据确定后才提交结果。原题卡按 interactionId 取消仍使用 questions v1。查询、停止取证与本机命令彼此独立。
 
-[正反例](aiclaw-mock-run-cancel-v1-examples.json) · [校验器](validate-aiclaw-mock-run-cancel.mjs)
+[正反例](../tests/fixtures/aiclaw-mock-run-cancel-v1-examples.json) · [校验器](../scripts/validate-aiclaw-mock-run-cancel.mjs)

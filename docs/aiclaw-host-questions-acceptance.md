@@ -1,6 +1,6 @@
 # AIClaw Host 业务问答离线验收
 
-[任务 #556](https://github.com/huaaichat/aichatoverview/issues/556) 以 #146 合并点 `eebcfbd6917448cbdf681bf7bfdbdd67ee5bfe59` 为基线。[回环问答 v1](aiclaw-mock-questions-v1.md) 含协商、身份、时限与[正反向量](aiclaw-mock-questions-v1-examples.json)。Host、受管执行器和 CLI 使用 Linux 真实进程。独立 mock 监听 127.0.0.1，执行器只接触合成配置和输入。直连夹具仅导入 Node 内置模块，另一条路径在内置 OAR 0.147.0 包装器注册可控 Runtime，经公开 kernel、promptAndWait 和 answerQuestion 执行。
+[任务 #556](https://github.com/huaaichat/aichatoverview/issues/556) 以 #146 合并点 `eebcfbd6917448cbdf681bf7bfdbdd67ee5bfe59` 为基线。[回环问答 v1](aiclaw-mock-questions-v1.md) 含协商、身份、时限与[正反向量](../tests/fixtures/aiclaw-mock-questions-v1-examples.json)。Host、受管执行器和 CLI 使用 Linux 真实进程。独立 mock 监听 127.0.0.1，执行器只接触合成配置和输入。直连夹具仅导入 Node 内置模块，另一条路径在内置 OAR 0.147.0 包装器注册可控 Runtime，经公开 kernel、promptAndWait 和 answerQuestion 执行。
 
 ## 复跑
 
@@ -13,20 +13,17 @@ pnpm -v
 pnpm install --offline --frozen-lockfile --ignore-scripts
 pnpm build
 pnpm lint
-node --check packages/node/dist/cli.js
-node --check packages/claw/dist/index.js
 node --check packages/aiclaw-host/dist/cli.js
 node --check packages/aiclaw-host/examples/preview-client.mjs
 node --check packages/aiclaw-host/examples/question-client.mjs
-python3 docs/validate-aiclaw-contract.py
-python3 docs/validate-aiclaw-mock-markdown-result.py
-node docs/validate-aiclaw-mock-run-preview.mjs
-node docs/validate-aiclaw-mock-questions.mjs
+python3 scripts/validate-aiclaw-mock-markdown-result.py
+node scripts/validate-aiclaw-mock-run-preview.mjs
+node scripts/validate-aiclaw-mock-questions.mjs
 git diff eebcfbd6917448cbdf681bf7bfdbdd67ee5bfe59 HEAD --check
 pnpm --filter @aiclaw/host test:run
-pnpm --filter @aichat/node test:run
-pnpm --filter aichat-claw test:run
 ```
+
+> 历史注记：旧 V1 包（`@aichat/node`、`aichat-claw`）与 `0.3.5` 契约校验器 `validate-aiclaw-contract.py` 已于 `#584` 清理，如需复跑当时旧回归请切回 Git 历史 `a4b6784e`。
 
 可单独执行 `node --test packages/aiclaw-host/test/questions.test.mjs`。问答套件 27 项，和原有 74 项一起执行。静态校验覆盖 3 个有效提交、4 个无效信封、7 个非法题组和 7 个非法答案。
 

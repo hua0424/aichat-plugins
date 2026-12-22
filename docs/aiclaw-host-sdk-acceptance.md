@@ -48,15 +48,15 @@ verify.sh 内建 author 生命周期检查和 consumer.ts 正反类型检查。�
 继续在上述 source/ 目录中串行执行。真实 Host 使用独立回环 mock，合成账户和临时 HOME。支持设置 TMPDIR 为独立可写的临时目录。逐套单独记录退出码、用时和完整输出，失败时保留该轮并重跑完整套件。
 
 ```bash
-for f in packages/node/dist/cli.js packages/claw/dist/index.js packages/aiclaw-host/dist/cli.js packages/aiclaw-host/{examples,test,compat}/*.mjs
+for f in packages/host-adapter-sdk/dist/*.js packages/host-echo/dist/*.js packages/aiclaw-host/dist/cli.js packages/aiclaw-host/{examples,test,compat}/*.mjs
 do
   node --check "$f"
 done
-for f in docs/validate-aiclaw-*.py; do python3 "$f"; done
-for f in docs/validate-aiclaw-mock-*.mjs; do node "$f"; done
+for f in scripts/validate-aiclaw-*.py; do python3 "$f"; done
+for f in scripts/validate-aiclaw-mock-*.mjs; do node "$f"; done
 node --test --test-concurrency=1 packages/aiclaw-host/test/*.test.mjs
-pnpm --filter @aichat/node test:run --no-file-parallelism
-pnpm --filter aichat-claw test:run --no-file-parallelism
 ```
+
+> 历史注记：旧 V1 包（`@aichat/node`、`aichat-claw`）与 `0.3.5` 契约校验器已于 `#584` 清理，如需复跑当时旧回归请切回 Git 历史 `a4b6784e`。
 
 沿用十套协议，无新增线上扩约。原 195 项和新增 2 项同轮执行。包括 [INLINE](aiclaw-host-inline-acceptance.md)、[Markdown](aiclaw-host-markdown-acceptance.md)、[增量](aiclaw-host-preview-acceptance.md)、[问答](aiclaw-host-questions-acceptance.md)、[管理](aiclaw-host-management-acceptance.md)、[频道](aiclaw-host-channels-acceptance.md)、[群组](aiclaw-host-groups-acceptance.md)、[图片](aiclaw-host-images-acceptance.md)、[主动社交](aiclaw-host-social-acceptance.md)和[中断恢复](aiclaw-host-recovery-acceptance.md)。受管图片与主动社交正向测试在 Host 全套执行，外部包套件验证缺能力的边界。未测真实 Server、模型、账号、真实代理、部署、发布或跨平台行为。

@@ -50,4 +50,4 @@ SPI 只接受带 `visibility: "public"` 的 `thinking_summary`。OAR 0.147.0 的
 - Host 在最后一个增量之后先持久化完整终稿，再通过健康连接作一次 fence，最多等 250 毫秒后继续 outbox 提交。mock 用 `through` 检查完整前缀，包括最后一帧。fence ACK 只代表 mock 处理到该边界。读者慢、fence 丢失或换连时，完整终稿仍具有优先权。
 - mock 忽略坏帧、不匹配的角色、协议、归属和连接代次，以及终态后的全部增量。插件通道无需逐条 ACK。终稿发布时立即释放暂态事件，重复 POST 或 query 仍沿用原有幂等规则。单独的读者路由和 WS 类型限于回环 mock。
 
-[正反样例](aiclaw-mock-run-preview-v1-examples.json)由 `node docs/validate-aiclaw-mock-run-preview.mjs` 复跑。[双适配器验收与独立消费示例](aiclaw-host-preview-acceptance.md)。
+[正反样例](../tests/fixtures/aiclaw-mock-run-preview-v1-examples.json)由 `node scripts/validate-aiclaw-mock-run-preview.mjs` 复跑。[双适配器验收与独立消费示例](aiclaw-host-preview-acceptance.md)。

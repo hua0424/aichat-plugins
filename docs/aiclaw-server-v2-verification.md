@@ -1,6 +1,6 @@
 # Server V2 契约验收规格
 
-从 [V2 详设](aiclaw-server-v2-design.md) 开始。加载 [样例集](aiclaw-server-v2-examples.json) 时校验 protocol 与 contractCommit；样例 `wire` 项生成实际帧，`http` 项生成实际请求，`resultVectors` 按 recipe 生成正文。每个测试使用新数据根及随机回环端口，重启类场景只重用本场景数据根。测试用票据和实例密钥为专用哑值。测试规格和样例为静态交付。V2 样例中的 `markdownResultExtension` 保留 #142 的草案向量；本轮附件用[固定版本样例](aiclaw-mock-markdown-result-v1-examples.json)。
+从 [V2 详设](aiclaw-server-v2-design.md) 开始。加载 [样例集](../tests/fixtures/aiclaw-server-v2-examples.json) 时校验 protocol 与 contractCommit；样例 `wire` 项生成实际帧，`http` 项生成实际请求，`resultVectors` 按 recipe 生成正文。每个测试使用新数据根及随机回环端口，重启类场景只重用本场景数据根。测试用票据和实例密钥为专用哑值。测试规格和样例为静态交付。V2 样例中的 `markdownResultExtension` 保留 #142 的草案向量；本轮附件用[固定版本样例](../tests/fixtures/aiclaw-mock-markdown-result-v1-examples.json)。
 
 ## 对向夹具的实施顺序
 
@@ -38,6 +38,14 @@ T05 例 `drop-ack=1/0/0`、`drop-receipt=2/1/1`、`on-deadline=1/1/1`、`after-d
 | 公共事件和内部回答 | 重复 seq、错误 attempt、错 turn、关闭后回调均无投影；无流式时正常交终稿。Codex 原始 request ID 只在原 Session 写出一次，覆盖双作答、非原发起人、逾期、撤回、写回不明、权限审批；OpenCode 默认无同轮题卡，echo 无工具、无题卡。工具模式用实际注入、等待和回写消费证据启用。用线上帧白名单断言零新增流式、题卡、回答或取消帧。 |
 | 停止与故障 | 注入 cancel 受理但仍执行、原生流中断、单元主进程已退出但后代存活、缺 nativeRef、旧 ID 重用、晚到终稿。无充分证据报非终态 UNKNOWN 并保持槽，禁止重置或改适配器重跑；原回合与后代已证实停止才清槽，已有终稿只幂等回传。 |
 | 历史和媒体降级 | 历史从本机白名单分页，查询不打开 Session，echo 重启后保留已落历史。图片只进通过探测与握手的组合，插入坏附件或对 echo 发图片均零 prompt。检查脱敏、实例隔离与账本身份不经过适配器。 |
+
+### 真实插件与双适配器完成门槛
+
+以下约束归并自原 `#552` 历史 Issue 草稿（`aiclaw-real-plugin-issue-draft.md`，留存于 Git 历史 `a4b6784e`）：
+
+- 两条适配路径共享 mock Server、transport、ledger 与 GO。未持久化 `runId` 时零 prompt；重复投递、回执/终态响应丢失、换连与崩溃恢复后，同一投递最多一次 prompt、最多一条回复；缺停止证据保留原槽。
+- 两个可用 Codex 实现按[默认路由矩阵](#双-codex-默认路由)验证发现、选择、配置原子保存与会话锁。可选能力按版本探测，echo 纯文本通过；配置漂移、未验证权限及坏媒体零 prompt，并覆盖跨实例访问、撤权、最小环境及 IPC。
+- [双适配器共用契约](#双适配器共用契约)从干净环境用固定版本、夹具和命令可复跑。记录请求关联、授权围栏、调用计数、终态及进程证据，区分静态校验与真实插件进程执行。Server 侧完成依据为独立 mock，生产首发执行独立的[上线门槛](#首次对外开放验收)；[插件/mock Markdown 结果附件 v1](aiclaw-mock-markdown-result-v1.md) 单独交付协议和离线校验（完整回环验收见 [Markdown 验收](aiclaw-host-markdown-acceptance.md)），跨端映射留待后端重构完成后处理（见 [交接和决策](aiclaw-server-v2-handoff.md)）。
 
 ### 双 Codex 默认路由
 

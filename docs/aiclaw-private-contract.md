@@ -94,8 +94,7 @@ git archive "$head" | tar xf - -C "$root/source"
   export NODE_OPTIONS="--require=$PWD/packages/aiclaw-host/compat/offline.cjs"
   pnpm install --offline --frozen-lockfile --ignore-scripts
   pnpm build
-  node --check packages/node/dist/cli.js
-  node --check packages/claw/dist/index.js
+  node --check packages/aiclaw-host/dist/cli.js
   unset NODE_OPTIONS
   node --test --test-concurrency=1 packages/aiclaw-host/test/private-replay.test.mjs
 )

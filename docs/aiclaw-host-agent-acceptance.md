@@ -36,7 +36,8 @@
 ```bash
 set -euo pipefail
 test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-git diff --exit-code 40d1577cc3dc76f92223271deec2438c16be364e HEAD -- packages/node packages/claw pnpm-lock.yaml
+# 历史基线对比（#584 已清理旧 V1 包；如需复核当时状态请切回 a4b6784e）
+# git diff --exit-code 40d1577cc3dc76f92223271deec2438c16be364e HEAD -- packages/node packages/claw pnpm-lock.yaml
 env -i HOME="$TEST_HOME" PATH="$TEST_TOOLS:/usr/bin:/bin" LANG=C.UTF-8 \
   COREPACK_ENABLE_NETWORK=0 pnpm_config_offline=true pnpm_config_manage_package_manager_versions=false \
   bash packages/aiclaw-host/native/linux-suite.sh

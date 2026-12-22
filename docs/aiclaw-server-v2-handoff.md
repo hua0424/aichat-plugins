@@ -1,6 +1,6 @@
 # Server V2 交接与决策
 
-开发入口为 [Server V2 详设](aiclaw-server-v2-design.md)，先按 [验收规格](aiclaw-server-v2-verification.md) 复用 [V2 正反样例](aiclaw-server-v2-examples.json)。0.3.5 的 [详细设计](aiclaw-host-v1-design.md)、[二审交接](aiclaw-host-v1-review-handoff.md)、[旧契约](aiclaw-host-v1-contract.json) 与 [旧校验器](validate-aiclaw-contract.py) 保持原样。真实插件后续工作见 [Issue 草稿](aiclaw-real-plugin-issue-draft.md)。旧稿的 T 编号与伞仓 04 独立。
+开发入口为 [Server V2 详设](aiclaw-server-v2-design.md)，先按 [验收规格](aiclaw-server-v2-verification.md) 复用 [V2 正反样例](../tests/fixtures/aiclaw-server-v2-examples.json)。原 0.3.5 历史稿（详细设计、二审交接、旧契约与旧校验器 `validate-aiclaw-contract.py`）已于 `#584` 清理，留存于 Git 历史 `a4b6784e`。真实插件与双适配器完成门槛已归并至 [双适配器共用契约](aiclaw-server-v2-verification.md#双适配器共用契约) 与 [双 Codex 默认路由](aiclaw-server-v2-verification.md#双-codex-默认路由)（原 `#552` 历史草稿 `aiclaw-real-plugin-issue-draft.md` 已于 `#584` 清理，留存于 Git 历史 `a4b6784e`）。旧稿的 T 编号与伞仓 04 独立。
 
 ## 固定版本与差异
 
@@ -9,7 +9,7 @@
 | 伞仓 master / 附件 c7d51e4b | 2026-12-12 只读查询远端 master 为 `c7d51e4bfe6a857506415366115eb0213e4fa5ed`，与附件固定头相同。GitHub 原文件与本地同提交 Git blob 内容 SHA-256 均为 `3be911c6f2ad3e5bf5e69c7dde79ccd791d723c11952e2755d06d29d38a0acac`。 | 03 无版本差异；按路线 A 极简 V1 和 §2.4、§4–5，结合 01 首次许可以及 04 T05–T10。 |
 | HuLa-Server #544 / PR #140 | 合入 `54cfd789280db0e0aa8a425f5aaf808afd02f18e` 与复审 `cf4bbc1add82f1f4c1928b6c36896af0e841451e` 的 Git tree 都是 `19935816eef17fd6e6b4a2e640b3522e09ea007b`，读后者本地干净检出。 | 实现补全了 03 未列出的精确 frame payload、状态字段、请求回显规则和错误映射。 |
 | #543 / PR #550 | 固定夹具 `d466338098a59747b430a5d1a205c2fc7ff9ff70`、合入 `7407dfaa717c204e96af1879fdc496c3c2243e85`、现 master 的 `tools/plugins-mock` tree 均为 `373d70e37e4b6ac59722acb5b7133967c0cf7ad7`。 | HEAD+Range 旧自检期待 206/Content-Range，#544 和 03 为 200/全长/无正文。反向 ping 及其 requestId 是夹具对 mock 插件的额外回归，#544 正向保活 pong 没有 requestId。history item 是夹具投影，不能据此推定 Server 已冻结共用 schema。 |
-| 插件工作区与附件 | 插件 Git HEAD `7047d9ba8a9887d3d6df6214b96ddf0c0a51db76`。review.zip 内 15 个归档文件经 SHA256SUMS 检验通过，工作区四个 0.3.5 docs 文件与 candidate 相同。 | V2 只新增设计、验收和样例，README 指向新入口，保留历史原版。 |
+| 插件工作区与附件 | 插件 Git HEAD `7047d9ba8a9887d3d6df6214b96ddf0c0a51db76`。review.zip 内 15 个归档文件经 SHA256SUMS 检验通过，当时工作区四个 0.3.5 docs 文件与 candidate 相同（后于 `#584` 清理，留存于 Git 历史 `a4b6784e`）。 | V2 当时只新增设计、验收和样例，README 指向新入口，保留历史原版。 |
 
 来源 [03 固定版](https://github.com/huaaichat/aichatoverview/blob/c7d51e4bfe6a857506415366115eb0213e4fa5ed/docs/design/aichat-v2-refactor/03-api-ws-plugin-contract.md) · [01](https://github.com/huaaichat/aichatoverview/blob/c7d51e4bfe6a857506415366115eb0213e4fa5ed/docs/design/aichat-v2-refactor/01-architecture.md) · [04](https://github.com/huaaichat/aichatoverview/blob/c7d51e4bfe6a857506415366115eb0213e4fa5ed/docs/design/aichat-v2-refactor/04-implementation-verification.md) · [#543 源码](https://github.com/huaaichat/aichatoverview/tree/d466338098a59747b430a5d1a205c2fc7ff9ff70/tools/plugins-mock) · [#544 合入树](https://github.com/hua0424/HuLa-Server/tree/54cfd789280db0e0aa8a425f5aaf808afd02f18e/aichat-server-v2/src/main/java/io/huaaichat/v2)。
 

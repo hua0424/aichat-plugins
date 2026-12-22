@@ -52,17 +52,15 @@ pnpm -v
 pnpm install --offline --frozen-lockfile --ignore-scripts
 pnpm build
 pnpm lint
-node --check packages/node/dist/cli.js
-node --check packages/claw/dist/index.js
 node --check packages/aiclaw-host/dist/cli.js
 node --check packages/aiclaw-host/examples/preview-client.mjs
 pnpm --filter @aiclaw/host test:run
-pnpm --filter @aichat/node --filter aichat-claw test:run
-python3 docs/validate-aiclaw-contract.py
-python3 docs/validate-aiclaw-mock-markdown-result.py
-node docs/validate-aiclaw-mock-run-preview.mjs
+python3 scripts/validate-aiclaw-mock-markdown-result.py
+node scripts/validate-aiclaw-mock-run-preview.mjs
 git diff ae816d54e6e0e2648fec5d1d208f59e6f298c861 HEAD --check
 ```
+
+> 历史注记：旧 V1 包（`@aichat/node`、`aichat-claw`）与 `0.3.5` 契约校验器 `validate-aiclaw-contract.py` 已于 `#584` 清理，如需复跑当时旧回归请切回 Git 历史 `a4b6784e`。
 
 单独复跑增量并获得本机时延和峰值，用 `node --test packages/aiclaw-host/test/preview.test.mjs`。测试运行真实编译 Host 入口和受管执行器。独立 HTTP/WS mock 监听 `127.0.0.1`，读者用合成令牌访问实际 HTTP。直连夹具扩展 echo 1.0.0 的 SPI 事件，完整终稿仍由 echo `run()` 生成。内置 OAR 通过公开 kernel 的可控 Session 运行同一份脚本。各进程使用临时目录和合成环境。
 

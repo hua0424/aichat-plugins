@@ -2,18 +2,18 @@
   "name": "aichat-plugins",
   "version": "0.1.0",
   "private": true,
-  "description": "HuLa-Server 与 AI 助手（openclaw 等）的通讯桥接服务 — monorepo",
+  "description": "AIClaw Host、Host Adapter SDK 与示例适配器 — monorepo",
   "type": "module",
   "packageManager": "pnpm@11.9.0",
   "scripts": {
-    "dev": "pnpm -r --filter @aichat/node dev",
+    "dev": "pnpm --filter @aiclaw/host... build && node packages/aiclaw-host/dist/cli.js start",
     "build": "pnpm -r build",
     "lint": "pnpm -r lint",
-    "test": "pnpm -r test",
-    "test:run": "pnpm -r test:run"
+    "test": "pnpm -r --if-present test",
+    "test:run": "pnpm -r --if-present test:run",
+    "validate:mock": "python3 scripts/validate-aiclaw-mock-markdown-result.py && node scripts/validate-aiclaw-mock-run-preview.mjs && node scripts/validate-aiclaw-mock-questions.mjs && node scripts/validate-aiclaw-mock-management.mjs && node scripts/validate-aiclaw-mock-channels.mjs && node scripts/validate-aiclaw-mock-groups.mjs && node scripts/validate-aiclaw-mock-images.mjs && node scripts/validate-aiclaw-mock-social.mjs && node scripts/validate-aiclaw-mock-run-cancel.mjs"
   },
   "devDependencies": {
-    "typescript": "^5.7.0",
-    "vitest": "^2.1.8"
+    "typescript": "^5.7.0"
   }
 }

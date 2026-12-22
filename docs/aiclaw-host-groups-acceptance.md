@@ -1,6 +1,6 @@
 # AIClaw 群准入与撤权离线验收
 
-[#559](https://github.com/huaaichat/aichatoverview/issues/559) 以 #149 合并点 `a56e4b9c064f517e9d784b7e3cb73f27dbf0d6f8` 为基线。代码提交 `3073c6ff7c38ad16bcb5002200f88abff9266027`。附[群准入 v1](aiclaw-mock-groups-v1.md)、[样例](aiclaw-mock-groups-v1-examples.json)和[进程测试](../packages/aiclaw-host/test/groups.test.mjs)。
+[#559](https://github.com/huaaichat/aichatoverview/issues/559) 以 #149 合并点 `a56e4b9c064f517e9d784b7e3cb73f27dbf0d6f8` 为基线。代码提交 `3073c6ff7c38ad16bcb5002200f88abff9266027`。附[群准入 v1](aiclaw-mock-groups-v1.md)、[样例](../tests/fixtures/aiclaw-mock-groups-v1-examples.json)和[进程测试](../packages/aiclaw-host/test/groups.test.mjs)。
 
 ## 干净离线复跑
 
@@ -17,21 +17,18 @@ pnpm -v
 pnpm install --offline --frozen-lockfile --ignore-scripts
 pnpm build
 pnpm lint
-for f in packages/node/dist/cli.js packages/claw/dist/index.js packages/aiclaw-host/dist/cli.js packages/aiclaw-host/examples/*.mjs
+for f in packages/host-adapter-sdk/dist/*.js packages/host-echo/dist/*.js packages/aiclaw-host/dist/cli.js packages/aiclaw-host/examples/*.mjs
 do
   node --check "$f"
 done
-python3 docs/validate-aiclaw-contract.py
-python3 docs/validate-aiclaw-mock-markdown-result.py
-for f in docs/validate-aiclaw-mock-*.mjs
+python3 scripts/validate-aiclaw-mock-markdown-result.py
+for f in scripts/validate-aiclaw-mock-*.mjs
 do
   node "$f"
 done
 node packages/aiclaw-host/examples/groups.mjs
 node packages/aiclaw-host/examples/channels.mjs
 node --test --test-concurrency=1 packages/aiclaw-host/test/*.test.mjs
-pnpm --filter @aichat/node test:run
-pnpm --filter aichat-claw test:run
 ```
 
 单独复验新增项用 `node --test packages/aiclaw-host/test/groups.test.mjs`。[示例](../packages/aiclaw-host/examples/groups.mjs)在临时 HOME 运行真实 CLI serve 和执行器子进程。独立 HTTP/WS mock 在测试客户端进程监听 127.0.0.1 随机端口，合成身份和 SQLite 数据随夹具清理。默认邀请返回 403。Server 开启、主人预设、群管理员邀请后，主会话 OAR 收到一条完整回复。Bob 在子频道向直连实例提问，Alice 看到 BUSY。Bob 退群触发系统取消，旧答案返回 404。主会话可读 DONE 及终稿，关闭后子频道读返回 404。
@@ -65,9 +62,9 @@ pnpm --filter aichat-claw test:run
 
 上述代码提交导出后，冻结安装下载数为零。五包 build 和 lint、三个编译入口、五个示例语法检查、两个可执行示例、原六套和新增协议校验均通过。新校验器覆盖 25 条群命令、7 组点名、7 组撤权和 7 组许可样例。串行全套中 #558 的 9 项与这里新增的 14 项均通过。
 
-干净运行 Host 133/133（原 119 项和新增 14 项），耗时 470.32 秒，无跳过。OpenClaw 33/33。旧 Node 首次和整套复跑均为 1272 项通过、13 项跳过、1 项失败。失败用例 `keeps conflict input proof unknown, without a grant, resend or implicit interrupt` 在 [native-driver.test.ts 第 343 行](../packages/node/src/agent/codex/native-driver.test.ts#L343) 期望目录中有 0 个 .env 文件，实际看到 1 个。单独跑该文件也是 41 项通过、1 项失败。另用同工具链从 #149 合并点全新导出、冻结离线安装和构建，单文件同样在该断言失败（41/42）。本票未改动旧 Node、OpenClaw 或锁文件。关闭 Vitest 文件并行后整套通过，1273 项通过、13 项跳过，耗时 144.54 秒。其中该单文件 42/42 通过。该结果不排除原用例在其他调度下再次失败。
+干净运行 Host 133/133（原 119 项和新增 14 项），耗时 470.32 秒，无跳过。OpenClaw 33/33。旧 Node 首次和整套复跑均为 1272 项通过、13 项跳过、1 项失败。失败用例 `keeps conflict input proof unknown, without a grant, resend or implicit interrupt` 在 `packages/node/src/agent/codex/native-driver.test.ts:343`（旧 V1 仓，见 Git 历史 `a4b6784e`）期望目录中有 0 个 .env 文件，实际看到 1 个。单独跑该文件也是 41 项通过、1 项失败。另用同工具链从 #149 合并点全新导出、冻结离线安装和构建，单文件同样在该断言失败（41/42）。本票未改动旧 Node、OpenClaw 或锁文件。关闭 Vitest 文件并行后整套通过，1273 项通过、13 项跳过，耗时 144.54 秒。其中该单文件 42/42 通过。该结果不排除原用例在其他调度下再次失败。
 
-在本票已构建的检出目录运行以下两条追加命令。对照验证将上文 git archive 的 HEAD 换为 `a56e4b9c064f517e9d784b7e3cb73f27dbf0d6f8` 并重复安装、构建和第一条命令。
+> 历史注记：旧 V1 包（`@aichat/node`、`aichat-claw`）与 `0.3.5` 契约校验器已于 `#584` 清理；以下两条仅记录当时复跑命令，如需执行请切回 Git 历史 `a4b6784e`。
 
 ```bash
 pnpm --filter @aichat/node test:run src/agent/codex/native-driver.test.ts

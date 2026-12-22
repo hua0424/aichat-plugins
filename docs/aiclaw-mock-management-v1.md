@@ -1,6 +1,6 @@
 # AIClaw 回环主机管理与历史 v1
 
-对应 [#557](https://github.com/huaaichat/aichatoverview/issues/557)。[正反样例](aiclaw-mock-management-v1-examples.json)由[独立校验器](validate-aiclaw-mock-management.mjs)分别调用 Host 和 mock 的验证逻辑。[验收与复跑](aiclaw-host-management-acceptance.md)使用真实 CLI 和合成身份。
+对应 [#557](https://github.com/huaaichat/aichatoverview/issues/557)。[正反样例](../tests/fixtures/aiclaw-mock-management-v1-examples.json)由[独立校验器](../scripts/validate-aiclaw-mock-management.mjs)分别调用 Host 和 mock 的验证逻辑。[验收与复跑](aiclaw-host-management-acceptance.md)使用真实 CLI 和合成身份。
 
 ## 协商和身份
 

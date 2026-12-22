@@ -1,6 +1,6 @@
 # AIClaw 图片 v1 回环协议
 
-[#560](https://github.com/huaaichat/aichatoverview/issues/560) 的插件侧实验协议，只适用于本地 HTTP/WS mock。[固定正反例](aiclaw-mock-images-v1-examples.json)可用 `node docs/validate-aiclaw-mock-images.mjs` 对照 mock 与编译后的 Host 校验。[进程验收](aiclaw-host-images-acceptance.md)含端到端命令。
+[#560](https://github.com/huaaichat/aichatoverview/issues/560) 的插件侧实验协议，只适用于本地 HTTP/WS mock。[固定正反例](../tests/fixtures/aiclaw-mock-images-v1-examples.json)可用 `node scripts/validate-aiclaw-mock-images.mjs` 对照 mock 与编译后的 Host 校验。[进程验收](aiclaw-host-images-acceptance.md)含端到端命令。
 
 ## 开启和边界
 

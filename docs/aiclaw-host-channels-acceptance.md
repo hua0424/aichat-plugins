@@ -1,6 +1,6 @@
 # AIClaw 私聊与群频道离线验收
 
-[#558](https://github.com/huaaichat/aichatoverview/issues/558) 以 #148 合并点 `ce88a178e29eca7129ba62342b48597eed430da2` 为基线。代码提交 `d72752d3cfd50719eb5d66a7e22fbf9bd0f63bc4`。[频道 v1](aiclaw-mock-channels-v1.md)说明协商、身份、代次与重试。[正反样例](aiclaw-mock-channels-v1-examples.json)由[校验器](validate-aiclaw-mock-channels.mjs)对照 Host 与 mock 执行。
+[#558](https://github.com/huaaichat/aichatoverview/issues/558) 以 #148 合并点 `ce88a178e29eca7129ba62342b48597eed430da2` 为基线。代码提交 `d72752d3cfd50719eb5d66a7e22fbf9bd0f63bc4`。[频道 v1](aiclaw-mock-channels-v1.md)说明协商、身份、代次与重试。[正反样例](../tests/fixtures/aiclaw-mock-channels-v1-examples.json)由[校验器](../scripts/validate-aiclaw-mock-channels.mjs)对照 Host 与 mock 执行。
 
 ## 复跑
 
@@ -23,20 +23,17 @@ node packages/aiclaw-host/examples/channels.mjs
 
 ```bash
 pnpm lint
-node --check packages/node/dist/cli.js
-node --check packages/claw/dist/index.js
 node --check packages/aiclaw-host/dist/cli.js
 for f in packages/aiclaw-host/examples/*.mjs; do node --check "$f"; done
-python3 docs/validate-aiclaw-contract.py
-python3 docs/validate-aiclaw-mock-markdown-result.py
-node docs/validate-aiclaw-mock-run-preview.mjs
-node docs/validate-aiclaw-mock-questions.mjs
-node docs/validate-aiclaw-mock-management.mjs
-node docs/validate-aiclaw-mock-channels.mjs
+python3 scripts/validate-aiclaw-mock-markdown-result.py
+node scripts/validate-aiclaw-mock-run-preview.mjs
+node scripts/validate-aiclaw-mock-questions.mjs
+node scripts/validate-aiclaw-mock-management.mjs
+node scripts/validate-aiclaw-mock-channels.mjs
 node --test --test-concurrency=1 packages/aiclaw-host/test/*.test.mjs
-pnpm --filter @aichat/node test:run
-pnpm --filter aichat-claw test:run
 ```
+
+> 历史注记：旧 V1 包（`@aichat/node`、`aichat-claw`）与 `0.3.5` 契约校验器 `validate-aiclaw-contract.py` 已于 `#584` 清理，如需复跑当时旧回归请切回 Git 历史 `a4b6784e`。
 
 ## 进程证据
 

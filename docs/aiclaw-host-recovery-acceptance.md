@@ -24,13 +24,12 @@ export pnpm_config_workspace_concurrency=1
 pnpm install --offline --frozen-lockfile --ignore-scripts
 pnpm build
 pnpm lint
-for f in packages/node/dist/cli.js packages/claw/dist/index.js packages/aiclaw-host/dist/cli.js packages/aiclaw-host/examples/*.mjs packages/aiclaw-host/test/*.mjs
+for f in packages/host-adapter-sdk/dist/*.js packages/host-echo/dist/*.js packages/aiclaw-host/dist/cli.js packages/aiclaw-host/examples/*.mjs packages/aiclaw-host/test/*.mjs
 do
   node --check "$f"
 done
-python3 docs/validate-aiclaw-contract.py
-python3 docs/validate-aiclaw-mock-markdown-result.py
-for f in docs/validate-aiclaw-mock-*.mjs
+python3 scripts/validate-aiclaw-mock-markdown-result.py
+for f in scripts/validate-aiclaw-mock-*.mjs
 do
   node "$f"
 done
@@ -38,8 +37,6 @@ node --test --test-concurrency=1 packages/aiclaw-host/test/recovery.test.mjs
 node packages/aiclaw-host/examples/run-cancel.mjs
 node packages/aiclaw-host/examples/social.mjs
 node --test --test-concurrency=1 packages/aiclaw-host/test/*.test.mjs
-pnpm --filter @aichat/node test:run --no-file-parallelism
-pnpm --filter aichat-claw test:run --no-file-parallelism
 uptime
 ```
 
@@ -56,9 +53,10 @@ pnpm build
 uptime
 node --test packages/aiclaw-host/test/social.test.mjs
 node packages/aiclaw-host/examples/social.mjs
-pnpm --filter @aichat/node test:run --no-file-parallelism
 uptime
 ```
+
+> 历史注记：旧 V1 包（`@aichat/node`、`aichat-claw`）与 `0.3.5` 契约校验器已于 `#584` 清理，如需复跑当时旧回归请切回 Git 历史 `a4b6784e`。
 
 ## R2 撤权与启动边界
 
@@ -134,7 +132,7 @@ node --test --test-concurrency=1 --test-name-pattern='oar only the initiator|dir
 
 上述定向测试结束后，串行验证脚本在等候窗口内未获得低负载。16 核机器上，本次选择在一分钟负载低于 40 且 memory full avg10 低于 1% 时才启动下一套长回归。2026-12-13 01:48:40（上海）结束等候时负载 384.07，命令会话恢复时 02:01:23 仍为 456.34。未启动 #152 基线单轮 social.test.mjs、social.mjs 示例及旧 Node 全套，也未启动本分支 Host 183 项整套或旧 Node 全套。不能以开发定向结果、前序验收或不同轮次的并集判为通过。
 
-旧 Node 的 [native-driver conflict 既有波动](aiclaw-host-social-acceptance.md#失败与复跑) 本次未验证，不能归为本次新增失败或已消除。低负载时按开头命令完整补跑。若该项失败，保留该轮日志，同目录依次执行以下两条。
+旧 Node 的 [native-driver conflict 既有波动](aiclaw-host-social-acceptance.md#失败与复跑) 本次未验证，不能归为本次新增失败或已消除。以下两条为当时历史命令（旧 V1 包已于 `#584` 清理，如需执行请切回 Git 历史 `a4b6784e`）。
 
 ```bash
 pnpm --filter @aichat/node test:run --no-file-parallelism src/agent/codex/native-driver.test.ts
