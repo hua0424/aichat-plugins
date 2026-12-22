@@ -98,7 +98,7 @@ Windows x64 使用普通用户 PowerShell，保留包含空格和中文的构建
 
 ## 3. 发布检查与变更记录
 
-1.0.0 候选增加 macOS 进程组、Windows Job、npmNodeBin、doctor、监督退出和原生发布预演。保留 Host 与 SDK 的根 ESM 和类型入口、SPI 1、旧 Node/OpenClaw 包。仓库锁不变。候选按 OS 单独制作，Host 仅含清单、编译 JS 和声明（排除 oar.d.ts）、对应平台辅助文件。SDK 仅含清单及 index.js、index.d.ts。开发依赖、脚本、工作区协议、测试、日志和源码映射不进候选。24 个运行依赖版本和上游许可文件清单在 manifest.json，来自冻结树，声明范围为 MIT、ISC、Apache-2.0、BSD-2-Clause、BSD-3-Clause。离线测试依赖与夹具单独存放。
+1.0.0 候选增加 macOS 进程组、Windows Job、npmNodeBin、doctor、监督退出和原生发布预演。保留 Host 与 SDK 的根 ESM 和类型入口、SPI 1（旧 Node/OpenClaw 包当时保留，后于 `#584` 清理，见 Git 历史 `a4b6784e`）。仓库锁不变。候选按 OS 单独制作，Host 仅含清单、编译 JS 和声明（排除 oar.d.ts）、对应平台辅助文件。SDK 仅含清单及 index.js、index.d.ts。开发依赖、脚本、工作区协议、测试、日志和源码映射不进候选。24 个运行依赖版本和上游许可文件清单在 manifest.json，来自冻结树，声明范围为 MIT、ISC、Apache-2.0、BSD-2-Clause、BSD-3-Clause。离线测试依赖与夹具单独存放。
 
 @aiclaw/host 和 @aiclaw/host-adapter-sdk 维持 private 与 UNLICENSED。未获 scope 权属、版本可用性、许可证授权、二进制签名、全平台复测与发布授权。禁止发布这组三端同名同版本的预演包。正式发布前需确定统一装载各平台辅助文件的方式或单独平台依赖，复核上游授权与 notices、完整性、optional 依赖策略和实际 registry 解析，再独立审批。
 
@@ -106,6 +106,6 @@ Windows x64 使用普通用户 PowerShell，保留包含空格和中文的构建
 
 ## Linux 完整串行回归
 
-同步 [#156](https://github.com/hua0424/aichat-plugins/pull/156) 后以 `f779d3ede84275cc2bfabe243f5e3be5457470e7` 为差异基线，核对 `git diff --exit-code f779d3ede84275cc2bfabe243f5e3be5457470e7 HEAD -- packages/node pnpm-lock.yaml`。同一轮应覆盖 SDK 外部兼容 10 项、三次安装逐文件比对、十套协议、Host 206 项、native-driver.test.ts 单文件 48 项、旧 Node 全套 1279 项通过及 13 项既有跳过、OpenClaw 33 项。单文件与全套单列，要求零失败、无新增跳过。[主线独立复验](https://github.com/huaaichat/aichatoverview/issues/566#issuecomment-7666477747) 仅作对照。
+同步 [#156](https://github.com/hua0424/aichat-plugins/pull/156) 后当时以 `f779d3ede84275cc2bfabe243f5e3be5457470e7` 为差异基线（注：旧 V1 包与 `0.3.5` 历史校验器已于 `#584` 清理，如需复核历史差分请切回 `a4b6784e`）。当时同轮覆盖 SDK 外部兼容 10 项、三次安装逐文件比对、十套协议、Host 206 项、native-driver.test.ts 单文件 48 项、旧 Node 全套 1279 项通过及 13 项既有跳过、OpenClaw 33 项。单文件与全套单列，要求零失败、无新增跳过。[主线独立复验](https://github.com/huaaichat/aichatoverview/issues/566#issuecomment-7666477747) 仅作对照。
 
 另需 Python 3、util-linux script、GNU tar、实际 pnpm 11.9.0。两个 Linux 入口都在仓外空目录、无联网和自动切版环境预检真实 pnpm，并在隔离环境再核。若 PATH 仅有错误版本，先指定 `export AICLAW_PNPM=/absolute/path/to/preinstalled/11.9.0/bin/pnpm`，不自动安装。仓根执行 `bash packages/aiclaw-host/native/linux-suite.sh`。从当前提交干净导出，在单个临时目录留存 summary、SHA256SUMS、各 suite 本机原始日志、#563 kit.tar 和 native 目录。检查每条 exit=0 和实际断言数。十套协议沿用现有入口，未新增服务器协议。该命令不改变工作区或仓库设置。

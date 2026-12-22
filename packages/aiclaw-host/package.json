@@ -10,6 +10,7 @@
     }
   },
   "scripts": {
+    "start": "node dist/cli.js start",
     "build": "tsc && node native/build.mjs",
     "lint": "tsc --noEmit",
     "test:run": "node --test test/*.test.mjs",

@@ -1,6 +1,6 @@
 # AIClaw Host V2 INLINE 验收
 
-工作项 [huaaichat/aichatoverview#552](https://github.com/huaaichat/aichatoverview/issues/552)。实现使用 Linux 上的 Node 24 ESM、Host SPI 1.0.0、echo 1.0.0 和固定的 `@botiverse/oar@0.147.0`。已有 `aichat start` 和 OpenClaw 插件入口继续运行旧协议。V2 从独立的 `aiclaw-host start` 入口启动。
+工作项 [huaaichat/aichatoverview#552](https://github.com/huaaichat/aichatoverview/issues/552)。实现使用 Linux 上的 Node 24 ESM、Host SPI 1.0.0、echo 1.0.0 和固定的 `@botiverse/oar@0.147.0`。V2 从 `aiclaw-host start` 入口启动（原旧协议入口 `aichat start` 和 OpenClaw 插件已于 `#584` 清理，留存于 Git 历史 `a4b6784e`）。
 
 ## 干净工作区
 
@@ -10,16 +10,14 @@
 git rev-parse HEAD
 pnpm install --offline --frozen-lockfile --ignore-scripts
 pnpm build
-node --check packages/node/dist/cli.js
-node --check packages/claw/dist/index.js
 node --check packages/aiclaw-host/dist/cli.js
 pnpm lint
 pnpm --filter @aiclaw/host test:run
-pnpm --filter @aichat/node --filter aichat-claw test:run
-python3 docs/validate-aiclaw-contract.py
 python3 docs/validate-aiclaw-mock-markdown-result.py
 git diff --check
 ```
+
+> 历史注记：旧 V1 包（`@aichat/node`、`aichat-claw`）与 `0.3.5` 契约校验器 `validate-aiclaw-contract.py` 已于 `#584` 清理，如需复跑当时旧回归请切回 Git 历史 `a4b6784e`。
 
 测试启动实际编译产物 `packages/aiclaw-host/dist/cli.js`，Host 与执行器分别运行在独立 OS 进程中。HTTP/WS mock 在测试进程监听 `127.0.0.1`，独立记录授权、执行和结果计数。OAR 使用公开 registry、Session 和观察入口，假 Runtime 使用 OAR 的脚本 Session 生成运行记录。直连夹具包装固定版本的 SDK 示例 echo。两条路径均使用临时目录、合成配对信息和受控环境。mock 时钟可推进到交接的整 60 秒边界，或设置与 Host 相差 120 秒。
 

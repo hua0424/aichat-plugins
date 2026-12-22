@@ -25,22 +25,19 @@ git rev-parse HEAD
 node -v
 pnpm -v
 pnpm lint
-node --check packages/node/dist/cli.js
-node --check packages/claw/dist/index.js
 node --check packages/aiclaw-host/dist/cli.js
 node --check packages/aiclaw-host/examples/preview-client.mjs
 node --check packages/aiclaw-host/examples/question-client.mjs
 node --check packages/aiclaw-host/examples/management.mjs
-python3 docs/validate-aiclaw-contract.py
 python3 docs/validate-aiclaw-mock-markdown-result.py
 node docs/validate-aiclaw-mock-run-preview.mjs
 node docs/validate-aiclaw-mock-questions.mjs
 node docs/validate-aiclaw-mock-management.mjs
 git diff --check 6ee96b97666e1815fc59885f1b843243a47c32fa HEAD
 node --test --test-concurrency=1 packages/aiclaw-host/test/*.test.mjs
-pnpm --filter @aichat/node test:run
-pnpm --filter aichat-claw test:run
 ```
+
+> 历史注记：旧 V1 包（`@aichat/node`、`aichat-claw`）与 `0.3.5` 契约校验器 `validate-aiclaw-contract.py` 已于 `#584` 清理，如需复跑当时旧回归请切回 Git 历史 `a4b6784e`。
 
 ## 实测结果
 

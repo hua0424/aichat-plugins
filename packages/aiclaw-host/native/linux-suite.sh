@@ -34,7 +34,7 @@ run() {
 }
 syntax() {
   local file
-  for file in packages/node/dist/cli.js packages/claw/dist/index.js "$host"/dist/*.js "$host"/examples/*.mjs \
+  for file in packages/host-adapter-sdk/dist/*.js packages/host-echo/dist/*.js "$host"/dist/*.js "$host"/examples/*.mjs \
     "$host"/test/*.mjs "$host"/compat/*.{mjs,cjs} "$host"/native/*.{mjs,js}; do
     node --check "$file" || return 1
     echo "$file"
@@ -74,8 +74,5 @@ for file in docs/validate-aiclaw*.py; do run "$(basename "$file")" python3 "$fil
 for file in docs/validate-aiclaw-mock-*.mjs; do run "$(basename "$file")" node "$file"; done
 run agent-compatibility node --test "$host/test/agent-compatibility.test.mjs"
 run host node --test --test-concurrency=1 "$host"/test/*.test.mjs
-run driver pnpm --filter @aichat/node test:run --no-file-parallelism src/agent/codex/native-driver.test.ts
-run legacy-node pnpm --filter @aichat/node test:run --no-file-parallelism
-run openclaw pnpm --filter aichat-claw test:run --no-file-parallelism
 (cd "$root" && sha256sum summary *.log > SHA256SUMS)
 [[ ! -e "$root/failed" ]]

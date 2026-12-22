@@ -13,20 +13,17 @@ pnpm -v
 pnpm install --offline --frozen-lockfile --ignore-scripts
 pnpm build
 pnpm lint
-node --check packages/node/dist/cli.js
-node --check packages/claw/dist/index.js
 node --check packages/aiclaw-host/dist/cli.js
 node --check packages/aiclaw-host/examples/preview-client.mjs
 node --check packages/aiclaw-host/examples/question-client.mjs
-python3 docs/validate-aiclaw-contract.py
 python3 docs/validate-aiclaw-mock-markdown-result.py
 node docs/validate-aiclaw-mock-run-preview.mjs
 node docs/validate-aiclaw-mock-questions.mjs
 git diff eebcfbd6917448cbdf681bf7bfdbdd67ee5bfe59 HEAD --check
 pnpm --filter @aiclaw/host test:run
-pnpm --filter @aichat/node test:run
-pnpm --filter aichat-claw test:run
 ```
+
+> 历史注记：旧 V1 包（`@aichat/node`、`aichat-claw`）与 `0.3.5` 契约校验器 `validate-aiclaw-contract.py` 已于 `#584` 清理，如需复跑当时旧回归请切回 Git 历史 `a4b6784e`。
 
 可单独执行 `node --test packages/aiclaw-host/test/questions.test.mjs`。问答套件 27 项，和原有 74 项一起执行。静态校验覆盖 3 个有效提交、4 个无效信封、7 个非法题组和 7 个非法答案。
 

@@ -23,20 +23,17 @@ node packages/aiclaw-host/examples/channels.mjs
 
 ```bash
 pnpm lint
-node --check packages/node/dist/cli.js
-node --check packages/claw/dist/index.js
 node --check packages/aiclaw-host/dist/cli.js
 for f in packages/aiclaw-host/examples/*.mjs; do node --check "$f"; done
-python3 docs/validate-aiclaw-contract.py
 python3 docs/validate-aiclaw-mock-markdown-result.py
 node docs/validate-aiclaw-mock-run-preview.mjs
 node docs/validate-aiclaw-mock-questions.mjs
 node docs/validate-aiclaw-mock-management.mjs
 node docs/validate-aiclaw-mock-channels.mjs
 node --test --test-concurrency=1 packages/aiclaw-host/test/*.test.mjs
-pnpm --filter @aichat/node test:run
-pnpm --filter aichat-claw test:run
 ```
+
+> 历史注记：旧 V1 包（`@aichat/node`、`aichat-claw`）与 `0.3.5` 契约校验器 `validate-aiclaw-contract.py` 已于 `#584` 清理，如需复跑当时旧回归请切回 Git 历史 `a4b6784e`。
 
 ## 进程证据
 

@@ -12,16 +12,14 @@ node -v
 pnpm -v
 pnpm install --offline --frozen-lockfile --ignore-scripts
 pnpm build
-node --check packages/node/dist/cli.js
-node --check packages/claw/dist/index.js
 node --check packages/aiclaw-host/dist/cli.js
 pnpm lint
 pnpm --filter @aiclaw/host test:run
-pnpm --filter @aichat/node --filter aichat-claw test:run
-python3 docs/validate-aiclaw-contract.py
 python3 docs/validate-aiclaw-mock-markdown-result.py
 git diff --check
 ```
+
+> 历史注记：旧 V1 包（`@aichat/node`、`aichat-claw`）与 `0.3.5` 契约校验器 `validate-aiclaw-contract.py` 已于 `#584` 清理，如需复跑当时旧回归请切回 Git 历史 `a4b6784e`。
 
 单独复跑长终稿用例可执行 `node --test packages/aiclaw-host/test/markdown.test.mjs`。按下表用例名片段筛选，例如 `node --test --test-name-pattern='SIGKILL after registration' packages/aiclaw-host/test/markdown.test.mjs`。
 

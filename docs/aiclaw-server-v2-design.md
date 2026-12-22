@@ -1,6 +1,6 @@
 # AIClaw 主机对接 Server V2 详设
 
-本页是 Server V2 开发入口。与 [交接和决策](aiclaw-server-v2-handoff.md)、[契约验收规格](aiclaw-server-v2-verification.md)、[V2 正反样例](aiclaw-server-v2-examples.json) 配套。本机执行与第三方接入见 [Host agent 适配器详设](aiclaw-host-adapter-design.md)。线上使用 `/api/v2`、`/ws/plugin` 与数字 `v:2`。“极简 V1”是冻结 03 的基础能力。首次对外开放的发布范围另含私聊超限回复附件。0.3.5 历史稿、其 `/v1` 样例和校验器保留原版字节，只供查阅产品决策与旧方案。
+本页是 Server V2 开发入口。与 [交接和决策](aiclaw-server-v2-handoff.md)、[契约验收规格](aiclaw-server-v2-verification.md)、[V2 正反样例](aiclaw-server-v2-examples.json) 配套。本机执行与第三方接入见 [Host agent 适配器详设](aiclaw-host-adapter-design.md)。线上使用 `/api/v2`、`/ws/plugin` 与数字 `v:2`。“极简 V1”是冻结 03 的基础能力。首次对外开放的发布范围另含私聊超限回复附件。原 0.3.5 历史稿及其 `/v1` 契约校验器已于 `#584` 清理（如需查阅历史方案请访问 Git 历史 `a4b6784e`）。
 
 ## 接入边界
 
@@ -93,7 +93,7 @@ Host 准备许可 → QUEUED，提交 prompt → RUNNING；已证实本次回合
 
 附件在每次请求按目标实例、投递、原消息、成员代次及屏蔽校验，先鉴权/权限，再到期，再传输。限可执行前下载到本实例受控目录，校验实际累计大小及 sha256 后原子发布本地文件，按内容与能力选择适配器媒体输入，忽略文件名中的路径语义。断流残片不交给适配器，续传用单段 Range 并校验 Content-Range 和总长。单件 1–52428800 字节；HEAD 总是忽略 Range，有权且对象正常时 200、全长、无正文/Content-Range；GET 正常 200，合法可满足单段含后缀 206，合法不可满足 416，畸形或多段忽略返回全件。统一 private, no-store；有权满 72h 返回 410，无权 404 且不暴露长度；对象暂不可达 503，传输开始后失败中断。目录与内容只按本机授权及消息绑定分配。
 
-Host 的执行入口使用同一个公开本机 SPI。内置 OAR 包装器复用已经适配的框架，第三方可实现 SPI 直接接入，fake 也走同一入口。此决定取代此处旧的 OAR-only 执行路径以及 0.3.5 §6、§6.1 的强制注册要求。配置锁、唯一二元地址、能力探测、原请求作答和停止取证见 [适配器详设](aiclaw-host-adapter-design.md)。适配器不得引入新的线上帧或字段。实时字、工具、同轮问答及远端取消仅能做内部 SPI 和隔离验收，跨端体验按扩约推进。现有 `DriverDescriptor`、`example-fake.ts` 和 OpenClaw exec bridge 可供参考装配与隔离。
+Host 的执行入口使用同一个公开本机 SPI。内置 OAR 包装器复用已经适配的框架，第三方可实现 SPI 直接接入，fake 也走同一入口。此决定取代此处旧的 OAR-only 执行路径以及 0.3.5 §6、§6.1 的强制注册要求。配置锁、唯一二元地址、能力探测、原请求作答和停止取证见 [适配器详设](aiclaw-host-adapter-design.md)。适配器不得引入新的线上帧或字段。实时字、工具、同轮问答及远端取消仅能做内部 SPI 和隔离验收，跨端体验按扩约推进。现行 SDK 与直连示例见 `packages/host-adapter-sdk` 与 `packages/host-echo`（已退役的 V1 原型 `DriverDescriptor`、`example-fake.ts` 与 OpenClaw exec bridge 留存于 Git 历史 `a4b6784e`）。
 
 ### 历史与容量扩约（待签认）
 
