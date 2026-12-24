@@ -11,6 +11,7 @@ import type {
   HostServerPort,
   ModelsRequest,
   RunHeartbeat,
+  RunProgress,
   RunQueryRequest,
   RunSnapshot,
   ScanRequest,
@@ -56,6 +57,7 @@ export class InMemoryServerAdapter implements HostServerPort {
   readonly modelsResults: RecordedModelsResult[] = [];
   readonly deliveryAcks: Array<{ deliveryId: string; botId: string }> = [];
   readonly heartbeats: RunHeartbeat[] = [];
+  readonly progressFrames: RunProgress[] = [];
   readonly httpResultSubmissions: SubmitRunResultCommand[] = [];
   readonly runSnapshots: RecordedRunSnapshot[] = [];
   readonly historyResponses: RecordedHistoryResponse[] = [];
@@ -71,6 +73,8 @@ export class InMemoryServerAdapter implements HostServerPort {
   readonly #httpResultScript: SubmitRunResultOutcome[] = [];
   /** Fake attachment bytes keyed by `${deliveryId}:${attachmentId}`. */
   readonly #attachments = new Map<string, Buffer>();
+  /** Optional custom progress handler (can throw/reject to test silent fault tolerance). */
+  #progressHandler: ((progress: RunProgress) => void | Promise<void>) | null = null;
 
   readonly #connectedListeners = new Set<(info: ConnectedInfo) => void>();
   readonly #triggerListeners = new Set<(trigger: BotTrigger) => void>();
@@ -98,6 +102,12 @@ export class InMemoryServerAdapter implements HostServerPort {
 
   setAttachment(deliveryId: string, attachmentId: string, bytes: Buffer): void {
     this.#attachments.set(`${deliveryId}:${attachmentId}`, bytes);
+  }
+
+  scriptProgressHandler(
+    handler: ((progress: RunProgress) => void | Promise<void>) | null,
+  ): void {
+    this.#progressHandler = handler;
   }
 
   async connect(): Promise<void> {
@@ -191,6 +201,13 @@ export class InMemoryServerAdapter implements HostServerPort {
 
   async sendHeartbeat(heartbeat: RunHeartbeat): Promise<void> {
     this.heartbeats.push(heartbeat);
+  }
+
+  async sendProgress(progress: RunProgress): Promise<void> {
+    if (this.#progressHandler) {
+      await this.#progressHandler(progress);
+    }
+    this.progressFrames.push({ ...progress });
   }
 
   async submitRunResult(cmd: SubmitRunResultCommand): Promise<SubmitRunResultOutcome> {
