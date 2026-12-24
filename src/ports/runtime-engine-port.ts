@@ -28,6 +28,12 @@ export interface ExecuteTurnCommand {
   cwd: string;
   prompt: string;
   attachments?: readonly TurnAttachmentInput[];
+  /**
+   * Optional observer for live root-agent `text_delta` chunks emitted during this turn.
+   * Adapters MUST filter strictly to the root session & root agent (`agentPath.length === 0`)
+   * after the turn's starting record cursor and unsubscribe deterministically in `finally`.
+   */
+  onTextDelta?: (delta: string) => void;
 }
 
 export type TurnExecutionResult =

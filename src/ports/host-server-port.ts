@@ -102,6 +102,12 @@ export interface RunHeartbeat {
   summary?: string;
 }
 
+export interface RunProgress {
+  runId: string;
+  chunkSeq: number;
+  text: string;
+}
+
 export type RunResultPayload =
   | {
       state: 'COMPLETED';
@@ -256,6 +262,12 @@ export interface HostServerPort {
    */
   ackDelivery(deliveryId: string, botId: string): Promise<DeliveryReceipt>;
   sendHeartbeat(heartbeat: RunHeartbeat): Promise<void>;
+
+  /**
+   * Best-effort low-frequency streaming progress frame over /ws/host (`run.progress`).
+   * Failures MUST be tolerated silently by callers and NEVER persisted to SQLite outbox.
+   */
+  sendProgress(progress: RunProgress): Promise<void>;
 
   /**
    * Sole terminal submission channel: HTTP POST /api/v2/host/runs/{runId}/result.

@@ -4,7 +4,11 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
-import { sanitizeFailureCode, sanitizeFailureSummary } from '../core/host-runtime.js';
+import {
+  sanitizeFailureCode,
+  sanitizeFailureSummary,
+  truncateProgressTextUtf8,
+} from '../core/host-runtime.js';
 import type {
   BotTrigger,
   ConnectedInfo,
@@ -17,6 +21,7 @@ import type {
   HostServerPort,
   ModelsRequest,
   RunHeartbeat,
+  RunProgress,
   RunQueryRequest,
   RunSnapshot,
   ScanRequest,
@@ -728,6 +733,14 @@ export class HttpWsServerAdapter implements HostServerPort {
 
   async sendHeartbeat(heartbeat: RunHeartbeat): Promise<void> {
     this.#sendWs('run.heartbeat', heartbeat);
+  }
+
+  async sendProgress(progress: RunProgress): Promise<void> {
+    this.#sendWs('run.progress', {
+      runId: progress.runId,
+      chunkSeq: progress.chunkSeq,
+      text: truncateProgressTextUtf8(progress.text),
+    });
   }
 
   async submitRunResult(cmd: SubmitRunResultCommand): Promise<SubmitRunResultOutcome> {

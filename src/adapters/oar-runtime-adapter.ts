@@ -168,6 +168,36 @@ function mapFailureClass(failure: string | undefined): string {
 }
 
 /**
+ * Subscribe to root-agent `text_delta` events strictly after the session's current record cursor.
+ * Filters out historical records (`seq <= startSeq`), foreign child sessions (`sessionId !== session.id`),
+ * and sub-agent output (`agentPath.length > 0`).
+ */
+export function subscribeRootTextDeltas(
+  session: Pick<Session, 'id' | 'records' | 'events'>,
+  onTextDelta: (delta: string) => void,
+): () => void {
+  const startSeq = session.records().at(-1)?.seq ?? -1;
+  return session.events(
+    (event) => {
+      if (
+        event.kind === 'text_delta' &&
+        event.sessionId === session.id &&
+        event.agentPath.length === 0 &&
+        event.seq > startSeq &&
+        event.text.length > 0
+      ) {
+        try {
+          onTextDelta(event.text);
+        } catch {
+          // Observer errors must never disrupt prompt execution.
+        }
+      }
+    },
+    { cursor: { sessionId: session.id, afterSeq: startSeq } },
+  );
+}
+
+/**
  * Production Adapter for External Seam 2 (RuntimeEnginePort).
  * Directly integrates @botiverse/oar@0.158.0+ and optional extraRuntimes via createRuntimeRegistry.
  */
@@ -514,7 +544,16 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
 
     const controller = new AbortController();
     this.#activeRuns.set(cmd.runId, { session, controller });
+    let unsubscribeEvents: (() => void) | null = null;
     try {
+      if (cmd.onTextDelta) {
+        try {
+          unsubscribeEvents = subscribeRootTextDeltas(session, cmd.onTextDelta);
+        } catch {
+          unsubscribeEvents = null;
+        }
+      }
+
       const images: InputImage[] = [];
       if (cmd.attachments && cmd.attachments.length > 0 && session.capabilities.images) {
         for (const att of cmd.attachments) {
@@ -609,6 +648,13 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
         failureSummary: message,
       };
     } finally {
+      if (unsubscribeEvents) {
+        try {
+          unsubscribeEvents();
+        } catch {
+          // Ignore observer unsubscribe errors.
+        }
+      }
       this.#activeRuns.delete(cmd.runId);
     }
   }
