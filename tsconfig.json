@@ -1,20 +1,17 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "module": "ESNext",
-    "moduleResolution": "bundler",
-    "esModuleInterop": true,
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "rootDir": "src",
+    "outDir": "dist",
     "strict": true,
     "declaration": true,
     "sourceMap": true,
     "skipLibCheck": true,
+    "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true
   },
-  "references": [
-    { "path": "packages/host-adapter-sdk" },
-    { "path": "packages/host-echo" },
-    { "path": "packages/aiclaw-host" }
-  ],
-  "files": []
+  "include": ["src/**/*.ts"]
 }
