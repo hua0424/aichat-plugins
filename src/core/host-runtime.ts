@@ -1,0 +1,685 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { extname, join } from 'node:path';
+import type {
+  BotTrigger,
+  ConnectedInfo,
+  DeliveryReceipt,
+  HostCatalogReport,
+  HostServerPort,
+  HistoryQueryRequest,
+  ModelsRequest,
+  RunQueryRequest,
+  RunResultPayload,
+  RunSnapshot,
+  ScanRequest,
+  Unsubscribe,
+} from '../ports/host-server-port.js';
+import type {
+  RuntimeEnginePort,
+  TurnAttachmentInput,
+} from '../ports/runtime-engine-port.js';
+import { HostStateStore, type DeliveryRunRecord } from './host-state-store.js';
+import { ensureWorkspaceDirectory, resolveWorkspace } from './workspace-resolver.js';
+
+export const DEFAULT_MAX_TEXT_BYTES = 262_144;
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
+export const DEFAULT_OUTBOX_POLL_INTERVAL_MS = 1_000;
+export const DEFAULT_ACK_RETRY_DELAY_MS = 500;
+
+export interface HostRuntimeOptions {
+  hostId: string;
+  aichatHome: string;
+  server: HostServerPort;
+  runtime: RuntimeEnginePort;
+  store: HostStateStore;
+  heartbeatIntervalMs?: number;
+  outboxPollIntervalMs?: number;
+  ackRetryDelayMs?: number;
+  onLog?: (level: 'info' | 'warn' | 'error', message: string, detail?: unknown) => void;
+}
+
+interface ActiveRunTracker {
+  runId: string;
+  botId: string;
+  state: 'QUEUED' | 'RUNNING';
+  progressSeq: number;
+}
+
+function normalizeInlineText(text: string): string {
+  return text.replace(/\r\n/g, '\n');
+}
+
+function extractPromptText(trigger: BotTrigger): string {
+  if (trigger.message.kind === 'TEXT') {
+    return trigger.message.body.text;
+  }
+  const label = trigger.message.body.fileName || trigger.message.body.attachmentId;
+  return `[${trigger.message.kind}] ${label}`;
+}
+
+function attachmentExtension(contentType: string, fileName?: string): string {
+  if (fileName) {
+    const ext = extname(fileName);
+    if (ext && /^[A-Za-z0-9.]{1,12}$/.test(ext)) {
+      return ext;
+    }
+  }
+  switch (contentType) {
+    case 'image/png':
+      return '.png';
+    case 'image/jpeg':
+      return '.jpg';
+    case 'image/gif':
+      return '.gif';
+    case 'image/webp':
+      return '.webp';
+    default:
+      return '.bin';
+  }
+}
+
+function payloadFromRecord(record: DeliveryRunRecord): RunResultPayload | null {
+  switch (record.resultState) {
+    case 'COMPLETED':
+      return {
+        state: 'COMPLETED',
+        result: {
+          kind: 'TEXT',
+          body: { text: record.resultText ?? '' },
+        },
+      };
+    case 'FAILED':
+      return {
+        state: 'FAILED',
+        failureCode: record.failureCode ?? 'RUNTIME_FAILED',
+        ...(record.failureSummary ? { failureSummary: record.failureSummary } : {}),
+      };
+    case 'NO_REPLY':
+      return { state: 'NO_REPLY' };
+    case 'CANCELLED':
+      return { state: 'CANCELLED' };
+    case 'UNKNOWN_AFTER_RESTART':
+      return { state: 'UNKNOWN_AFTER_RESTART' };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Core Module 3: HostRuntime.
+ * Coordinates 1 Host -> N Bots concurrency, per-(botId, roomKey) FIFO serialization,
+ * 60s idempotent delivery handover, heartbeats, 256 KiB inline validation,
+ * HTTP single-channel outbox retries, and restart recovery.
+ */
+export class HostRuntime {
+  readonly #hostId: string;
+  readonly #aichatHome: string;
+  readonly #server: HostServerPort;
+  readonly #runtime: RuntimeEnginePort;
+  readonly #store: HostStateStore;
+  readonly #heartbeatIntervalMs: number;
+  readonly #outboxPollIntervalMs: number;
+  readonly #ackRetryDelayMs: number;
+  readonly #log: (level: 'info' | 'warn' | 'error', message: string, detail?: unknown) => void;
+
+  #unsubscribers: Unsubscribe[] = [];
+  #heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  #outboxTimer: ReturnType<typeof setInterval> | null = null;
+  #started = false;
+  #stopped = false;
+  #connectionEpoch: string | null = null;
+  #maxTextBytes = DEFAULT_MAX_TEXT_BYTES;
+
+  readonly #ackingDeliveries = new Set<string>();
+  readonly #queues = new Map<string, Promise<void>>();
+  readonly #activeRuns = new Map<string, ActiveRunTracker>();
+  readonly #inFlightOutbox = new Set<string>();
+  readonly #backgroundTasks = new Set<Promise<void>>();
+
+  constructor(options: HostRuntimeOptions) {
+    this.#hostId = options.hostId;
+    this.#aichatHome = options.aichatHome;
+    this.#server = options.server;
+    this.#runtime = options.runtime;
+    this.#store = options.store;
+    this.#heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+    this.#outboxPollIntervalMs = options.outboxPollIntervalMs ?? DEFAULT_OUTBOX_POLL_INTERVAL_MS;
+    this.#ackRetryDelayMs = options.ackRetryDelayMs ?? DEFAULT_ACK_RETRY_DELAY_MS;
+    this.#log = options.onLog ?? (() => {});
+  }
+
+  async start(): Promise<void> {
+    if (this.#started) {
+      return;
+    }
+    this.#started = true;
+    this.#stopped = false;
+
+    this.#store.setMeta('hostId', this.#hostId);
+    const recovered = this.#store.recoverInterruptedRuns();
+    if (recovered > 0) {
+      this.#log('warn', `Marked ${recovered} interrupted run(s) as UNKNOWN_AFTER_RESTART`);
+    }
+
+    this.#unsubscribers = [
+      this.#server.onConnected((info) => this.#handleConnected(info)),
+      this.#server.onTrigger((trigger) => this.#track(this.#handleTrigger(trigger))),
+      this.#server.onScanRequest((req) => this.#track(this.#handleScanRequest(req))),
+      this.#server.onModelsRequest((req) => this.#track(this.#handleModelsRequest(req))),
+      this.#server.onRunQuery((req) => this.#track(this.#handleRunQuery(req))),
+      this.#server.onHistoryQuery((req) => this.#track(this.#handleHistoryQuery(req))),
+    ];
+
+    this.#heartbeatTimer = setInterval(() => {
+      this.#track(this.#emitHeartbeats());
+    }, this.#heartbeatIntervalMs);
+    this.#heartbeatTimer.unref?.();
+
+    this.#outboxTimer = setInterval(() => {
+      this.#track(this.flushOutbox());
+    }, this.#outboxPollIntervalMs);
+    this.#outboxTimer.unref?.();
+
+    await this.#server.connect();
+  }
+
+  async stop(): Promise<void> {
+    if (this.#stopped) {
+      return;
+    }
+    this.#stopped = true;
+    this.#connectionEpoch = null;
+
+    if (this.#heartbeatTimer) {
+      clearInterval(this.#heartbeatTimer);
+      this.#heartbeatTimer = null;
+    }
+    if (this.#outboxTimer) {
+      clearInterval(this.#outboxTimer);
+      this.#outboxTimer = null;
+    }
+    for (const unsub of this.#unsubscribers) {
+      unsub();
+    }
+    this.#unsubscribers = [];
+
+    await this.#runtime.dispose().catch(() => {});
+    await this.#server.disconnect().catch(() => {});
+    await Promise.allSettled([...this.#backgroundTasks]);
+  }
+
+  async waitForIdle(): Promise<void> {
+    while (this.#backgroundTasks.size > 0 || this.#queues.size > 0) {
+      const pending = [...this.#backgroundTasks, ...this.#queues.values()];
+      await Promise.allSettled(pending);
+    }
+  }
+
+  #track(promise: Promise<void>): void {
+    const tracked = promise.catch((error) => {
+      this.#log('error', 'Unhandled HostRuntime background error', error);
+    });
+    this.#backgroundTasks.add(tracked);
+    void tracked.finally(() => {
+      this.#backgroundTasks.delete(tracked);
+    });
+  }
+
+  #handleConnected(info: ConnectedInfo): void {
+    this.#connectionEpoch = info.connectionEpoch;
+    this.#maxTextBytes = Math.min(DEFAULT_MAX_TEXT_BYTES, Math.max(1, info.maxTextBytes));
+    this.#log('info', `Connected to server (epoch=${info.connectionEpoch})`);
+
+    // Async non-blocking catalog report after ws.ready — MUST omit requestId.
+    this.#track(this.#scanAndReportCatalog(undefined));
+    // Reset backoff and flush any pending HTTP outbox entries immediately (e.g. after reconnect/re-enable).
+    this.#store.resetOutboxRetrySchedule();
+    this.#track(this.flushOutbox());
+  }
+
+  async #scanAndReportCatalog(requestId: string | undefined): Promise<void> {
+    const scan = await this.#runtime.scanHost();
+    if (this.#stopped) {
+      return;
+    }
+    const report: HostCatalogReport = {
+      hostId: this.#hostId,
+      osPlatform: scan.osPlatform,
+      osArch: scan.osArch,
+      frameworks: scan.frameworks,
+    };
+    await this.#server.reportCatalog(report, requestId);
+  }
+
+  async #handleScanRequest(req: ScanRequest): Promise<void> {
+    // Reply to host.scan.request MUST echo requestId.
+    await this.#scanAndReportCatalog(req.requestId);
+  }
+
+  async #handleModelsRequest(req: ModelsRequest): Promise<void> {
+    try {
+      const result = await this.#runtime.listModels(req.frameworkId);
+      if (!this.#stopped) {
+        await this.#server.reportModels(result, req.requestId);
+      }
+    } catch (error) {
+      if (!this.#stopped) {
+        await this.#server.reportModels(
+          {
+            frameworkId: req.frameworkId,
+            models: [],
+            error: {
+              code: 'FRAMEWORK_UNAVAILABLE',
+              message: error instanceof Error ? error.message : String(error),
+            },
+          },
+          req.requestId,
+        );
+      }
+    }
+  }
+
+  async #handleTrigger(trigger: BotTrigger): Promise<void> {
+    let workspace: { roomKey: string; cwd: string };
+    try {
+      workspace = resolveWorkspace(
+        this.#aichatHome,
+        trigger.botId,
+        trigger.ownerAccountId,
+        trigger.scope,
+      );
+    } catch (error) {
+      this.#log('warn', `Rejected trigger ${trigger.deliveryId} with invalid workspace scope`, error);
+      return;
+    }
+
+    const contextGeneration = String(trigger.contextGeneration);
+    const promptText = extractPromptText(trigger);
+
+    // 1. Durably persist deliveryId BEFORE sending delivery.ack.
+    const { record } = this.#store.recordDeliveryPending({
+      deliveryId: trigger.deliveryId,
+      botId: trigger.botId,
+      roomId: trigger.roomId,
+      roomKey: workspace.roomKey,
+      contextGeneration,
+      messageId: trigger.message.messageId,
+      triggerUserId: trigger.triggerUserId,
+      frameworkId: trigger.frameworkId,
+      modelId: trigger.modelId,
+      reasoningEffort: trigger.reasoningEffort,
+      promptText,
+    });
+
+    // Idempotent duplicate delivery handling:
+    if (record.outboxPending) {
+      this.#track(this.flushOutbox());
+      return;
+    }
+    if (
+      record.runId !== null ||
+      record.state === 'EXPIRED' ||
+      record.state === 'NOT_FOUND'
+    ) {
+      return;
+    }
+    if (this.#ackingDeliveries.has(trigger.deliveryId)) {
+      return;
+    }
+
+    // 2. Idempotent delivery.ack handover loop (only start after obtaining runId).
+    this.#ackingDeliveries.add(trigger.deliveryId);
+    let receipt: DeliveryReceipt | null = null;
+    try {
+      receipt = await this.#ackUntilSettled(trigger);
+    } finally {
+      this.#ackingDeliveries.delete(trigger.deliveryId);
+    }
+
+    if (!receipt || this.#stopped) {
+      return;
+    }
+
+    if (receipt.status === 'EXPIRED' || receipt.status === 'NOT_FOUND') {
+      this.#store.markDeliveryDropped(trigger.deliveryId, receipt.status);
+      return;
+    }
+
+    if (receipt.status !== 'RECEIVED' || !receipt.runId) {
+      return;
+    }
+
+    // 3. Durably bind runId before enqueueing execution.
+    const bound = this.#store.bindRunId(trigger.deliveryId, receipt.runId);
+    if (!bound) {
+      return;
+    }
+
+    const runId = receipt.runId;
+    const tracker: ActiveRunTracker = {
+      runId,
+      botId: trigger.botId,
+      state: 'QUEUED',
+      progressSeq: 1,
+    };
+    this.#activeRuns.set(runId, tracker);
+    void this.#server
+      .sendHeartbeat({
+        runId,
+        botId: trigger.botId,
+        progressSeq: tracker.progressSeq,
+        state: 'QUEUED',
+      })
+      .catch(() => {});
+
+    // 4. Enqueue into per-(botId, roomKey) FIFO queue (different keys run concurrently).
+    this.#enqueueRoomTask(trigger.botId, workspace.roomKey, async () => {
+      await this.#executeRun(trigger, runId, workspace.roomKey, workspace.cwd, tracker);
+    });
+  }
+
+  async #ackUntilSettled(trigger: BotTrigger): Promise<DeliveryReceipt | null> {
+    const deadlineMs = Date.parse(trigger.handoverDeadline);
+    const effectiveDeadline = Number.isFinite(deadlineMs) ? deadlineMs : Date.now() + 60_000;
+
+    while (!this.#stopped) {
+      if (Date.now() > effectiveDeadline) {
+        return null;
+      }
+      try {
+        return await this.#server.ackDelivery(trigger.deliveryId, trigger.botId);
+      } catch (error) {
+        this.#log('warn', `delivery.ack failed for ${trigger.deliveryId}, will retry before deadline`, error);
+        const remaining = effectiveDeadline - Date.now();
+        if (remaining <= 0 || this.#stopped) {
+          return null;
+        }
+        await new Promise((resolve) =>
+          setTimeout(resolve, Math.min(this.#ackRetryDelayMs, remaining)),
+        );
+      }
+    }
+    return null;
+  }
+
+  #enqueueRoomTask(botId: string, roomKey: string, task: () => Promise<void>): void {
+    const queueKey = `${botId}\0${roomKey}`;
+    const prev = this.#queues.get(queueKey) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(task)
+      .catch((error) => {
+        this.#log('error', `Queued run failed for ${botId}/${roomKey}`, error);
+      })
+      .finally(() => {
+        if (this.#queues.get(queueKey) === next) {
+          this.#queues.delete(queueKey);
+        }
+      });
+    this.#queues.set(queueKey, next);
+    this.#track(next);
+  }
+
+  async #executeRun(
+    trigger: BotTrigger,
+    runId: string,
+    roomKey: string,
+    cwd: string,
+    tracker: ActiveRunTracker,
+  ): Promise<void> {
+    let attachmentTempDir: string | null = null;
+    try {
+      // Fast-fail if Bot has no configured frameworkId.
+      if (!trigger.frameworkId) {
+        this.#store.recordTerminalResult(runId, {
+          state: 'FAILED',
+          failureCode: 'FRAMEWORK_NOT_CONFIGURED',
+          failureSummary: '该 Bot 尚未配置 Agent 框架，请先在管理面板选择框架',
+        });
+        await this.flushOutbox();
+        return;
+      }
+
+      ensureWorkspaceDirectory(cwd);
+      const contextGeneration = String(trigger.contextGeneration);
+      const existingSession = this.#store.getSession(trigger.botId, roomKey, contextGeneration);
+
+      // Prepare optional attachment input.
+      const attachments: TurnAttachmentInput[] = [];
+      let prompt = '';
+      if (trigger.message.kind === 'TEXT') {
+        prompt = trigger.message.body.text;
+      } else {
+        attachmentTempDir = mkdtempSync(join(tmpdir(), 'aichat-input-'));
+        const meta = trigger.message.body;
+        const ext = attachmentExtension(meta.contentType, meta.fileName);
+        const destPath = join(attachmentTempDir, `${meta.attachmentId}${ext}`);
+        await this.#server.downloadAttachment(trigger.deliveryId, meta.attachmentId, destPath);
+        attachments.push({
+          path: destPath,
+          contentType: meta.contentType,
+          fileName: meta.fileName,
+        });
+        prompt = `用户发送了一个${trigger.message.kind === 'IMAGE' ? '图片' : '文件'}附件：${destPath}`;
+      }
+
+      this.#store.markRunRunning(runId);
+      tracker.state = 'RUNNING';
+      tracker.progressSeq += 1;
+      void this.#server
+        .sendHeartbeat({
+          runId,
+          botId: trigger.botId,
+          progressSeq: tracker.progressSeq,
+          state: 'RUNNING',
+        })
+        .catch(() => {});
+
+      const execution = await this.#runtime.executeTurn({
+        runId,
+        botId: trigger.botId,
+        roomKey,
+        contextGeneration,
+        frameworkId: trigger.frameworkId,
+        nativeSessionId: existingSession?.nativeSessionId ?? null,
+        modelId: trigger.modelId,
+        reasoningEffort: trigger.reasoningEffort,
+        persona: trigger.persona,
+        cwd,
+        prompt,
+        attachments,
+      });
+
+      if (execution.nativeSessionId) {
+        this.#store.upsertSession({
+          botId: trigger.botId,
+          roomKey,
+          contextGeneration,
+          frameworkId: trigger.frameworkId,
+          nativeSessionId: execution.nativeSessionId,
+          cwd,
+          lastModelId: trigger.modelId,
+          lastReasoningEffort: trigger.reasoningEffort,
+        });
+      }
+
+      const terminalPayload = this.#buildTerminalPayload(execution);
+      this.#store.recordTerminalResult(runId, terminalPayload);
+      await this.flushOutbox();
+    } catch (error) {
+      if (this.#stopped) {
+        return;
+      }
+      this.#store.recordTerminalResult(runId, {
+        state: 'FAILED',
+        failureCode: 'RUNTIME_FAILED',
+        failureSummary: error instanceof Error ? error.message : String(error),
+      });
+      await this.flushOutbox();
+    } finally {
+      this.#activeRuns.delete(runId);
+      if (attachmentTempDir) {
+        rmSync(attachmentTempDir, { recursive: true, force: true });
+      }
+    }
+  }
+
+  #buildTerminalPayload(
+    execution: Awaited<ReturnType<RuntimeEnginePort['executeTurn']>>,
+  ): RunResultPayload {
+    if (execution.status === 'COMPLETED') {
+      const normalized = normalizeInlineText(execution.text);
+      const byteLength = Buffer.byteLength(normalized, 'utf8');
+      if (byteLength > this.#maxTextBytes) {
+        return {
+          state: 'FAILED',
+          failureCode: 'REPLY_TOO_LARGE',
+          failureSummary: '回复超过 256 KiB 上限，请缩小输出范围',
+        };
+      }
+      return {
+        state: 'COMPLETED',
+        result: {
+          kind: 'TEXT',
+          body: { text: normalized },
+        },
+      };
+    }
+
+    if (execution.status === 'FAILED') {
+      return {
+        state: 'FAILED',
+        failureCode: execution.failureCode,
+        failureSummary: execution.failureSummary,
+      };
+    }
+
+    if (execution.status === 'CANCELLED') {
+      return { state: 'CANCELLED' };
+    }
+
+    return { state: 'NO_REPLY' };
+  }
+
+  async #emitHeartbeats(): Promise<void> {
+    if (this.#stopped || !this.#connectionEpoch) {
+      return;
+    }
+    for (const tracker of this.#activeRuns.values()) {
+      tracker.progressSeq += 1;
+      await this.#server
+        .sendHeartbeat({
+          runId: tracker.runId,
+          botId: tracker.botId,
+          progressSeq: tracker.progressSeq,
+          state: tracker.state,
+        })
+        .catch(() => {});
+    }
+  }
+
+  async flushOutbox(): Promise<void> {
+    if (this.#stopped || !this.#connectionEpoch) {
+      return;
+    }
+    const epoch = this.#connectionEpoch;
+    const pending = this.#store.listPendingOutbox(Date.now());
+    for (const row of pending) {
+      if (!row.runId || this.#inFlightOutbox.has(row.runId)) {
+        continue;
+      }
+      const payload = payloadFromRecord(row);
+      if (!payload) {
+        continue;
+      }
+      const runId = row.runId;
+      this.#inFlightOutbox.add(runId);
+      try {
+        const outcome = await this.#server.submitRunResult({
+          runId,
+          botId: row.botId,
+          connectionEpoch: epoch,
+          ...payload,
+        });
+        if (outcome.kind === 'TERMINAL') {
+          this.#store.markOutboxDelivered(runId);
+        } else {
+          // RETRYABLE (including 401/403 when Host is disabled, 503 cache unavailable, network errors):
+          // NEVER drop outbox_pending; schedule backoff retry so it succeeds once re-enabled/re-authed.
+          const nextCount = row.retryCount + 1;
+          const delayMs =
+            outcome.retryAfterMs ?? Math.min(30_000, 500 * 2 ** Math.min(row.retryCount, 6));
+          this.#store.scheduleOutboxRetry(runId, nextCount, Date.now() + delayMs);
+        }
+      } catch (error) {
+        this.#log('warn', `HTTP result submission error for ${runId}, keeping in outbox`, error);
+        const nextCount = row.retryCount + 1;
+        const delayMs = Math.min(30_000, 500 * 2 ** Math.min(row.retryCount, 6));
+        this.#store.scheduleOutboxRetry(runId, nextCount, Date.now() + delayMs);
+      } finally {
+        this.#inFlightOutbox.delete(runId);
+      }
+    }
+  }
+
+  async #handleRunQuery(req: RunQueryRequest): Promise<void> {
+    // run.snapshot is strictly read-only status refresh; terminal commit is HTTP-only.
+    const row = this.#store.getDeliveryByRunId(req.runId);
+    if (!row || row.botId !== req.botId) {
+      await this.#server.respondRunQuery(
+        {
+          runId: req.runId,
+          botId: req.botId,
+          state: 'UNKNOWN_AFTER_RESTART',
+        },
+        req.requestId,
+      );
+      return;
+    }
+
+    const snapshot: RunSnapshot = {
+      runId: req.runId,
+      botId: req.botId,
+      state:
+        row.state === 'RECEIVED_PENDING_RUN' ||
+        row.state === 'EXPIRED' ||
+        row.state === 'NOT_FOUND'
+          ? 'UNKNOWN_AFTER_RESTART'
+          : row.state,
+      ...(row.state === 'COMPLETED' && row.resultText !== null
+        ? { result: { kind: 'TEXT', body: { text: row.resultText } } }
+        : {}),
+      ...(row.state === 'FAILED' && row.failureCode ? { failureCode: row.failureCode } : {}),
+      ...(row.state === 'FAILED' && row.failureSummary
+        ? { failureSummary: row.failureSummary }
+        : {}),
+    };
+    await this.#server.respondRunQuery(snapshot, req.requestId);
+  }
+
+  async #handleHistoryQuery(req: HistoryQueryRequest): Promise<void> {
+    if (req.view === 'SESSIONS') {
+      const page = this.#store.listHistorySessions(req.botId, req.cursor, req.limit);
+      await this.#server.respondHistory(
+        {
+          botId: req.botId,
+          items: page.items,
+          nextCursor: page.nextCursor,
+        },
+        req.requestId,
+      );
+      return;
+    }
+
+    const page = this.#store.listHistoryTurns(req.botId, req.roomKey, req.cursor, req.limit);
+    await this.#server.respondHistory(
+      {
+        botId: req.botId,
+        items: page.items,
+        nextCursor: page.nextCursor,
+      },
+      req.requestId,
+    );
+  }
+}

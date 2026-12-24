@@ -1,0 +1,883 @@
+import { randomUUID } from 'node:crypto';
+import { createWriteStream } from 'node:fs';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import WebSocket from 'ws';
+import type {
+  BotTrigger,
+  ConnectedInfo,
+  DeliveryReceipt,
+  FatalDisconnectInfo,
+  HistoryQueryRequest,
+  HistoryResponse,
+  HostCatalogReport,
+  HostModelsResult,
+  HostServerPort,
+  ModelsRequest,
+  RunHeartbeat,
+  RunQueryRequest,
+  RunSnapshot,
+  ScanRequest,
+  SubmitRunResultCommand,
+  SubmitRunResultOutcome,
+  TriggerScope,
+  Unsubscribe,
+} from '../ports/host-server-port.js';
+
+export interface HttpWsServerAdapterOptions {
+  serverUrl: string;
+  hostId: string;
+  hostSecret: string;
+  ackTimeoutMs?: number;
+  httpTimeoutMs?: number;
+  wsHandshakeTimeoutMs?: number;
+  onLog?: (level: 'info' | 'warn' | 'error', message: string, detail?: unknown) => void;
+}
+
+interface WsEnvelope {
+  v: number;
+  type: string;
+  requestId?: string;
+  payload: Record<string, unknown>;
+}
+
+interface PendingAck {
+  deliveryId: string;
+  botId: string;
+  resolve: (receipt: DeliveryReceipt) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+function encodeFrame(type: string, payload: object, requestId?: string): string {
+  const envelope: Record<string, unknown> = { v: 2, type, payload };
+  if (requestId !== undefined) {
+    envelope.requestId = requestId;
+  }
+  return JSON.stringify(envelope);
+}
+
+function asNonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+function asStringIdOrVersion(value: unknown): string | null {
+  if (typeof value === 'string' && value.length > 0) return value;
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return String(value);
+  return null;
+}
+
+function parseScope(raw: unknown): TriggerScope | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.kind === 'direct') {
+    const peerAccountId = asNonEmptyString(obj.peerAccountId);
+    return peerAccountId ? { kind: 'direct', peerAccountId } : null;
+  }
+  if (obj.kind === 'group') {
+    const groupId = asNonEmptyString(obj.groupId);
+    if (!groupId) return null;
+    const topicId =
+      obj.topicId === null || obj.topicId === undefined
+        ? null
+        : asNonEmptyString(obj.topicId);
+    if (obj.topicId !== null && obj.topicId !== undefined && topicId === null) return null;
+    return { kind: 'group', groupId, topicId };
+  }
+  return null;
+}
+
+function parseTrigger(payload: Record<string, unknown>): BotTrigger | null {
+  const deliveryId = asNonEmptyString(payload.deliveryId);
+  const botId = asNonEmptyString(payload.botId);
+  const ownerAccountId = asNonEmptyString(payload.ownerAccountId);
+  const roomId = asNonEmptyString(payload.roomId);
+  const scope = parseScope(payload.scope);
+  const contextGeneration = asStringIdOrVersion(payload.contextGeneration);
+  const connectionEpoch = asNonEmptyString(payload.connectionEpoch);
+  const handoverDeadline = asNonEmptyString(payload.handoverDeadline);
+  const triggerUserId = asNonEmptyString(payload.triggerUserId);
+
+  if (
+    !deliveryId ||
+    !botId ||
+    !ownerAccountId ||
+    !roomId ||
+    !scope ||
+    !contextGeneration ||
+    !connectionEpoch ||
+    !handoverDeadline ||
+    !triggerUserId
+  ) {
+    return null;
+  }
+
+  const rawMsg = payload.message as Record<string, unknown> | undefined;
+  if (!rawMsg || typeof rawMsg !== 'object') return null;
+  const messageId = asNonEmptyString(rawMsg.messageId);
+  const seq = asStringIdOrVersion(rawMsg.seq);
+  const senderId = asNonEmptyString(rawMsg.senderId);
+  const committedAt = asNonEmptyString(rawMsg.committedAt);
+  const kind = rawMsg.kind;
+  const body = rawMsg.body as Record<string, unknown> | undefined;
+  if (!messageId || !seq || !senderId || !committedAt || !body || typeof body !== 'object') {
+    return null;
+  }
+
+  const baseMsg = {
+    messageId,
+    seq,
+    senderId,
+    ...(typeof rawMsg.senderType === 'string' ? { senderType: rawMsg.senderType } : {}),
+    ...(Array.isArray(rawMsg.mentions)
+      ? { mentions: rawMsg.mentions.filter((m): m is string => typeof m === 'string') }
+      : {}),
+    ...(rawMsg.inReplyTo === null || typeof rawMsg.inReplyTo === 'string'
+      ? { inReplyTo: rawMsg.inReplyTo }
+      : {}),
+    committedAt,
+  };
+
+  let message: BotTrigger['message'];
+  if (kind === 'TEXT') {
+    if (typeof body.text !== 'string') return null;
+    message = { ...baseMsg, kind: 'TEXT', body: { text: body.text } };
+  } else if (kind === 'IMAGE' || kind === 'FILE') {
+    const attachmentId = asNonEmptyString(body.attachmentId);
+    const contentType = asNonEmptyString(body.contentType);
+    const sha256 = asNonEmptyString(body.sha256);
+    const expiresAt = asNonEmptyString(body.expiresAt);
+    const byteSize = typeof body.byteSize === 'number' ? body.byteSize : -1;
+    if (!attachmentId || !contentType || !sha256 || !expiresAt || byteSize < 1) {
+      return null;
+    }
+    message = {
+      ...baseMsg,
+      kind,
+      body: {
+        attachmentId,
+        ...(typeof body.fileName === 'string' ? { fileName: body.fileName } : {}),
+        contentType,
+        byteSize,
+        sha256,
+        expiresAt,
+      },
+    };
+  } else {
+    return null;
+  }
+
+  return {
+    deliveryId,
+    botId,
+    ownerAccountId,
+    roomId,
+    scope,
+    frameworkId:
+      typeof payload.frameworkId === 'string' && payload.frameworkId.length > 0
+        ? payload.frameworkId
+        : null,
+    modelId:
+      typeof payload.modelId === 'string' && payload.modelId.length > 0
+        ? payload.modelId
+        : null,
+    reasoningEffort:
+      typeof payload.reasoningEffort === 'string' && payload.reasoningEffort.length > 0
+        ? payload.reasoningEffort
+        : null,
+    persona: typeof payload.persona === 'string' ? payload.persona : null,
+    contextGeneration,
+    connectionEpoch,
+    handoverDeadline,
+    triggerUserId,
+    message,
+  };
+}
+
+/**
+ * Production Adapter for External Seam 1 (HostServerPort).
+ * Speaks /api/v2/host/* HTTP endpoints and multiplexed /ws/host (v:2) frames.
+ */
+export class HttpWsServerAdapter implements HostServerPort {
+  readonly #serverUrl: string;
+  readonly #hostId: string;
+  readonly #hostSecret: string;
+  readonly #ackTimeoutMs: number;
+  readonly #httpTimeoutMs: number;
+  readonly #wsHandshakeTimeoutMs: number;
+  readonly #log: (level: 'info' | 'warn' | 'error', message: string, detail?: unknown) => void;
+
+  #accessToken: string | null = null;
+  #maxTextBytes = 262_144;
+  #ws: WebSocket | null = null;
+  #connectionEpoch: string | null = null;
+  #pingTimer: ReturnType<typeof setInterval> | null = null;
+  #lastPongAt = 0;
+
+  #disconnected = false;
+  #fatalStopped = false;
+  #shutdownController = new AbortController();
+  #loopPromise: Promise<void> | null = null;
+
+  readonly #pendingAcksByRequestId = new Map<string, PendingAck>();
+  readonly #connectedListeners = new Set<(info: ConnectedInfo) => void>();
+  readonly #triggerListeners = new Set<(trigger: BotTrigger) => void>();
+  readonly #scanListeners = new Set<(req: ScanRequest) => void>();
+  readonly #modelsListeners = new Set<(req: ModelsRequest) => void>();
+  readonly #runQueryListeners = new Set<(req: RunQueryRequest) => void>();
+  readonly #historyQueryListeners = new Set<(req: HistoryQueryRequest) => void>();
+  readonly #fatalListeners = new Set<(info: FatalDisconnectInfo) => void>();
+
+  constructor(options: HttpWsServerAdapterOptions) {
+    this.#serverUrl = options.serverUrl.replace(/\/+$/, '');
+    this.#hostId = options.hostId;
+    this.#hostSecret = options.hostSecret;
+    this.#ackTimeoutMs = options.ackTimeoutMs ?? 4_000;
+    this.#httpTimeoutMs = options.httpTimeoutMs ?? 15_000;
+    this.#wsHandshakeTimeoutMs = options.wsHandshakeTimeoutMs ?? 5_000;
+    this.#log = options.onLog ?? (() => {});
+  }
+
+  async connect(): Promise<void> {
+    if (this.#loopPromise) {
+      return;
+    }
+    this.#disconnected = false;
+    this.#fatalStopped = false;
+    this.#shutdownController = new AbortController();
+
+    // Perform initial login synchronously so misconfigured credentials fail fast at startup.
+    await this.#loginHostSession();
+
+    this.#loopPromise = this.#connectionLoop();
+  }
+
+  async disconnect(): Promise<void> {
+    this.#disconnected = true;
+    this.#shutdownController.abort();
+    this.#stopPing();
+    this.#rejectAllPendingAcks(new Error('Host server adapter disconnected'));
+    if (this.#ws) {
+      try {
+        this.#ws.terminate();
+      } catch {
+        // ignore
+      }
+      this.#ws = null;
+    }
+    this.#connectionEpoch = null;
+    if (this.#loopPromise) {
+      await this.#loopPromise.catch(() => {});
+      this.#loopPromise = null;
+    }
+  }
+
+  async #loginHostSession(): Promise<void> {
+    const response = await fetch(`${this.#serverUrl}/api/v2/host/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        hostId: this.#hostId,
+        hostSecret: this.#hostSecret,
+      }),
+      signal: AbortSignal.any([
+        this.#shutdownController.signal,
+        AbortSignal.timeout(this.#httpTimeoutMs),
+      ]),
+    });
+
+    if (!response.ok) {
+      const bodyText = await response.text().catch(() => '');
+      throw new Error(`Host session login failed (HTTP ${response.status}): ${bodyText}`);
+    }
+
+    const data = (await response.json()) as {
+      hostId?: string;
+      accessToken?: string;
+      expiresAt?: string;
+      capabilities?: { maxTextBytes?: number };
+    };
+
+    const accessToken = asNonEmptyString(data.accessToken);
+    if (data.hostId !== this.#hostId || !accessToken) {
+      throw new Error('Invalid /api/v2/host/session response payload');
+    }
+
+    this.#accessToken = accessToken;
+    const reportedMax = data.capabilities?.maxTextBytes;
+    if (typeof reportedMax === 'number' && Number.isSafeInteger(reportedMax) && reportedMax > 0) {
+      this.#maxTextBytes = Math.min(262_144, reportedMax);
+    }
+  }
+
+  async #fetchWsTicket(): Promise<string> {
+    if (!this.#accessToken) {
+      await this.#loginHostSession();
+    }
+    const doFetch = () =>
+      fetch(`${this.#serverUrl}/api/v2/realtime/tickets`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.#accessToken}`,
+        },
+        body: JSON.stringify({ channel: 'host' }),
+        signal: AbortSignal.any([
+          this.#shutdownController.signal,
+          AbortSignal.timeout(this.#httpTimeoutMs),
+        ]),
+      });
+
+    let response = await doFetch();
+    if (response.status === 401) {
+      this.#accessToken = null;
+      await this.#loginHostSession();
+      response = await doFetch();
+    }
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      throw new Error(`Failed to obtain WS ticket (HTTP ${response.status}): ${text}`);
+    }
+    const data = (await response.json()) as { ticket?: string };
+    const ticket = asNonEmptyString(data.ticket);
+    if (!ticket) {
+      throw new Error('Invalid WS ticket response');
+    }
+    return ticket;
+  }
+
+  async #connectionLoop(): Promise<void> {
+    let reconnectAttempt = 0;
+    let authFailures = 0;
+
+    while (!this.#disconnected && !this.#fatalStopped) {
+      let retryAfterMs: number | undefined;
+      try {
+        const ticket = await this.#fetchWsTicket();
+        if (this.#disconnected || this.#fatalStopped) break;
+
+        const outcome = await this.#runSingleSocket(ticket);
+        if (outcome.wasReady) {
+          reconnectAttempt = 0;
+          authFailures = 0;
+        }
+        if (outcome.authFailed) {
+          authFailures += 1;
+          if (authFailures > 2) {
+            this.#emitFatal({
+              reason: 'WS_AUTH_FAILED',
+              code: 'WS_AUTH_FAILED',
+            });
+            break;
+          }
+        }
+        if (outcome.fatal) {
+          this.#emitFatal(outcome.fatal);
+          break;
+        }
+        retryAfterMs = outcome.retryAfterMs;
+      } catch (error) {
+        if (this.#disconnected || this.#fatalStopped) break;
+        this.#log('warn', 'Host WS connection cycle failed, will retry', error);
+      }
+
+      if (this.#disconnected || this.#fatalStopped) break;
+      const backoffMs =
+        retryAfterMs ?? Math.min(10_000, 250 * 2 ** Math.min(reconnectAttempt++, 6)) + Math.random() * 100;
+      await delay(backoffMs, undefined, { signal: this.#shutdownController.signal }).catch(() => {});
+    }
+  }
+
+  #runSingleSocket(ticket: string): Promise<{
+    wasReady: boolean;
+    authFailed: boolean;
+    retryAfterMs?: number;
+    fatal?: FatalDisconnectInfo;
+  }> {
+    return new Promise((resolve) => {
+      const wsUrl = new URL('/ws/host', this.#serverUrl);
+      wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+
+      const ws = new WebSocket(wsUrl, {
+        maxPayload: 2 * 1024 * 1024,
+        handshakeTimeout: this.#wsHandshakeTimeoutMs,
+      });
+      this.#ws = ws;
+
+      let wasReady = false;
+      let authFailed = false;
+      let retryAfterMs: number | undefined;
+      let fatal: FatalDisconnectInfo | undefined;
+
+      const authTimer = setTimeout(() => {
+        if (!wasReady) {
+          ws.terminate();
+        }
+      }, 5_000);
+
+      const finish = () => {
+        clearTimeout(authTimer);
+        this.#stopPing();
+        if (this.#ws === ws) {
+          this.#ws = null;
+          this.#connectionEpoch = null;
+        }
+        this.#rejectAllPendingAcks(new Error('WebSocket closed before delivery.receipt arrived'));
+        resolve({ wasReady, authFailed, retryAfterMs, fatal });
+      };
+
+      ws.on('open', () => {
+        ws.send(encodeFrame('ws.auth', { ticket }));
+      });
+
+      ws.on('message', (raw, isBinary) => {
+        if (isBinary) return;
+        let envelope: WsEnvelope;
+        try {
+          envelope = JSON.parse(raw.toString('utf8')) as WsEnvelope;
+        } catch {
+          return;
+        }
+        if (
+          !envelope ||
+          envelope.v !== 2 ||
+          typeof envelope.type !== 'string' ||
+          !envelope.payload ||
+          typeof envelope.payload !== 'object'
+        ) {
+          return;
+        }
+
+        const { type, payload, requestId } = envelope;
+
+        if (type === 'ws.reconnect') {
+          const reason = String(payload.reason ?? 'UNKNOWN');
+          if (reason === 'SERVER_DRAINING') {
+            retryAfterMs =
+              typeof payload.retryAfterMs === 'number' && payload.retryAfterMs >= 0
+                ? payload.retryAfterMs
+                : 500;
+          } else {
+            // CONNECTION_REPLACED or SESSION_REVOKED: stop auto-reconnect immediately.
+            fatal = { reason, code: reason };
+          }
+          ws.close();
+          return;
+        }
+
+        if (type === 'ws.error') {
+          const code = String(payload.code ?? 'WS_ERROR');
+          if (!wasReady && code === 'WS_AUTH_FAILED') {
+            authFailed = true;
+            ws.terminate();
+            return;
+          }
+          if (payload.fatal === true) {
+            fatal = {
+              reason: String(payload.message ?? code),
+              code,
+            };
+            ws.terminate();
+          }
+          return;
+        }
+
+        if (!wasReady) {
+          if (type !== 'ws.ready') return;
+          const epoch = asNonEmptyString(payload.connectionEpoch);
+          const actorId = asNonEmptyString(payload.actorId);
+          const actorType = payload.actorType;
+          if (
+            !epoch ||
+            (actorId && actorId !== this.#hostId) ||
+            (actorType !== undefined && actorType !== 'HOST')
+          ) {
+            fatal = { reason: 'Invalid ws.ready frame', code: 'WS_READY_INVALID' };
+            ws.terminate();
+            return;
+          }
+          wasReady = true;
+          clearTimeout(authTimer);
+          this.#connectionEpoch = epoch;
+          const hbMs =
+            typeof payload.heartbeatIntervalMs === 'number' && payload.heartbeatIntervalMs >= 1_000
+              ? payload.heartbeatIntervalMs
+              : 25_000;
+          this.#startPing(ws, hbMs);
+
+          const info: ConnectedInfo = {
+            hostId: this.#hostId,
+            connectionEpoch: epoch,
+            maxTextBytes: this.#maxTextBytes,
+          };
+          for (const listener of this.#connectedListeners) {
+            listener(info);
+          }
+          return;
+        }
+
+        if (type === 'ws.pong') {
+          this.#lastPongAt = Date.now();
+          return;
+        }
+
+        this.#dispatchDomainFrame(type, payload, requestId);
+      });
+
+      ws.on('error', () => {
+        // Error is followed by close.
+      });
+      ws.once('close', finish);
+    });
+  }
+
+  #startPing(ws: WebSocket, intervalMs: number): void {
+    this.#stopPing();
+    this.#lastPongAt = Date.now();
+    this.#pingTimer = setInterval(() => {
+      if (this.#ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - this.#lastPongAt > Math.max(55_000, intervalMs * 2 + 5_000)) {
+        ws.terminate();
+        return;
+      }
+      ws.send(encodeFrame('ws.ping', {}));
+    }, intervalMs);
+    this.#pingTimer.unref?.();
+  }
+
+  #stopPing(): void {
+    if (this.#pingTimer) {
+      clearInterval(this.#pingTimer);
+      this.#pingTimer = null;
+    }
+  }
+
+  #emitFatal(info: FatalDisconnectInfo): void {
+    this.#fatalStopped = true;
+    for (const listener of this.#fatalListeners) {
+      listener(info);
+    }
+  }
+
+  #dispatchDomainFrame(
+    type: string,
+    payload: Record<string, unknown>,
+    requestId?: string,
+  ): void {
+    if (type === 'delivery.receipt') {
+      const deliveryId = asNonEmptyString(payload.deliveryId);
+      const botId = asNonEmptyString(payload.botId);
+      const rawStatus = payload.status ?? payload.state;
+      if (
+        !deliveryId ||
+        !botId ||
+        (rawStatus !== 'RECEIVED' && rawStatus !== 'EXPIRED' && rawStatus !== 'NOT_FOUND')
+      ) {
+        return;
+      }
+      const receipt: DeliveryReceipt = {
+        deliveryId,
+        botId,
+        status: rawStatus,
+        ...(typeof payload.runId === 'string' && payload.runId.length > 0
+          ? { runId: payload.runId }
+          : {}),
+      };
+      this.#resolvePendingAck(receipt, requestId);
+      return;
+    }
+
+    if (type === 'bot.trigger') {
+      const parsed = parseTrigger(payload);
+      if (!parsed) {
+        this.#log('warn', 'Ignored malformed bot.trigger frame', payload);
+        return;
+      }
+      for (const listener of this.#triggerListeners) {
+        listener(parsed);
+      }
+      return;
+    }
+
+    if (type === 'host.scan.request' && requestId) {
+      const req: ScanRequest = {
+        requestId,
+        reason: typeof payload.reason === 'string' ? payload.reason : 'MANUAL_REFRESH',
+      };
+      for (const listener of this.#scanListeners) {
+        listener(req);
+      }
+      return;
+    }
+
+    if (type === 'host.models.request' && requestId) {
+      const frameworkId = asNonEmptyString(payload.frameworkId);
+      if (!frameworkId) return;
+      const req: ModelsRequest = { requestId, frameworkId };
+      for (const listener of this.#modelsListeners) {
+        listener(req);
+      }
+      return;
+    }
+
+    if (type === 'run.query' && requestId) {
+      const runId = asNonEmptyString(payload.runId);
+      const botId = asNonEmptyString(payload.botId);
+      if (!runId || !botId) return;
+      for (const listener of this.#runQueryListeners) {
+        listener({ requestId, runId, botId });
+      }
+      return;
+    }
+
+    if (type === 'history.query' && requestId) {
+      const botId = asNonEmptyString(payload.botId);
+      const view = payload.view === 'SESSIONS' || payload.view === 'TURNS' ? payload.view : null;
+      if (!botId || !view) return;
+      const limit =
+        typeof payload.limit === 'number' && Number.isInteger(payload.limit) ? payload.limit : 30;
+      const req: HistoryQueryRequest = {
+        requestId,
+        botId,
+        view,
+        ...(typeof payload.roomKey === 'string' && payload.roomKey.length > 0
+          ? { roomKey: payload.roomKey }
+          : {}),
+        ...(typeof payload.cursor === 'string' && payload.cursor.length > 0
+          ? { cursor: payload.cursor }
+          : {}),
+        limit,
+      };
+      for (const listener of this.#historyQueryListeners) {
+        listener(req);
+      }
+    }
+  }
+
+  #resolvePendingAck(receipt: DeliveryReceipt, requestId?: string): void {
+    if (requestId) {
+      const exact = this.#pendingAcksByRequestId.get(requestId);
+      if (exact && exact.deliveryId === receipt.deliveryId) {
+        clearTimeout(exact.timer);
+        this.#pendingAcksByRequestId.delete(requestId);
+        exact.resolve(receipt);
+        return;
+      }
+    }
+    // Also match any pending ack for the same deliveryId (handles late/uncorrelated receipts).
+    for (const [reqId, pending] of this.#pendingAcksByRequestId.entries()) {
+      if (pending.deliveryId === receipt.deliveryId) {
+        clearTimeout(pending.timer);
+        this.#pendingAcksByRequestId.delete(reqId);
+        pending.resolve(receipt);
+      }
+    }
+  }
+
+  #rejectAllPendingAcks(error: Error): void {
+    for (const pending of this.#pendingAcksByRequestId.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.#pendingAcksByRequestId.clear();
+  }
+
+  #sendWs(type: string, payload: object, requestId?: string): void {
+    if (!this.#ws || this.#ws.readyState !== WebSocket.OPEN || !this.#connectionEpoch) {
+      throw new Error(`Cannot send WS frame "${type}": socket not ready`);
+    }
+    this.#ws.send(encodeFrame(type, payload, requestId));
+  }
+
+  async reportCatalog(catalog: HostCatalogReport, requestId?: string): Promise<void> {
+    // Initial async catalog report omits requestId; manual scan reply includes requestId.
+    this.#sendWs('host.catalog.report', catalog, requestId);
+  }
+
+  async reportModels(result: HostModelsResult, requestId: string): Promise<void> {
+    this.#sendWs('host.models.result', result, requestId);
+  }
+
+  async ackDelivery(deliveryId: string, botId: string): Promise<DeliveryReceipt> {
+    const requestId = randomUUID();
+    return new Promise<DeliveryReceipt>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.#pendingAcksByRequestId.delete(requestId);
+        reject(new Error(`delivery.ack timed out for ${deliveryId}`));
+      }, this.#ackTimeoutMs);
+
+      this.#pendingAcksByRequestId.set(requestId, {
+        deliveryId,
+        botId,
+        resolve,
+        reject,
+        timer,
+      });
+
+      try {
+        this.#sendWs('delivery.ack', { deliveryId, botId }, requestId);
+      } catch (error) {
+        clearTimeout(timer);
+        this.#pendingAcksByRequestId.delete(requestId);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
+  async sendHeartbeat(heartbeat: RunHeartbeat): Promise<void> {
+    this.#sendWs('run.heartbeat', heartbeat);
+  }
+
+  async submitRunResult(cmd: SubmitRunResultCommand): Promise<SubmitRunResultOutcome> {
+    const { runId, botId: _botId, ...body } = cmd;
+    if (!this.#accessToken) {
+      try {
+        await this.#loginHostSession();
+      } catch (error) {
+        return {
+          kind: 'RETRYABLE',
+          reason: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+
+    try {
+      const response = await fetch(
+        `${this.#serverUrl}/api/v2/host/runs/${encodeURIComponent(runId)}/result`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${this.#accessToken}`,
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.any([
+            this.#shutdownController.signal,
+            AbortSignal.timeout(this.#httpTimeoutMs),
+          ]),
+        },
+      );
+
+      if (response.status === 200) {
+        await response.body?.cancel();
+        return { kind: 'TERMINAL', status: 200 };
+      }
+
+      if (response.status === 409) {
+        await response.body?.cancel();
+        return { kind: 'TERMINAL', conflict: true, status: 409, code: 'RUN_RESULT_CONFLICT' };
+      }
+
+      // 401 / 403 (e.g. Host disabled / session revoked) MUST stay RETRYABLE so local outbox
+      // preserves the terminal result until Host is re-enabled and re-authenticated.
+      if (response.status === 401 || response.status === 403) {
+        await response.body?.cancel();
+        this.#accessToken = null;
+        return {
+          kind: 'RETRYABLE',
+          status: response.status,
+          reason: `HTTP ${response.status}`,
+        };
+      }
+
+      if (response.status === 429 || response.status >= 500) {
+        const retryAfterHeader = response.headers.get('Retry-After');
+        const retryAfterMs =
+          retryAfterHeader && /^\d+$/.test(retryAfterHeader)
+            ? Number.parseInt(retryAfterHeader, 10) * 1000
+            : undefined;
+        await response.body?.cancel();
+        return {
+          kind: 'RETRYABLE',
+          status: response.status,
+          retryAfterMs,
+          reason: `HTTP ${response.status}`,
+        };
+      }
+
+      // Other permanent 4xx (e.g. 400 / 404 RUN_NOT_FOUND): terminal, stop retrying.
+      await response.body?.cancel();
+      return { kind: 'TERMINAL', status: response.status };
+    } catch (error) {
+      return {
+        kind: 'RETRYABLE',
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  async respondRunQuery(snapshot: RunSnapshot, requestId: string): Promise<void> {
+    this.#sendWs('run.snapshot', snapshot, requestId);
+  }
+
+  async respondHistory(response: HistoryResponse, requestId: string): Promise<void> {
+    this.#sendWs('history.response', response, requestId);
+  }
+
+  async downloadAttachment(
+    deliveryId: string,
+    attachmentId: string,
+    destPath: string,
+  ): Promise<void> {
+    if (!this.#accessToken) {
+      await this.#loginHostSession();
+    }
+    const url =
+      `${this.#serverUrl}/api/v2/host/deliveries/${encodeURIComponent(deliveryId)}` +
+      `/attachments/${encodeURIComponent(attachmentId)}/content`;
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${this.#accessToken}`,
+      },
+      signal: AbortSignal.any([
+        this.#shutdownController.signal,
+        AbortSignal.timeout(60_000),
+      ]),
+    });
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
+      throw new Error(`Attachment download failed (HTTP ${response.status})`);
+    }
+    await pipeline(
+      Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]),
+      createWriteStream(destPath),
+    );
+  }
+
+  onConnected(handler: (info: ConnectedInfo) => void): Unsubscribe {
+    this.#connectedListeners.add(handler);
+    return () => this.#connectedListeners.delete(handler);
+  }
+
+  onTrigger(handler: (trigger: BotTrigger) => void): Unsubscribe {
+    this.#triggerListeners.add(handler);
+    return () => this.#triggerListeners.delete(handler);
+  }
+
+  onScanRequest(handler: (req: ScanRequest) => void): Unsubscribe {
+    this.#scanListeners.add(handler);
+    return () => this.#scanListeners.delete(handler);
+  }
+
+  onModelsRequest(handler: (req: ModelsRequest) => void): Unsubscribe {
+    this.#modelsListeners.add(handler);
+    return () => this.#modelsListeners.delete(handler);
+  }
+
+  onRunQuery(handler: (req: RunQueryRequest) => void): Unsubscribe {
+    this.#runQueryListeners.add(handler);
+    return () => this.#runQueryListeners.delete(handler);
+  }
+
+  onHistoryQuery(handler: (req: HistoryQueryRequest) => void): Unsubscribe {
+    this.#historyQueryListeners.add(handler);
+    return () => this.#historyQueryListeners.delete(handler);
+  }
+
+  onFatalDisconnect(handler: (info: FatalDisconnectInfo) => void): Unsubscribe {
+    this.#fatalListeners.add(handler);
+    return () => this.#fatalListeners.delete(handler);
+  }
+}

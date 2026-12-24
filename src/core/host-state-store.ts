@@ -1,0 +1,614 @@
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type {
+  HistorySessionItem,
+  HistoryTurnItem,
+  RunResultPayload,
+} from '../ports/host-server-port.js';
+
+export interface BotSessionRecord {
+  botId: string;
+  roomKey: string;
+  contextGeneration: string;
+  frameworkId: string;
+  nativeSessionId: string;
+  cwd: string;
+  lastModelId: string | null;
+  lastReasoningEffort: string | null;
+  updatedAt: string;
+}
+
+export type DeliveryLifecycleState =
+  | 'RECEIVED_PENDING_RUN'
+  | 'EXPIRED'
+  | 'NOT_FOUND'
+  | 'QUEUED'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'NO_REPLY'
+  | 'CANCELLED'
+  | 'UNKNOWN_AFTER_RESTART';
+
+export interface DeliveryRunRecord {
+  deliveryId: string;
+  runId: string | null;
+  botId: string;
+  roomId: string;
+  roomKey: string;
+  contextGeneration: string;
+  messageId: string;
+  triggerUserId: string;
+  frameworkId: string | null;
+  modelId: string | null;
+  reasoningEffort: string | null;
+  promptText: string;
+  state: DeliveryLifecycleState;
+  resultState: string | null;
+  resultText: string | null;
+  failureCode: string | null;
+  failureSummary: string | null;
+  outboxPending: boolean;
+  retryCount: number;
+  nextRetryAt: number | null;
+  createdAt: string;
+  finishedAt: string | null;
+}
+
+export interface NewDeliveryInput {
+  deliveryId: string;
+  botId: string;
+  roomId: string;
+  roomKey: string;
+  contextGeneration: string;
+  messageId: string;
+  triggerUserId: string;
+  frameworkId: string | null;
+  modelId: string | null;
+  reasoningEffort: string | null;
+  promptText: string;
+  createdAt?: string;
+}
+
+export interface HistoryPage<T> {
+  items: T[];
+  nextCursor: string | null;
+}
+
+interface RawSessionRow {
+  bot_id: string;
+  room_key: string;
+  context_generation: string;
+  framework_id: string;
+  native_session_id: string;
+  cwd: string;
+  last_model_id: string | null;
+  last_reasoning_effort: string | null;
+  updated_at: string;
+}
+
+interface RawDeliveryRow {
+  delivery_id: string;
+  run_id: string | null;
+  bot_id: string;
+  room_id: string;
+  room_key: string;
+  context_generation: string;
+  message_id: string;
+  trigger_user_id: string;
+  framework_id: string | null;
+  model_id: string | null;
+  reasoning_effort: string | null;
+  prompt_text: string;
+  state: DeliveryLifecycleState;
+  result_state: string | null;
+  result_text: string | null;
+  failure_code: string | null;
+  failure_summary: string | null;
+  outbox_pending: number;
+  retry_count: number;
+  next_retry_at: number | null;
+  created_at: string;
+  finished_at: string | null;
+}
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS host_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bot_sessions (
+  bot_id TEXT NOT NULL,
+  room_key TEXT NOT NULL,
+  context_generation TEXT NOT NULL,
+  framework_id TEXT NOT NULL,
+  native_session_id TEXT NOT NULL,
+  cwd TEXT NOT NULL,
+  last_model_id TEXT,
+  last_reasoning_effort TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (bot_id, room_key, context_generation)
+);
+
+CREATE TABLE IF NOT EXISTS deliveries_and_runs (
+  delivery_id TEXT PRIMARY KEY,
+  run_id TEXT UNIQUE,
+  bot_id TEXT NOT NULL,
+  room_id TEXT NOT NULL,
+  room_key TEXT NOT NULL,
+  context_generation TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  trigger_user_id TEXT NOT NULL,
+  framework_id TEXT,
+  model_id TEXT,
+  reasoning_effort TEXT,
+  prompt_text TEXT NOT NULL,
+  state TEXT NOT NULL,
+  result_state TEXT,
+  result_text TEXT,
+  failure_code TEXT,
+  failure_summary TEXT,
+  outbox_pending INTEGER NOT NULL DEFAULT 0,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  next_retry_at INTEGER,
+  created_at TEXT NOT NULL,
+  finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_deliveries_bot_room_created
+  ON deliveries_and_runs (bot_id, room_key, created_at DESC, delivery_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_deliveries_outbox
+  ON deliveries_and_runs (outbox_pending, next_retry_at);
+`;
+
+function mapSession(row: RawSessionRow): BotSessionRecord {
+  return {
+    botId: row.bot_id,
+    roomKey: row.room_key,
+    contextGeneration: String(row.context_generation),
+    frameworkId: row.framework_id,
+    nativeSessionId: row.native_session_id,
+    cwd: row.cwd,
+    lastModelId: row.last_model_id,
+    lastReasoningEffort: row.last_reasoning_effort,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapDelivery(row: RawDeliveryRow): DeliveryRunRecord {
+  return {
+    deliveryId: row.delivery_id,
+    runId: row.run_id,
+    botId: row.bot_id,
+    roomId: row.room_id,
+    roomKey: row.room_key,
+    contextGeneration: String(row.context_generation),
+    messageId: row.message_id,
+    triggerUserId: row.trigger_user_id,
+    frameworkId: row.framework_id,
+    modelId: row.model_id,
+    reasoningEffort: row.reasoning_effort,
+    promptText: row.prompt_text,
+    state: row.state,
+    resultState: row.result_state,
+    resultText: row.result_text,
+    failureCode: row.failure_code,
+    failureSummary: row.failure_summary,
+    outboxPending: row.outbox_pending === 1,
+    retryCount: row.retry_count,
+    nextRetryAt: row.next_retry_at,
+    createdAt: row.created_at,
+    finishedAt: row.finished_at,
+  };
+}
+
+function clampLimit(limit: number | undefined): number {
+  if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1) {
+    return 30;
+  }
+  return Math.min(limit, 100);
+}
+
+function parseOffsetCursor(cursor: string | undefined): number {
+  if (!cursor || !/^\d+$/.test(cursor)) {
+    return 0;
+  }
+  return Number.parseInt(cursor, 10);
+}
+
+/**
+ * Core Module 2: HostStateStore.
+ * Built on Node 24's node:sqlite (DatabaseSync) with strictly 3 tables:
+ *   1. host_meta
+ *   2. bot_sessions
+ *   3. deliveries_and_runs
+ */
+export class HostStateStore {
+  readonly #db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ':memory:') {
+      mkdirSync(dirname(dbPath), { recursive: true });
+    }
+    this.#db = new DatabaseSync(dbPath);
+    if (dbPath !== ':memory:') {
+      this.#db.exec('PRAGMA journal_mode = WAL;');
+    }
+    this.#db.exec('PRAGMA synchronous = NORMAL;');
+    this.#db.exec(SCHEMA_SQL);
+  }
+
+  close(): void {
+    this.#db.close();
+  }
+
+  getMeta(key: string): string | null {
+    const row = this.#db
+      .prepare('SELECT value FROM host_meta WHERE key = ?')
+      .get(key) as { value: string } | undefined;
+    return row ? String(row.value) : null;
+  }
+
+  setMeta(key: string, value: string): void {
+    this.#db
+      .prepare(
+        `INSERT INTO host_meta (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      )
+      .run(key, String(value));
+  }
+
+  getSession(
+    botId: string,
+    roomKey: string,
+    contextGeneration: string,
+  ): BotSessionRecord | null {
+    const row = this.#db
+      .prepare(
+        `SELECT bot_id, room_key, context_generation, framework_id, native_session_id,
+                cwd, last_model_id, last_reasoning_effort, updated_at
+           FROM bot_sessions
+          WHERE bot_id = ? AND room_key = ? AND context_generation = ?`,
+      )
+      .get(botId, roomKey, String(contextGeneration)) as RawSessionRow | undefined;
+    return row ? mapSession(row) : null;
+  }
+
+  upsertSession(record: Omit<BotSessionRecord, 'updatedAt'> & { updatedAt?: string }): void {
+    const updatedAt = record.updatedAt ?? new Date().toISOString();
+    this.#db
+      .prepare(
+        `INSERT INTO bot_sessions (
+           bot_id, room_key, context_generation, framework_id, native_session_id,
+           cwd, last_model_id, last_reasoning_effort, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(bot_id, room_key, context_generation) DO UPDATE SET
+           framework_id = excluded.framework_id,
+           native_session_id = excluded.native_session_id,
+           cwd = excluded.cwd,
+           last_model_id = excluded.last_model_id,
+           last_reasoning_effort = excluded.last_reasoning_effort,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        record.botId,
+        record.roomKey,
+        String(record.contextGeneration),
+        record.frameworkId,
+        record.nativeSessionId,
+        record.cwd,
+        record.lastModelId,
+        record.lastReasoningEffort,
+        updatedAt,
+      );
+  }
+
+  getDelivery(deliveryId: string): DeliveryRunRecord | null {
+    const row = this.#db
+      .prepare('SELECT * FROM deliveries_and_runs WHERE delivery_id = ?')
+      .get(deliveryId) as RawDeliveryRow | undefined;
+    return row ? mapDelivery(row) : null;
+  }
+
+  getDeliveryByRunId(runId: string): DeliveryRunRecord | null {
+    const row = this.#db
+      .prepare('SELECT * FROM deliveries_and_runs WHERE run_id = ?')
+      .get(runId) as RawDeliveryRow | undefined;
+    return row ? mapDelivery(row) : null;
+  }
+
+  /**
+   * Durably record an incoming delivery BEFORE sending delivery.ack.
+   * Returns { created: false, record } when deliveryId already exists.
+   */
+  recordDeliveryPending(input: NewDeliveryInput): { created: boolean; record: DeliveryRunRecord } {
+    const createdAt = input.createdAt ?? new Date().toISOString();
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.getDelivery(input.deliveryId);
+      if (existing) {
+        this.#db.exec('COMMIT');
+        return { created: false, record: existing };
+      }
+      this.#db
+        .prepare(
+          `INSERT INTO deliveries_and_runs (
+             delivery_id, run_id, bot_id, room_id, room_key, context_generation,
+             message_id, trigger_user_id, framework_id, model_id, reasoning_effort,
+             prompt_text, state, outbox_pending, retry_count, created_at
+           ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RECEIVED_PENDING_RUN', 0, 0, ?)`,
+        )
+        .run(
+          input.deliveryId,
+          input.botId,
+          input.roomId,
+          input.roomKey,
+          String(input.contextGeneration),
+          input.messageId,
+          input.triggerUserId,
+          input.frameworkId,
+          input.modelId,
+          input.reasoningEffort,
+          input.promptText,
+          createdAt,
+        );
+      const created = this.getDelivery(input.deliveryId)!;
+      this.#db.exec('COMMIT');
+      return { created: true, record: created };
+    } catch (error) {
+      this.#db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /**
+   * Atomically bind a server-issued runId to a pending delivery.
+   * Returns true if this call transitioned the delivery to QUEUED; false if already bound.
+   */
+  bindRunId(deliveryId: string, runId: string): boolean {
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.getDelivery(deliveryId);
+      if (!existing || existing.runId !== null) {
+        this.#db.exec('COMMIT');
+        return false;
+      }
+      this.#db
+        .prepare(
+          `UPDATE deliveries_and_runs
+              SET run_id = ?, state = 'QUEUED'
+            WHERE delivery_id = ? AND run_id IS NULL`,
+        )
+        .run(runId, deliveryId);
+      this.#db.exec('COMMIT');
+      return true;
+    } catch (error) {
+      this.#db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  markDeliveryDropped(deliveryId: string, status: 'EXPIRED' | 'NOT_FOUND'): void {
+    const finishedAt = new Date().toISOString();
+    this.#db
+      .prepare(
+        `UPDATE deliveries_and_runs
+            SET state = ?, finished_at = ?
+          WHERE delivery_id = ? AND run_id IS NULL`,
+      )
+      .run(status, finishedAt, deliveryId);
+  }
+
+  markRunRunning(runId: string): void {
+    this.#db
+      .prepare(
+        `UPDATE deliveries_and_runs
+            SET state = 'RUNNING'
+          WHERE run_id = ? AND state = 'QUEUED'`,
+      )
+      .run(runId);
+  }
+
+  recordTerminalResult(runId: string, payload: RunResultPayload): void {
+    const finishedAt = new Date().toISOString();
+    const resultText = payload.state === 'COMPLETED' ? payload.result.body.text : null;
+    const failureCode = payload.state === 'FAILED' ? payload.failureCode : null;
+    const failureSummary = payload.state === 'FAILED' ? (payload.failureSummary ?? null) : null;
+
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      this.#db
+        .prepare(
+          `UPDATE deliveries_and_runs
+              SET state = ?,
+                  result_state = ?,
+                  result_text = ?,
+                  failure_code = ?,
+                  failure_summary = ?,
+                  outbox_pending = 1,
+                  retry_count = 0,
+                  next_retry_at = NULL,
+                  finished_at = ?
+            WHERE run_id = ?`,
+        )
+        .run(
+          payload.state,
+          payload.state,
+          resultText,
+          failureCode,
+          failureSummary,
+          finishedAt,
+          runId,
+        );
+      this.#db.exec('COMMIT');
+    } catch (error) {
+      this.#db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  markOutboxDelivered(runId: string): void {
+    this.#db
+      .prepare(
+        `UPDATE deliveries_and_runs
+            SET outbox_pending = 0, next_retry_at = NULL
+          WHERE run_id = ?`,
+      )
+      .run(runId);
+  }
+
+  scheduleOutboxRetry(runId: string, retryCount: number, nextRetryAt: number): void {
+    this.#db
+      .prepare(
+        `UPDATE deliveries_and_runs
+            SET retry_count = ?, next_retry_at = ?
+          WHERE run_id = ? AND outbox_pending = 1`,
+      )
+      .run(retryCount, nextRetryAt, runId);
+  }
+
+  resetOutboxRetrySchedule(): void {
+    this.#db
+      .prepare(
+        `UPDATE deliveries_and_runs
+            SET retry_count = 0, next_retry_at = NULL
+          WHERE outbox_pending = 1`,
+      )
+      .run();
+  }
+
+  listPendingOutbox(nowMs: number): DeliveryRunRecord[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT *
+           FROM deliveries_and_runs
+          WHERE outbox_pending = 1
+            AND run_id IS NOT NULL
+            AND (next_retry_at IS NULL OR next_retry_at <= ?)
+          ORDER BY created_at ASC`,
+      )
+      .all(nowMs) as unknown as RawDeliveryRow[];
+    return rows.map(mapDelivery);
+  }
+
+  /**
+   * Startup recovery: any in-flight QUEUED/RUNNING rows without a persisted terminal result
+   * are honestly marked UNKNOWN_AFTER_RESTART and enqueued in the HTTP outbox (never blindly re-run).
+   */
+  recoverInterruptedRuns(): number {
+    const finishedAt = new Date().toISOString();
+    const res = this.#db
+      .prepare(
+        `UPDATE deliveries_and_runs
+            SET state = 'UNKNOWN_AFTER_RESTART',
+                result_state = 'UNKNOWN_AFTER_RESTART',
+                outbox_pending = 1,
+                retry_count = 0,
+                next_retry_at = NULL,
+                finished_at = ?
+          WHERE run_id IS NOT NULL
+            AND result_state IS NULL
+            AND state IN ('QUEUED', 'RUNNING')`,
+      )
+      .run(finishedAt);
+    return Number(res.changes);
+  }
+
+  listHistorySessions(
+    botId: string,
+    cursor?: string,
+    limit?: number,
+  ): HistoryPage<HistorySessionItem> {
+    const pageSize = clampLimit(limit);
+    const offset = parseOffsetCursor(cursor);
+    const rows = this.#db
+      .prepare(
+        `SELECT bot_id, room_key, context_generation, framework_id, native_session_id,
+                cwd, last_model_id, last_reasoning_effort, updated_at
+           FROM bot_sessions
+          WHERE bot_id = ?
+          ORDER BY updated_at DESC, room_key ASC, context_generation DESC
+          LIMIT ? OFFSET ?`,
+      )
+      .all(botId, pageSize + 1, offset) as unknown as RawSessionRow[];
+
+    const hasMore = rows.length > pageSize;
+    const slice = hasMore ? rows.slice(0, pageSize) : rows;
+    return {
+      items: slice.map(mapSession),
+      nextCursor: hasMore ? String(offset + pageSize) : null,
+    };
+  }
+
+  listHistoryTurns(
+    botId: string,
+    roomKey?: string,
+    cursor?: string,
+    limit?: number,
+  ): HistoryPage<HistoryTurnItem> {
+    const pageSize = clampLimit(limit);
+    const offset = parseOffsetCursor(cursor);
+    const rows = roomKey
+      ? (this.#db
+          .prepare(
+            `SELECT *
+               FROM deliveries_and_runs
+              WHERE bot_id = ? AND room_key = ?
+              ORDER BY created_at DESC, delivery_id DESC
+              LIMIT ? OFFSET ?`,
+          )
+          .all(botId, roomKey, pageSize + 1, offset) as unknown as RawDeliveryRow[])
+      : (this.#db
+          .prepare(
+            `SELECT *
+               FROM deliveries_and_runs
+              WHERE bot_id = ?
+              ORDER BY created_at DESC, delivery_id DESC
+              LIMIT ? OFFSET ?`,
+          )
+          .all(botId, pageSize + 1, offset) as unknown as RawDeliveryRow[]);
+
+    const hasMore = rows.length > pageSize;
+    const slice = hasMore ? rows.slice(0, pageSize) : rows;
+    return {
+      items: slice.map((row) => {
+        const rec = mapDelivery(row);
+        return {
+          deliveryId: rec.deliveryId,
+          runId: rec.runId,
+          botId: rec.botId,
+          roomId: rec.roomId,
+          roomKey: rec.roomKey,
+          contextGeneration: rec.contextGeneration,
+          messageId: rec.messageId,
+          triggerUserId: rec.triggerUserId,
+          frameworkId: rec.frameworkId,
+          modelId: rec.modelId,
+          reasoningEffort: rec.reasoningEffort,
+          promptText: rec.promptText,
+          state: rec.state,
+          resultState: rec.resultState,
+          resultText: rec.resultText,
+          failureCode: rec.failureCode,
+          failureSummary: rec.failureSummary,
+          createdAt: rec.createdAt,
+          finishedAt: rec.finishedAt,
+        };
+      }),
+      nextCursor: hasMore ? String(offset + pageSize) : null,
+    };
+  }
+
+  /** List all table names created in SQLite (useful for schema verification in tests). */
+  listTableNames(): string[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC`,
+      )
+      .all() as { name: string }[];
+    return rows.map((r) => r.name);
+  }
+}

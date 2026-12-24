@@ -1,0 +1,64 @@
+import type {
+  HostCatalogFramework,
+  HostModelsResult,
+} from './host-server-port.js';
+
+export interface HostScanCatalog {
+  osPlatform: string;
+  osArch: string;
+  frameworks: HostCatalogFramework[];
+}
+
+export interface TurnAttachmentInput {
+  path: string;
+  contentType: string;
+  fileName?: string;
+}
+
+export interface ExecuteTurnCommand {
+  runId: string;
+  botId: string;
+  roomKey: string;
+  contextGeneration: string;
+  frameworkId: string;
+  nativeSessionId?: string | null;
+  modelId?: string | null;
+  reasoningEffort?: string | null;
+  persona?: string | null;
+  cwd: string;
+  prompt: string;
+  attachments?: readonly TurnAttachmentInput[];
+}
+
+export type TurnExecutionResult =
+  | {
+      status: 'COMPLETED';
+      nativeSessionId: string;
+      text: string;
+    }
+  | {
+      status: 'FAILED';
+      nativeSessionId?: string;
+      failureCode: string;
+      failureSummary: string;
+    }
+  | {
+      status: 'CANCELLED';
+      nativeSessionId?: string;
+    }
+  | {
+      status: 'NO_REPLY';
+      nativeSessionId?: string;
+    };
+
+/**
+ * External Seam 2: RuntimeEnginePort.
+ * Directly adapts @botiverse/oar (0.158.0+) and optional extraRuntimes.
+ */
+export interface RuntimeEnginePort {
+  scanHost(): Promise<HostScanCatalog>;
+  listModels(frameworkId: string): Promise<HostModelsResult>;
+  executeTurn(cmd: ExecuteTurnCommand): Promise<TurnExecutionResult>;
+  abortRun(runId: string): Promise<void>;
+  dispose(): Promise<void>;
+}

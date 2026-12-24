@@ -1,0 +1,277 @@
+export type Unsubscribe = () => void;
+
+export type FrameworkAuthStatus = 'logged_in' | 'logged_out' | 'unknown';
+
+export interface HostCatalogFramework {
+  id: string;
+  displayName: string;
+  installed: boolean;
+  version?: string;
+  authStatus: FrameworkAuthStatus;
+  authDetail?: string;
+  supportsEffort: boolean;
+}
+
+export interface HostCatalogReport {
+  hostId: string;
+  osPlatform: string;
+  osArch: string;
+  frameworks: HostCatalogFramework[];
+}
+
+export interface ModelCatalogEntry {
+  id: string;
+  label: string;
+  provider?: string;
+  effortLevels?: string[];
+  defaultEffort?: string;
+  disabledReason?: string;
+}
+
+export interface HostModelsResult {
+  frameworkId: string;
+  models: ModelCatalogEntry[];
+  error?: {
+    code: string;
+    message: string;
+  };
+}
+
+export type TriggerScope =
+  | {
+      kind: 'direct';
+      peerAccountId: string;
+    }
+  | {
+      kind: 'group';
+      groupId: string;
+      topicId?: string | null;
+    };
+
+export interface TriggerAttachment {
+  attachmentId: string;
+  fileName?: string;
+  contentType: string;
+  byteSize: number;
+  sha256: string;
+  expiresAt: string;
+}
+
+export type TriggerMessage = {
+  messageId: string;
+  seq: string;
+  senderId: string;
+  senderType?: string;
+  mentions?: string[];
+  inReplyTo?: string | null;
+  committedAt: string;
+} & (
+  | { kind: 'TEXT'; body: { text: string } }
+  | { kind: 'IMAGE' | 'FILE'; body: TriggerAttachment }
+);
+
+export interface BotTrigger {
+  deliveryId: string;
+  botId: string;
+  ownerAccountId: string;
+  roomId: string;
+  scope: TriggerScope;
+  frameworkId: string | null;
+  modelId: string | null;
+  reasoningEffort: string | null;
+  persona: string | null;
+  contextGeneration: string;
+  connectionEpoch: string;
+  handoverDeadline: string;
+  triggerUserId: string;
+  message: TriggerMessage;
+}
+
+export interface DeliveryReceipt {
+  deliveryId: string;
+  botId: string;
+  status: 'RECEIVED' | 'EXPIRED' | 'NOT_FOUND';
+  runId?: string;
+}
+
+export interface RunHeartbeat {
+  runId: string;
+  botId: string;
+  progressSeq: number;
+  state: 'QUEUED' | 'RUNNING';
+  summary?: string;
+}
+
+export type RunResultPayload =
+  | {
+      state: 'COMPLETED';
+      result: {
+        kind: 'TEXT';
+        body: { text: string };
+      };
+    }
+  | {
+      state: 'FAILED';
+      failureCode: string;
+      failureSummary?: string;
+    }
+  | { state: 'NO_REPLY' }
+  | { state: 'CANCELLED' }
+  | { state: 'UNKNOWN_AFTER_RESTART' };
+
+export type SubmitRunResultCommand = RunResultPayload & {
+  runId: string;
+  botId: string;
+  connectionEpoch: string;
+};
+
+export type SubmitRunResultOutcome =
+  | {
+      kind: 'TERMINAL';
+      conflict?: boolean;
+      status?: number;
+      code?: string;
+    }
+  | {
+      kind: 'RETRYABLE';
+      status?: number;
+      retryAfterMs?: number;
+      reason?: string;
+    };
+
+export interface RunQueryRequest {
+  requestId: string;
+  runId: string;
+  botId: string;
+}
+
+export interface RunSnapshot {
+  runId: string;
+  botId: string;
+  state:
+    | 'QUEUED'
+    | 'RUNNING'
+    | 'COMPLETED'
+    | 'FAILED'
+    | 'NO_REPLY'
+    | 'CANCELLED'
+    | 'UNKNOWN_AFTER_RESTART';
+  result?: {
+    kind: 'TEXT';
+    body: { text: string };
+  };
+  failureCode?: string;
+  failureSummary?: string;
+}
+
+export interface HistoryQueryRequest {
+  requestId: string;
+  botId: string;
+  view: 'SESSIONS' | 'TURNS';
+  roomKey?: string;
+  cursor?: string;
+  limit: number;
+}
+
+export interface HistorySessionItem {
+  botId: string;
+  roomKey: string;
+  contextGeneration: string;
+  frameworkId: string;
+  nativeSessionId: string;
+  cwd: string;
+  lastModelId: string | null;
+  lastReasoningEffort: string | null;
+  updatedAt: string;
+}
+
+export interface HistoryTurnItem {
+  deliveryId: string;
+  runId: string | null;
+  botId: string;
+  roomId: string;
+  roomKey: string;
+  contextGeneration: string;
+  messageId: string;
+  triggerUserId: string;
+  frameworkId: string | null;
+  modelId: string | null;
+  reasoningEffort: string | null;
+  promptText: string;
+  state: string;
+  resultState: string | null;
+  resultText: string | null;
+  failureCode: string | null;
+  failureSummary: string | null;
+  createdAt: string;
+  finishedAt: string | null;
+}
+
+export interface HistoryResponse {
+  botId: string;
+  items: HistorySessionItem[] | HistoryTurnItem[];
+  nextCursor: string | null;
+}
+
+export interface ConnectedInfo {
+  hostId: string;
+  connectionEpoch: string;
+  maxTextBytes: number;
+}
+
+export interface ScanRequest {
+  requestId: string;
+  reason: string;
+}
+
+export interface ModelsRequest {
+  requestId: string;
+  frameworkId: string;
+}
+
+export interface FatalDisconnectInfo {
+  reason: string;
+  code?: string;
+}
+
+/**
+ * External Seam 1: HostServerPort.
+ * Abstracts the /api/v2/host/* HTTP endpoints and /ws/host multiplexed WebSocket channel.
+ */
+export interface HostServerPort {
+  connect(): Promise<void>;
+  disconnect(): Promise<void>;
+
+  /**
+   * Report host framework catalog.
+   * - Initial report after ws.ready MUST omit requestId.
+   * - Reply to host.scan.request MUST include the matching requestId.
+   */
+  reportCatalog(catalog: HostCatalogReport, requestId?: string): Promise<void>;
+  reportModels(result: HostModelsResult, requestId: string): Promise<void>;
+
+  /**
+   * Idempotent delivery acknowledgement. If the receipt is lost/times out,
+   * callers re-send ackDelivery(deliveryId, botId) to recover the same runId.
+   */
+  ackDelivery(deliveryId: string, botId: string): Promise<DeliveryReceipt>;
+  sendHeartbeat(heartbeat: RunHeartbeat): Promise<void>;
+
+  /**
+   * Sole terminal submission channel: HTTP POST /api/v2/host/runs/{runId}/result.
+   * Auth/disabled rejections (401/403) and transient failures MUST return RETRYABLE
+   * so pending outbox entries are preserved until the host is re-enabled and re-authed.
+   */
+  submitRunResult(cmd: SubmitRunResultCommand): Promise<SubmitRunResultOutcome>;
+  respondRunQuery(snapshot: RunSnapshot, requestId: string): Promise<void>;
+  respondHistory(response: HistoryResponse, requestId: string): Promise<void>;
+  downloadAttachment(deliveryId: string, attachmentId: string, destPath: string): Promise<void>;
+
+  onConnected(handler: (info: ConnectedInfo) => void): Unsubscribe;
+  onTrigger(handler: (trigger: BotTrigger) => void): Unsubscribe;
+  onScanRequest(handler: (req: ScanRequest) => void): Unsubscribe;
+  onModelsRequest(handler: (req: ModelsRequest) => void): Unsubscribe;
+  onRunQuery(handler: (req: RunQueryRequest) => void): Unsubscribe;
+  onHistoryQuery(handler: (req: HistoryQueryRequest) => void): Unsubscribe;
+  onFatalDisconnect?(handler: (info: FatalDisconnectInfo) => void): Unsubscribe;
+}
