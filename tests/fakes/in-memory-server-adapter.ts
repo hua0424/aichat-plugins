@@ -1,0 +1,258 @@
+import { writeFileSync } from 'node:fs';
+import type {
+  BotTrigger,
+  ConnectedInfo,
+  DeliveryReceipt,
+  FatalDisconnectInfo,
+  HistoryQueryRequest,
+  HistoryResponse,
+  HostCatalogReport,
+  HostModelsResult,
+  HostServerPort,
+  ModelsRequest,
+  RunHeartbeat,
+  RunQueryRequest,
+  RunSnapshot,
+  ScanRequest,
+  SubmitRunResultCommand,
+  SubmitRunResultOutcome,
+  Unsubscribe,
+} from '../../src/ports/host-server-port.js';
+
+export interface RecordedCatalogReport {
+  catalog: HostCatalogReport;
+  requestId?: string;
+}
+
+export interface RecordedModelsResult {
+  result: HostModelsResult;
+  requestId: string;
+}
+
+export interface RecordedRunSnapshot {
+  snapshot: RunSnapshot;
+  requestId: string;
+}
+
+export interface RecordedHistoryResponse {
+  response: HistoryResponse;
+  requestId: string;
+}
+
+/**
+ * Test double for External Seam 1 (HostServerPort).
+ * Simulates HuLa-Server V2 /ws/host + HTTP result submission strictly in-memory.
+ */
+export class InMemoryServerAdapter implements HostServerPort {
+  readonly hostId: string;
+  readonly maxTextBytes: number;
+
+  connected = false;
+  connectionEpoch = 'ep_1';
+  #epochCounter = 0;
+  #runSeq = 0;
+
+  readonly catalogReports: RecordedCatalogReport[] = [];
+  readonly modelsResults: RecordedModelsResult[] = [];
+  readonly deliveryAcks: Array<{ deliveryId: string; botId: string }> = [];
+  readonly heartbeats: RunHeartbeat[] = [];
+  readonly httpResultSubmissions: SubmitRunResultCommand[] = [];
+  readonly runSnapshots: RecordedRunSnapshot[] = [];
+  readonly historyResponses: RecordedHistoryResponse[] = [];
+
+  /** Per-deliveryId scripted ack behaviors (shifted one by one per attempt). */
+  readonly #ackBehaviors = new Map<
+    string,
+    Array<'TIMEOUT' | 'EXPIRED' | 'NOT_FOUND' | { runId: string }>
+  >();
+  /** Idempotent server-side deliveryId -> runId mapping. */
+  readonly #assignedRunIds = new Map<string, string>();
+  /** Scripted HTTP result outcomes (shifted on each submitRunResult call). */
+  readonly #httpResultScript: SubmitRunResultOutcome[] = [];
+  /** Fake attachment bytes keyed by `${deliveryId}:${attachmentId}`. */
+  readonly #attachments = new Map<string, Buffer>();
+
+  readonly #connectedListeners = new Set<(info: ConnectedInfo) => void>();
+  readonly #triggerListeners = new Set<(trigger: BotTrigger) => void>();
+  readonly #scanListeners = new Set<(req: ScanRequest) => void>();
+  readonly #modelsListeners = new Set<(req: ModelsRequest) => void>();
+  readonly #runQueryListeners = new Set<(req: RunQueryRequest) => void>();
+  readonly #historyQueryListeners = new Set<(req: HistoryQueryRequest) => void>();
+  readonly #fatalListeners = new Set<(info: FatalDisconnectInfo) => void>();
+
+  constructor(hostId = 'h_test_01', maxTextBytes = 262_144) {
+    this.hostId = hostId;
+    this.maxTextBytes = maxTextBytes;
+  }
+
+  scriptDeliveryAck(
+    deliveryId: string,
+    steps: Array<'TIMEOUT' | 'EXPIRED' | 'NOT_FOUND' | { runId: string }>,
+  ): void {
+    this.#ackBehaviors.set(deliveryId, [...steps]);
+  }
+
+  scriptHttpResultOutcomes(outcomes: SubmitRunResultOutcome[]): void {
+    this.#httpResultScript.push(...outcomes);
+  }
+
+  setAttachment(deliveryId: string, attachmentId: string, bytes: Buffer): void {
+    this.#attachments.set(`${deliveryId}:${attachmentId}`, bytes);
+  }
+
+  async connect(): Promise<void> {
+    this.connected = true;
+    this.#epochCounter += 1;
+    this.connectionEpoch = `ep_${this.#epochCounter}`;
+    const info: ConnectedInfo = {
+      hostId: this.hostId,
+      connectionEpoch: this.connectionEpoch,
+      maxTextBytes: this.maxTextBytes,
+    };
+    for (const listener of this.#connectedListeners) {
+      listener(info);
+    }
+  }
+
+  /** Simulate Host re-enabled & re-connected with a brand-new connectionEpoch and fresh token. */
+  async reconnectNewEpoch(): Promise<string> {
+    await this.connect();
+    return this.connectionEpoch;
+  }
+
+  async disconnect(): Promise<void> {
+    this.connected = false;
+  }
+
+  emitTrigger(trigger: BotTrigger): void {
+    for (const listener of this.#triggerListeners) {
+      listener(trigger);
+    }
+  }
+
+  emitScanRequest(requestId: string, reason = 'MANUAL_REFRESH'): void {
+    for (const listener of this.#scanListeners) {
+      listener({ requestId, reason });
+    }
+  }
+
+  emitModelsRequest(requestId: string, frameworkId: string): void {
+    for (const listener of this.#modelsListeners) {
+      listener({ requestId, frameworkId });
+    }
+  }
+
+  emitRunQuery(requestId: string, runId: string, botId: string): void {
+    for (const listener of this.#runQueryListeners) {
+      listener({ requestId, runId, botId });
+    }
+  }
+
+  emitHistoryQuery(req: HistoryQueryRequest): void {
+    for (const listener of this.#historyQueryListeners) {
+      listener(req);
+    }
+  }
+
+  async reportCatalog(catalog: HostCatalogReport, requestId?: string): Promise<void> {
+    this.catalogReports.push(
+      requestId !== undefined ? { catalog, requestId } : { catalog },
+    );
+  }
+
+  async reportModels(result: HostModelsResult, requestId: string): Promise<void> {
+    this.modelsResults.push({ result, requestId });
+  }
+
+  async ackDelivery(deliveryId: string, botId: string): Promise<DeliveryReceipt> {
+    this.deliveryAcks.push({ deliveryId, botId });
+
+    const scripted = this.#ackBehaviors.get(deliveryId);
+    if (scripted && scripted.length > 0) {
+      const next = scripted.shift()!;
+      if (next === 'TIMEOUT') {
+        throw new Error(`Simulated lost delivery.receipt for ${deliveryId}`);
+      }
+      if (next === 'EXPIRED' || next === 'NOT_FOUND') {
+        return { deliveryId, botId, status: next };
+      }
+      this.#assignedRunIds.set(deliveryId, next.runId);
+      return { deliveryId, botId, status: 'RECEIVED', runId: next.runId };
+    }
+
+    let runId = this.#assignedRunIds.get(deliveryId);
+    if (!runId) {
+      this.#runSeq += 1;
+      runId = `run_${this.#runSeq}`;
+      this.#assignedRunIds.set(deliveryId, runId);
+    }
+    return { deliveryId, botId, status: 'RECEIVED', runId };
+  }
+
+  async sendHeartbeat(heartbeat: RunHeartbeat): Promise<void> {
+    this.heartbeats.push(heartbeat);
+  }
+
+  async submitRunResult(cmd: SubmitRunResultCommand): Promise<SubmitRunResultOutcome> {
+    this.httpResultSubmissions.push(cmd);
+    if (this.#httpResultScript.length > 0) {
+      return this.#httpResultScript.shift()!;
+    }
+    return { kind: 'TERMINAL', status: 200 };
+  }
+
+  async respondRunQuery(snapshot: RunSnapshot, requestId: string): Promise<void> {
+    this.runSnapshots.push({ snapshot, requestId });
+  }
+
+  async respondHistory(response: HistoryResponse, requestId: string): Promise<void> {
+    this.historyResponses.push({ response, requestId });
+  }
+
+  async downloadAttachment(
+    deliveryId: string,
+    attachmentId: string,
+    destPath: string,
+  ): Promise<void> {
+    const bytes = this.#attachments.get(`${deliveryId}:${attachmentId}`);
+    if (!bytes) {
+      throw new Error(`Attachment not found: ${deliveryId}/${attachmentId}`);
+    }
+    writeFileSync(destPath, bytes);
+  }
+
+  onConnected(handler: (info: ConnectedInfo) => void): Unsubscribe {
+    this.#connectedListeners.add(handler);
+    return () => this.#connectedListeners.delete(handler);
+  }
+
+  onTrigger(handler: (trigger: BotTrigger) => void): Unsubscribe {
+    this.#triggerListeners.add(handler);
+    return () => this.#triggerListeners.delete(handler);
+  }
+
+  onScanRequest(handler: (req: ScanRequest) => void): Unsubscribe {
+    this.#scanListeners.add(handler);
+    return () => this.#scanListeners.delete(handler);
+  }
+
+  onModelsRequest(handler: (req: ModelsRequest) => void): Unsubscribe {
+    this.#modelsListeners.add(handler);
+    return () => this.#modelsListeners.delete(handler);
+  }
+
+  onRunQuery(handler: (req: RunQueryRequest) => void): Unsubscribe {
+    this.#runQueryListeners.add(handler);
+    return () => this.#runQueryListeners.delete(handler);
+  }
+
+  onHistoryQuery(handler: (req: HistoryQueryRequest) => void): Unsubscribe {
+    this.#historyQueryListeners.add(handler);
+    return () => this.#historyQueryListeners.delete(handler);
+  }
+
+  onFatalDisconnect(handler: (info: FatalDisconnectInfo) => void): Unsubscribe {
+    this.#fatalListeners.add(handler);
+    return () => this.#fatalListeners.delete(handler);
+  }
+}
