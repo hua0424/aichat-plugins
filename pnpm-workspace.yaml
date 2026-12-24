@@ -1,16 +1,11 @@
-packages:
-  - 'packages/*'
-
-# BL-013: pnpm 11 defaults strictDepBuilds:true → install FAILS if any dep build script is ignored
-# (and pnpm auto-scaffolds an allowBuilds stub). Keep the pnpm 10 posture: DON'T run native/binary
-# postinstalls so the deploy container needs no compile toolchain. Declare ignored deps explicitly
-# (prevents re-scaffolding) and relax strict mode so install succeeds with a warning.
+# Single-package Host Core repository (pnpm 11 settings).
+# Keep non-interactive dependency posture: do not execute native/binary postinstall scripts.
 allowBuilds:
   protobufjs: false
 strictDepBuilds: false
 
-# BL-013 (aichatoverview#127): supply-chain publish cooldown — a newly published registry version
-# must be ≥24h (1440 min) old before it can be installed. Only affects registry resolution + `time`
-# metadata; internal workspace:* links and git/file deps are unaffected. Registries lacking `time`
-# metadata skip the check by default (non-strict) rather than erroring.
+# Supply-chain publish cooldown (24h = 1440 min).
+# Explicitly allow @botiverse/oar@0.158.0 required by #601 (published 2026-12-23T12:35:34Z).
 minimumReleaseAge: 1440
+minimumReleaseAgeExclude:
+  - '@botiverse/oar@0.158.0'

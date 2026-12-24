@@ -1,19 +1,38 @@
 {
   "name": "aichat-plugins",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "AIClaw Host、Host Adapter SDK 与示例适配器 — monorepo",
+  "description": "AIChat V2 Host Core — single-package Host -> Bot runtime over @botiverse/oar",
   "type": "module",
   "packageManager": "pnpm@11.9.0",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "aichat-host": "./dist/cli/main.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
   "scripts": {
-    "dev": "pnpm --filter @aiclaw/host... build && node packages/aiclaw-host/dist/cli.js start",
-    "build": "pnpm -r build",
-    "lint": "pnpm -r lint",
-    "test": "pnpm -r --if-present test",
-    "test:run": "pnpm -r --if-present test:run",
-    "validate:mock": "python3 scripts/validate-aiclaw-mock-markdown-result.py && node scripts/validate-aiclaw-mock-run-preview.mjs && node scripts/validate-aiclaw-mock-questions.mjs && node scripts/validate-aiclaw-mock-management.mjs && node scripts/validate-aiclaw-mock-channels.mjs && node scripts/validate-aiclaw-mock-groups.mjs && node scripts/validate-aiclaw-mock-images.mjs && node scripts/validate-aiclaw-mock-social.mjs && node scripts/validate-aiclaw-mock-run-cancel.mjs"
+    "build": "tsc -p tsconfig.json",
+    "lint": "tsc -p tsconfig.test.json --noEmit",
+    "start": "node dist/cli/main.js start",
+    "doctor": "node dist/cli/main.js doctor",
+    "dev": "pnpm build && node dist/cli/main.js start",
+    "test": "pnpm test:run",
+    "test:run": "tsc -p tsconfig.test.json && node --test .test-dist/tests/*.test.js"
+  },
+  "dependencies": {
+    "@botiverse/oar": "0.158.0",
+    "ws": "^8.18.0"
   },
   "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.5.14",
     "typescript": "^5.7.0"
   }
 }

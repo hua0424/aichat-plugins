@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  aiclaw-host:
+  host-core:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,5 +19,4 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm lint
-      - run: pnpm --filter @aiclaw/host test:run
-      - run: pnpm run validate:mock
+      - run: pnpm test:run

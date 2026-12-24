@@ -1,61 +1,48 @@
 # CLAUDE.md
 
-本文件说明 `aichat-plugins` V2 的构建、架构、协议与关键不变量。
+Guide for working in `aichat-plugins` (AIChat V2 Host Core, Scheme A).
 
 ## Overview
 
-`aichat-plugins` is a pnpm monorepo (Node 24 ESM + `pnpm@11.9.0`) implementing the AIClaw V2 Host and adapter SPI that connect to HuLa-Server V2 over `/api/v2/plugin/*` and `/ws/plugin` (`v:2`):
+`aichat-plugins` is a single-package Node 24 ESM TypeScript repository (`pnpm@11.9.0`) implementing the **Host → Bot** two-tier Host Core over `@botiverse/oar@0.158.0+`, `ws`, and built-in `node:sqlite`.
 
-- **`packages/aiclaw-host` (`@aiclaw/host@1.0.0`)**: CLI (`aiclaw-host`), persistent single-slot execution ledger, V2 HTTP/WS transport, built-in OAR `0.147.0` wrapper (`src/oar.ts`, `src/opencode.ts`), process supervision (`native/`), SDK packaging/compat harness (`compat/`), and loopback mock suites (`test/`, `examples/`).
-- **`packages/host-adapter-sdk` (`@aiclaw/host-adapter-sdk@1.0.0`)**: Standalone local adapter SPI type package (`spiVersion: 1`) with zero OAR/Host dependency.
-- **`packages/host-echo` (`@example/aiclaw-echo@1.0.0`)**: Minimal direct third-party adapter example depending only on `@aiclaw/host-adapter-sdk`.
+Canonical architecture & wire contract live in `huaaichat/aichatoverview`:
+- `GLOSSARY.md`
+- `docs/adr/0016-host-bot-two-tier-architecture-and-oar-plugin-redesign.md`
+- `docs/design/host-bot-architecture.md`
 
-V1 packages (`@aichat/node`, `aichat-claw`), `docs/dsh-driver.md`, `0.3.5` historical drafts/`validate-aiclaw-contract.py`, and the retired `#552` draft `docs/aiclaw-real-plugin-issue-draft.md` (whose completion gates were merged into `docs/aiclaw-server-v2-verification.md`) were removed in `#584` and remain accessible in Git history (`a4b6784e`).
+## Architecture (3 Core Modules + 2 External Seams)
 
-## Development Commands
-
-Run from repo root:
-
-```bash
-# Frozen install
-pnpm install --frozen-lockfile
-
-# Build all 3 packages (respects workspace deps)
-pnpm build
-
-# Type-check all 3 packages
-pnpm lint
-
-# Dev mode (builds @aiclaw/host dependency chain and runs dist/cli.js start)
-pnpm dev
-
-# Run Host tests
-pnpm test:run
-
-# Run all 9 active loopback mock protocol validators
-pnpm run validate:mock
-
-# Full clean-archive Linux verification (install, build, lint, syntax, sdk-pack/external, native-pack/consume, mock validators, host tests)
-bash packages/aiclaw-host/native/linux-suite.sh
-```
-
-CLI subcommands (`packages/aiclaw-host/src/cli.ts`): `discover`, `configure`, `doctor`, `start`, `serve`, `reconcile`. Local configuration lives at `$AICHAT_HOME/config.jsonc` (default `~/.aichat/config.jsonc`); see `.env.example`.
-
-## Architecture & Protocol
-
-- **Production V2 protocol** (`packages/aiclaw-host/src/host.ts`, `src/protocol.ts`):
-  - HTTP: `POST /api/v2/plugin/session`, `GET /api/v2/plugin/profile`, `POST /api/v2/realtime/tickets`, `POST /api/v2/plugin/runs/{runId}/result`, `GET/HEAD /api/v2/plugin/deliveries/{deliveryId}/attachments/{attachmentId}/content`.
-  - WS (`/ws/plugin`, JSON `{v:2,type,requestId?,payload}`): `ws.auth`, `ws.ready`, `ws.ping`/`ws.pong`, `ws.reconnect`, `ws.error`, `aiclaw.trigger`, `aiclaw.received`, `aiclaw.receipt.query`/`aiclaw.receipt`, `aiclaw.config.updated`, `run.heartbeat`, `run.query`/`run.snapshot`, `history.sessions.*`/`history.records.*`.
-- **Active loopback mock extension protocols** (explicitly negotiated, loopback only): `markdown-result`, `run-preview`, `questions`, `run-cancel`, `management`, `channels`, `groups`, `images`, `social` — specs in `docs/aiclaw-mock-*-v1.md`, JSON fixtures in `tests/fixtures/*-examples.json`, and validators in `scripts/validate-aiclaw-mock-*`.
-- **Packaging**:
-  - `packages/aiclaw-host/compat/pack.mjs` builds the offline SDK compatibility kit (`kit.tar`) and requires root `node_modules/typescript` (keep `typescript` in root `devDependencies` and `shamefully-hoist=true` in `.npmrc`).
-  - `packages/aiclaw-host/native/pack.mjs` builds private OS release candidates and asserts exact `@botiverse/oar@0.147.0`, `ws@8.19.0`, and `closure.size === 24` runtime dependencies — always prune `pnpm-lock.yaml` in place instead of regenerating from scratch.
+- **External Seam 1 — `HostServerPort`** (`src/ports/host-server-port.ts`):
+  - Production: `HttpWsServerAdapter` (`src/adapters/http-ws-server-adapter.ts`) speaking `/api/v2/host/*` and `/ws/host` (`v:2`).
+  - Test double: `InMemoryServerAdapter` (`tests/fakes/in-memory-server-adapter.ts`).
+- **External Seam 2 — `RuntimeEnginePort`** (`src/ports/runtime-engine-port.ts`):
+  - Production: `OarRuntimeAdapter` (`src/adapters/oar-runtime-adapter.ts`) wrapping `@botiverse/oar@0.158.0+` (`userShellEnvironment`, `orient({ depth: 'account' })`, `listModels` in clean empty temp `cwd`, `session.configure` / dispose+resume, native `session.abort()` / `dispose()`, and `createRuntimeRegistry([...defaultRuntimes.list(), ...loadedExtraRuntimes])`).
+  - Test double: `FakeRuntimeAdapter` (`tests/fakes/fake-runtime-adapter.ts`, backed by `@botiverse/oar/testing` `scriptedRuntime`).
+- **Core Module 1 — `WorkspaceResolver`** (`src/core/workspace-resolver.ts`):
+  - Pure deterministic Scope → `(roomKey, cwd)` mapping (`master`, `friend/<peerAccountId>`, `group/<groupId>/main`, `group/<groupId>/topic/<topicId>`) with a single `^[A-Za-z0-9_-]{1,64}$` segment whitelist.
+- **Core Module 2 — `HostStateStore`** (`src/core/host-state-store.ts`):
+  - `node:sqlite` (`DatabaseSync`, WAL) with strictly 3 tables: `host_meta`, `bot_sessions` (PK `(bot_id, room_key, context_generation)`), and `deliveries_and_runs` (also serving `history.query` via `prompt_text`).
+- **Core Module 3 — `HostRuntime`** (`src/core/host-runtime.ts`):
+  - Multi-Bot concurrency, per-`(botId, roomKey)` FIFO serialization, 60s idempotent `delivery.ack` handover, heartbeats, 256 KiB inline UTF-8 validation, HTTP-only terminal outbox, restart recovery (`UNKNOWN_AFTER_RESTART`), `run.query`, and `history.query`.
+- **CLI** (`src/cli/config.ts`, `src/cli/main.ts`):
+  - `$AICHAT_HOME/host.json` + `AICHAT_HOME` / `AICHAT_SERVER_URL` / `AICHAT_HOST_ID` / `AICHAT_HOST_SECRET` env overrides; strictly 2 commands: `start` and `doctor`.
 
 ## Key Invariants
 
-1. **Host Adapter SPI v1:** Adapters are addressed by `(adapterId, frameworkId)`, explicitly enabled in `enabledAdapters` with pinned versions, and loaded only with matching `spiVersion === 1`. Direct adapters must never depend on `@botiverse/oar` or `@aiclaw/host`.
-2. **Single-slot CAS & persistent GO:** Every delivery is persisted before `aiclaw.received`. Execution happens only after matching `RECEIVED`, config version floor verification, session lock check, and durable `go_committed`. Each delivery triggers at most one prompt.
-3. **Stop evidence & no force-unlock:** Missing termination evidence keeps the session slot in `recovering` and reports non-terminal `UNKNOWN_AFTER_RESTART`. Normal `reconcile` is read-only; `--stop` requires exclusive lock and verified process identity (Linux `pidfd`).
-4. **Minimal executor environment:** Server credentials, Bearer tokens, tickets, and HTTP clients stay inside the Host process; managed executors receive only allowlisted env vars and scoped IPC.
-5. **#582 Linux Agent compatibility:** Isolated OpenCode text mode (`src/opencode.ts`, `test/opencode-text.test.mjs`) and Codex app-server turn/question/completion handling (`src/oar.ts`, `test/agent-compatibility.test.mjs`, `test/native-protocol.mjs`) remain under `packages/aiclaw-host`.
-6. **Doc validator assertions:** `scripts/validate-aiclaw-mock-markdown-result.py` checks links across 8 active docs (`docs/aiclaw-mock-markdown-result-v1.md`, `README.md`, `docs/aiclaw-server-v2-{design,verification,handoff}.md`, `docs/aiclaw-host-adapter-{design,quickstart}.md`, `docs/aiclaw-host-markdown-acceptance.md`) and requires `(../tests/fixtures/aiclaw-mock-markdown-result-v1-examples.json)`; `scripts/validate-aiclaw-mock-run-preview.mjs` requires `(../tests/fixtures/aiclaw-mock-run-preview-v1-examples.json)` in `docs/aiclaw-mock-run-preview-v1.md` and `(aiclaw-mock-run-preview-v1.md)` in `docs/aiclaw-host-preview-acceptance.md`.
+1. **No forbidden components**: Do NOT add `ProcessGuard` (`job.exe`/PGID), `bot.sync`, `GET /api/v2/host/bots`, local `bots` cache table, separate `turn_history` table, regex secret redactor, `delivery.receipt.query`, or WS `run.result`.
+2. **Wire alignment with `HuLa-Server` V2 (`#600`)**:
+   - Initial async `host.catalog.report` after `ws.ready` omits `requestId`; replies to `host.scan.request` echo `requestId`.
+   - `run.snapshot` is read-only status refresh; terminal results are submitted **only** via HTTP `POST /api/v2/host/runs/{runId}/result`.
+   - `catalogVersion` and `contextGeneration` are handled as strings.
+   - HTTP `401` and `403` during Host disable/session revocation are `RETRYABLE` — never drop local `outbox_pending = 1` entries so they flush once the Host is re-enabled and re-authenticated.
+3. **Data safety**: Framework switching increments `contextGeneration` to open a fresh `nativeSessionId` without deleting workspace files or `deliveries_and_runs` history. Deleting a Bot or Host never `rm -rf`s disk workspaces.
+
+## Commands
+
+```bash
+pnpm install --frozen-lockfile
+pnpm build
+pnpm lint
+pnpm test:run
+```
