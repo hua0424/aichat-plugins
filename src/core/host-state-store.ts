@@ -6,6 +6,7 @@ import type {
   HistoryTurnItem,
   RunResultPayload,
 } from '../ports/host-server-port.js';
+import { sanitizeFailureCode, sanitizeFailureSummary } from './host-runtime.js';
 
 export interface BotSessionRecord {
   botId: string;
@@ -415,8 +416,9 @@ export class HostStateStore {
   recordTerminalResult(runId: string, payload: RunResultPayload): void {
     const finishedAt = new Date().toISOString();
     const resultText = payload.state === 'COMPLETED' ? payload.result.body.text : null;
-    const failureCode = payload.state === 'FAILED' ? payload.failureCode : null;
-    const failureSummary = payload.state === 'FAILED' ? (payload.failureSummary ?? null) : null;
+    const failureCode = payload.state === 'FAILED' ? sanitizeFailureCode(payload.failureCode) : null;
+    const failureSummary =
+      payload.state === 'FAILED' ? sanitizeFailureSummary(payload.failureSummary) : null;
 
     this.#db.exec('BEGIN IMMEDIATE');
     try {

@@ -26,6 +26,33 @@ export const DEFAULT_MAX_TEXT_BYTES = 262_144;
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
 export const DEFAULT_OUTBOX_POLL_INTERVAL_MS = 1_000;
 export const DEFAULT_ACK_RETRY_DELAY_MS = 500;
+export const MAX_FAILURE_CODE_CODEPOINTS = 64;
+export const MAX_FAILURE_SUMMARY_CODEPOINTS = 256;
+
+export function truncateCodePoints(value: string, maxCodePoints: number): string {
+  const codePoints = Array.from(value);
+  return codePoints.length <= maxCodePoints
+    ? value
+    : codePoints.slice(0, maxCodePoints).join('');
+}
+
+export function sanitizeFailureCode(code: string | null | undefined): string {
+  const trimmed = (code ?? '').trim();
+  const base = trimmed.length > 0 ? trimmed : 'RUNTIME_FAILED';
+  return truncateCodePoints(base, MAX_FAILURE_CODE_CODEPOINTS);
+}
+
+export function sanitizeFailureSummary(summary: string | null | undefined): string | null {
+  if (summary == null) {
+    return null;
+  }
+  const trimmed = summary.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  const clipped = truncateCodePoints(trimmed, MAX_FAILURE_SUMMARY_CODEPOINTS).trim();
+  return clipped.length > 0 ? clipped : null;
+}
 
 export interface HostRuntimeOptions {
   hostId: string;
@@ -92,8 +119,8 @@ function payloadFromRecord(record: DeliveryRunRecord): RunResultPayload | null {
     case 'FAILED':
       return {
         state: 'FAILED',
-        failureCode: record.failureCode ?? 'RUNTIME_FAILED',
-        ...(record.failureSummary ? { failureSummary: record.failureSummary } : {}),
+        failureCode: sanitizeFailureCode(record.failureCode),
+        failureSummary: sanitizeFailureSummary(record.failureSummary),
       };
     case 'NO_REPLY':
       return { state: 'NO_REPLY' };
@@ -434,8 +461,8 @@ export class HostRuntime {
       if (!trigger.frameworkId) {
         this.#store.recordTerminalResult(runId, {
           state: 'FAILED',
-          failureCode: 'FRAMEWORK_NOT_CONFIGURED',
-          failureSummary: '该 Bot 尚未配置 Agent 框架，请先在管理面板选择框架',
+          failureCode: sanitizeFailureCode('FRAMEWORK_NOT_CONFIGURED'),
+          failureSummary: sanitizeFailureSummary('该 Bot 尚未配置 Agent 框架，请先在管理面板选择框架'),
         });
         await this.flushOutbox();
         return;
@@ -513,8 +540,10 @@ export class HostRuntime {
       }
       this.#store.recordTerminalResult(runId, {
         state: 'FAILED',
-        failureCode: 'RUNTIME_FAILED',
-        failureSummary: error instanceof Error ? error.message : String(error),
+        failureCode: sanitizeFailureCode('RUNTIME_FAILED'),
+        failureSummary: sanitizeFailureSummary(
+          error instanceof Error ? error.message : String(error),
+        ),
       });
       await this.flushOutbox();
     } finally {
@@ -534,8 +563,8 @@ export class HostRuntime {
       if (byteLength > this.#maxTextBytes) {
         return {
           state: 'FAILED',
-          failureCode: 'REPLY_TOO_LARGE',
-          failureSummary: '回复超过 256 KiB 上限，请缩小输出范围',
+          failureCode: sanitizeFailureCode('REPLY_TOO_LARGE'),
+          failureSummary: sanitizeFailureSummary('回复超过 256 KiB 上限，请缩小输出范围'),
         };
       }
       return {
@@ -550,8 +579,8 @@ export class HostRuntime {
     if (execution.status === 'FAILED') {
       return {
         state: 'FAILED',
-        failureCode: execution.failureCode,
-        failureSummary: execution.failureSummary,
+        failureCode: sanitizeFailureCode(execution.failureCode),
+        failureSummary: sanitizeFailureSummary(execution.failureSummary),
       };
     }
 
@@ -650,9 +679,11 @@ export class HostRuntime {
       ...(row.state === 'COMPLETED' && row.resultText !== null
         ? { result: { kind: 'TEXT', body: { text: row.resultText } } }
         : {}),
-      ...(row.state === 'FAILED' && row.failureCode ? { failureCode: row.failureCode } : {}),
-      ...(row.state === 'FAILED' && row.failureSummary
-        ? { failureSummary: row.failureSummary }
+      ...(row.state === 'FAILED'
+        ? {
+            failureCode: sanitizeFailureCode(row.failureCode),
+            failureSummary: sanitizeFailureSummary(row.failureSummary),
+          }
         : {}),
     };
     await this.#server.respondRunQuery(snapshot, req.requestId);

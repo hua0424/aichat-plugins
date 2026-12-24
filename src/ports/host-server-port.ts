@@ -113,7 +113,7 @@ export type RunResultPayload =
   | {
       state: 'FAILED';
       failureCode: string;
-      failureSummary?: string;
+      failureSummary?: string | null;
     }
   | { state: 'NO_REPLY' }
   | { state: 'CANCELLED' }
@@ -161,7 +161,7 @@ export interface RunSnapshot {
     body: { text: string };
   };
   failureCode?: string;
-  failureSummary?: string;
+  failureSummary?: string | null;
 }
 
 export interface HistoryQueryRequest {

@@ -1,10 +1,18 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createRuntimeRegistry } from '@botiverse/oar';
+import {
+  createRuntimeRegistry,
+  defineRuntime,
+  type Session,
+  type SessionConfiguration,
+  type SessionOptions,
+} from '@botiverse/oar';
 import { scriptedRuntime } from '@botiverse/oar/testing';
+import { HttpWsServerAdapter } from '../src/adapters/http-ws-server-adapter.js';
 import { OarRuntimeAdapter } from '../src/adapters/oar-runtime-adapter.js';
 import { loadHostConfig } from '../src/cli/config.js';
 import { HostRuntime } from '../src/core/host-runtime.js';
@@ -641,6 +649,402 @@ test('Core Path 4: Handover dedup, fast-fail FAILED, HTTP outbox 401/403 retenti
     assert.equal(readFileSync(preciousFile, 'utf8'), 'do-not-delete');
 
     store.close();
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// Targeted Fix #1: FAILED failureCode (<= 64 Unicode code points) &
+// failureSummary (<= 256 Unicode code points, blank -> null) across runtime,
+// SQLite persistence, and HttpWsServerAdapter outbound HTTP body.
+// ============================================================================
+test('Fix #1: FAILED fields truncate by Unicode code points and normalize blank failureSummary to null', async () => {
+  const home = makeTempHome('fix1');
+  try {
+    const store = new HostStateStore(join(home, 'host.sqlite'));
+    const server = new InMemoryServerAdapter('h_fix1');
+
+    const longCode = 'E_' + '🚀'.repeat(80); // 82 code points, 162 UTF-16 code units
+    const longSummary = '错误:' + '🔥'.repeat(300); // 303 code points, 603 UTF-16 code units
+
+    const runtime = new FakeRuntimeAdapter();
+    let mode: 'long' | 'blank' = 'long';
+    const customRuntime = {
+      scanHost: () => runtime.scanHost(),
+      listModels: (fw: string) => runtime.listModels(fw),
+      abortRun: (id: string) => runtime.abortRun(id),
+      dispose: () => runtime.dispose(),
+      executeTurn: async () =>
+        mode === 'long'
+          ? { status: 'FAILED' as const, failureCode: longCode, failureSummary: longSummary }
+          : { status: 'FAILED' as const, failureCode: '   ', failureSummary: '  \t\n  ' },
+    };
+
+    const host = new HostRuntime({
+      hostId: 'h_fix1',
+      aichatHome: home,
+      server,
+      runtime: customRuntime,
+      store,
+      ackRetryDelayMs: 10,
+      outboxPollIntervalMs: 50,
+    });
+    await host.start();
+    await host.waitForIdle();
+
+    const scope: TriggerScope = { kind: 'direct', peerAccountId: 'u_owner_01' };
+
+    // Case A: overlong emoji failureCode (>64 cp) and failureSummary (>256 cp)
+    mode = 'long';
+    server.emitTrigger(makeTrigger({ deliveryId: 'del_long_fail', botId: 'bot_f1', scope }));
+    await host.waitForIdle();
+
+    const longRec = store.getDelivery('del_long_fail')!;
+    assert.equal(Array.from(longRec.failureCode!).length, 64);
+    assert.equal(longRec.failureCode, 'E_' + '🚀'.repeat(62));
+    assert.equal(Array.from(longRec.failureSummary!).length, 256);
+    assert.equal(longRec.failureSummary, '错误:' + '🔥'.repeat(253));
+
+    const longSub = server.httpResultSubmissions.find((s) => s.runId === longRec.runId)!;
+    assert.equal(longSub.state, 'FAILED');
+    if (longSub.state === 'FAILED') {
+      assert.equal(Array.from(longSub.failureCode).length, 64);
+      assert.equal(Array.from(longSub.failureSummary!).length, 256);
+    }
+
+    // Case B: blank failureSummary -> null (never "") and blank failureCode -> RUNTIME_FAILED
+    mode = 'blank';
+    server.emitTrigger(makeTrigger({ deliveryId: 'del_blank_fail', botId: 'bot_f1', scope }));
+    await host.waitForIdle();
+
+    const blankRec = store.getDelivery('del_blank_fail')!;
+    assert.equal(blankRec.failureCode, 'RUNTIME_FAILED');
+    assert.equal(blankRec.failureSummary, null);
+
+    const blankSub = server.httpResultSubmissions.find((s) => s.runId === blankRec.runId)!;
+    assert.equal(blankSub.state, 'FAILED');
+    if (blankSub.state === 'FAILED') {
+      assert.equal(blankSub.failureCode, 'RUNTIME_FAILED');
+      assert.equal(blankSub.failureSummary, null);
+    }
+
+    // Verify HttpWsServerAdapter outbound HTTP POST body also enforces the same boundary
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+      if (req.url === '/api/v2/host/session') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            hostId: 'h_http_fix1',
+            accessToken: 'tok_fix1',
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            capabilities: { maxTextBytes: 262_144 },
+          }),
+        );
+        return;
+      }
+      capturedBodies.push(parsed);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ terminal: true }));
+    });
+    await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', r));
+    const addr = httpServer.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    try {
+      const adapter = new HttpWsServerAdapter({
+        serverUrl: `http://127.0.0.1:${port}`,
+        hostId: 'h_http_fix1',
+        hostSecret: 'hs_fix1',
+      });
+      await adapter.submitRunResult({
+        runId: 'run_http_1',
+        botId: 'bot_f1',
+        connectionEpoch: 'ep_1',
+        state: 'FAILED',
+        failureCode: longCode,
+        failureSummary: longSummary,
+      });
+      await adapter.submitRunResult({
+        runId: 'run_http_2',
+        botId: 'bot_f1',
+        connectionEpoch: 'ep_1',
+        state: 'FAILED',
+        failureCode: 'ERR',
+        failureSummary: '   ',
+      });
+
+      assert.equal(capturedBodies.length, 2);
+      assert.equal(Array.from(String(capturedBodies[0].failureCode)).length, 64);
+      assert.equal(Array.from(String(capturedBodies[0].failureSummary)).length, 256);
+      assert.equal(capturedBodies[1].failureCode, 'ERR');
+      assert.equal(capturedBodies[1].failureSummary, null);
+    } finally {
+      await new Promise<void>((r) => httpServer.close(() => r()));
+    }
+
+    await host.stop();
+    store.close();
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// Targeted Fixes #2, #3, #4 in OarRuntimeAdapter:
+// - #2: dead session handle eviction (runtime_exited & rejected disposed w/ throwing dispose)
+// - #3: hot session persona change disposes & resumes with updated persona
+// - #4: clearing modelId back to null disposes & resumes with omitted model (not configure())
+// ============================================================================
+test('Fixes #2/#3/#4: OarRuntimeAdapter evicts dead sessions, reloads on persona change, and resets cleared modelId via resume', async () => {
+  const home = makeTempHome('fix234');
+  try {
+    // --- Fix #2a: real OAR scriptedRuntime turn.exit(1) -> runtime_exited evicts dead handle ---
+    let exitCallCount = 0;
+    const exitingRt = scriptedRuntime({
+      id: 'exiting-rt',
+      turn: (t) => {
+        exitCallCount += 1;
+        if (exitCallCount === 1) {
+          t.exit(1);
+          return;
+        }
+        t.say(`recovered:${t.input}`);
+      },
+    });
+    const exitAdapter = new OarRuntimeAdapter({
+      registry: createRuntimeRegistry([exitingRt]),
+    });
+
+    const firstTurn = await exitAdapter.executeTurn({
+      runId: 'r_exit_1',
+      botId: 'bot_e',
+      roomKey: 'direct:master',
+      contextGeneration: '1',
+      frameworkId: 'exiting-rt',
+      cwd: home,
+      prompt: 'crash-me',
+    });
+    assert.equal(firstTurn.status, 'FAILED');
+    assert.equal(firstTurn.failureCode, 'FRAMEWORK_UNAVAILABLE');
+
+    // Next turn MUST open a fresh session and succeed (dead handle was evicted)
+    const secondTurn = await exitAdapter.executeTurn({
+      runId: 'r_exit_2',
+      botId: 'bot_e',
+      roomKey: 'direct:master',
+      contextGeneration: '1',
+      frameworkId: 'exiting-rt',
+      cwd: home,
+      prompt: 'after-crash',
+    });
+    assert.equal(secondTurn.status, 'COMPLETED');
+    assert.equal(secondTurn.text, 'recovered:after-crash');
+    await exitAdapter.dispose();
+
+    // --- Fix #2b + #3 + #4: spy Runtime with configure() to assert exact open/resume/configure/dispose calls ---
+    const openCalls: SessionOptions[] = [];
+    const configureCalls: SessionConfiguration[] = [];
+    let disposeCalls = 0;
+    let openSeq = 0;
+    let rejectNextPromptAsDisposed = false;
+
+    const baseScripted = scriptedRuntime({
+      id: 'spy-rt',
+      turn: (t) => {
+        t.say(`ok:${t.input}`);
+      },
+    });
+
+    const spyRuntime = defineRuntime({
+      id: 'spy-rt',
+      brand: { name: 'Spy Runtime', icon: null },
+      session: async (installation, options) => {
+        openCalls.push({ ...options });
+        const assignedId = options.resume ?? `spy_sess_${++openSeq}`;
+        const real = await baseScripted.session(installation, {
+          cwd: options.cwd,
+          resume: assignedId,
+        });
+        const wrapped: Session = {
+          ...real,
+          configure: async (cfg: SessionConfiguration) => {
+            configureCalls.push({ ...cfg });
+            return {
+              kind: 'accepted',
+              seq: 0,
+              requestId: `cfg_${configureCalls.length}`,
+              request: {} as never,
+              response: {} as never,
+            };
+          },
+          prompt: async (input, opts) => {
+            if (rejectNextPromptAsDisposed) {
+              rejectNextPromptAsDisposed = false;
+              return {
+                kind: 'rejected',
+                code: 'disposed',
+                reason: 'Session was disposed externally',
+                seq: 0,
+                requestId: 'req_dead',
+                request: {} as never,
+                response: {} as never,
+              };
+            }
+            return real.prompt(input, opts);
+          },
+          dispose: async () => {
+            disposeCalls += 1;
+            await real.dispose().catch(() => {});
+            if (disposeCalls === 4) {
+              // Simulate secondary dispose failure on dead-handle eviction; must be swallowed!
+              throw new Error('secondary dispose failure');
+            }
+          },
+        };
+        return wrapped;
+      },
+    });
+
+    const spyAdapter = new OarRuntimeAdapter({
+      registry: createRuntimeRegistry([spyRuntime]),
+    });
+
+    // Turn 1: initial open with model + effort + persona A
+    const t1 = await spyAdapter.executeTurn({
+      runId: 'r_spy_1',
+      botId: 'bot_s',
+      roomKey: 'direct:master',
+      contextGeneration: '1',
+      frameworkId: 'spy-rt',
+      modelId: 'model-a',
+      reasoningEffort: 'high',
+      persona: 'Persona A',
+      cwd: home,
+      prompt: 'p1',
+    });
+    assert.equal(t1.status, 'COMPLETED');
+    assert.equal(openCalls.length, 1);
+    assert.equal(openCalls[0].model, 'model-a');
+    assert.equal(openCalls[0].appendSystemPrompt, 'Persona A');
+
+    // Turn 2: same persona (with surrounding whitespace) + changed model -> in-place configure()
+    const t2 = await spyAdapter.executeTurn({
+      runId: 'r_spy_2',
+      botId: 'bot_s',
+      roomKey: 'direct:master',
+      contextGeneration: '1',
+      frameworkId: 'spy-rt',
+      nativeSessionId: t1.nativeSessionId,
+      modelId: 'model-b',
+      reasoningEffort: 'medium',
+      persona: '  Persona A  ',
+      cwd: home,
+      prompt: 'p2',
+    });
+    assert.equal(t2.status, 'COMPLETED');
+    assert.equal(openCalls.length, 1, 'Same persona + non-null model change should use configure()');
+    assert.equal(configureCalls.length, 1);
+    assert.deepEqual(configureCalls[0], { model: 'model-b', effort: 'medium' });
+
+    // Fix #3: persona changed -> dispose old handle & resume with new persona (NOT configure)
+    const t3 = await spyAdapter.executeTurn({
+      runId: 'r_spy_3',
+      botId: 'bot_s',
+      roomKey: 'direct:master',
+      contextGeneration: '1',
+      frameworkId: 'spy-rt',
+      nativeSessionId: t1.nativeSessionId,
+      modelId: 'model-b',
+      reasoningEffort: 'medium',
+      persona: 'Persona B',
+      cwd: home,
+      prompt: 'p3',
+    });
+    assert.equal(t3.status, 'COMPLETED');
+    assert.equal(openCalls.length, 2, 'Persona change must dispose and resume');
+    assert.equal(openCalls[1].resume, t1.nativeSessionId);
+    assert.equal(openCalls[1].appendSystemPrompt, 'Persona B');
+    assert.equal(configureCalls.length, 1);
+
+    // Fix #4: modelId cleared back to null -> dispose & resume with omitted model (NOT configure)
+    const t4 = await spyAdapter.executeTurn({
+      runId: 'r_spy_4',
+      botId: 'bot_s',
+      roomKey: 'direct:master',
+      contextGeneration: '1',
+      frameworkId: 'spy-rt',
+      nativeSessionId: t1.nativeSessionId,
+      modelId: null,
+      reasoningEffort: 'medium',
+      persona: 'Persona B',
+      cwd: home,
+      prompt: 'p4',
+    });
+    assert.equal(t4.status, 'COMPLETED');
+    assert.equal(openCalls.length, 3, 'Clearing modelId to null must dispose and resume');
+    assert.equal(openCalls[2].resume, t1.nativeSessionId);
+    assert.equal('model' in openCalls[2], false, 'Cleared modelId must omit model option on resume');
+    assert.equal(configureCalls.length, 1, 'Clearing modelId to null must NOT call configure()');
+
+    // Fix #3b: persona cleared to "" (normalized to null) -> dispose & resume with no persona
+    const t5 = await spyAdapter.executeTurn({
+      runId: 'r_spy_5',
+      botId: 'bot_s',
+      roomKey: 'direct:master',
+      contextGeneration: '1',
+      frameworkId: 'spy-rt',
+      nativeSessionId: t1.nativeSessionId,
+      modelId: null,
+      reasoningEffort: 'medium',
+      persona: '   ',
+      cwd: home,
+      prompt: 'p5',
+    });
+    assert.equal(t5.status, 'COMPLETED');
+    assert.equal(openCalls.length, 4);
+    assert.equal('appendSystemPrompt' in openCalls[3], false);
+
+    // Fix #2b: rejected(disposed) evicts dead handle and swallows secondary dispose error -> next turn recovers
+    rejectNextPromptAsDisposed = true;
+    const t6 = await spyAdapter.executeTurn({
+      runId: 'r_spy_6',
+      botId: 'bot_s',
+      roomKey: 'direct:master',
+      contextGeneration: '1',
+      frameworkId: 'spy-rt',
+      nativeSessionId: t1.nativeSessionId,
+      modelId: null,
+      reasoningEffort: 'medium',
+      persona: null,
+      cwd: home,
+      prompt: 'p6-dead',
+    });
+    assert.equal(t6.status, 'FAILED');
+    assert.equal(disposeCalls, 4);
+
+    const t7 = await spyAdapter.executeTurn({
+      runId: 'r_spy_7',
+      botId: 'bot_s',
+      roomKey: 'direct:master',
+      contextGeneration: '1',
+      frameworkId: 'spy-rt',
+      nativeSessionId: t1.nativeSessionId,
+      modelId: null,
+      reasoningEffort: 'medium',
+      persona: null,
+      cwd: home,
+      prompt: 'p7-recovered',
+    });
+    assert.equal(t7.status, 'COMPLETED');
+    assert.equal(t7.text, 'ok:p7-recovered');
+    assert.equal(openCalls.length, 5, 'Next turn after disposed eviction must open fresh session');
+
+    await spyAdapter.dispose();
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

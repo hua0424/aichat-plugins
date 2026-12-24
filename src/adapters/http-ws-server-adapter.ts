@@ -4,6 +4,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
+import { sanitizeFailureCode, sanitizeFailureSummary } from '../core/host-runtime.js';
 import type {
   BotTrigger,
   ConnectedInfo,
@@ -730,7 +731,15 @@ export class HttpWsServerAdapter implements HostServerPort {
   }
 
   async submitRunResult(cmd: SubmitRunResultCommand): Promise<SubmitRunResultOutcome> {
-    const { runId, botId: _botId, ...body } = cmd;
+    const { runId, botId: _botId, ...rawBody } = cmd;
+    const body =
+      rawBody.state === 'FAILED'
+        ? {
+            ...rawBody,
+            failureCode: sanitizeFailureCode(rawBody.failureCode),
+            failureSummary: sanitizeFailureSummary(rawBody.failureSummary),
+          }
+        : rawBody;
     if (!this.#accessToken) {
       try {
         await this.#loginHostSession();

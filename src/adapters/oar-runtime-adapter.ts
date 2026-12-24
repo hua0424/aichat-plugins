@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import {
   ModelConfirmationError,
   RuntimeFailureError,
+  SessionNotFoundError,
   UnsupportedOptionError,
   createRuntimeRegistry,
   defaultRuntimes,
@@ -126,6 +127,31 @@ function extractAuthStatus(probe: Probe<AuthStatus>): {
     return { authStatus: 'unknown', authDetail: 'auth probe timed out' };
   }
   return { authStatus: 'unknown' };
+}
+
+const DEAD_SESSION_CODES = new Set([
+  'runtime_exited',
+  'disposed',
+  'session_released',
+  'session_not_found',
+]);
+
+function isDeadSessionIndicator(value: string | undefined): boolean {
+  if (!value) return false;
+  const lower = value.toLowerCase();
+  return (
+    DEAD_SESSION_CODES.has(lower) ||
+    lower.includes('runtime_exited') ||
+    lower.includes('session_released') ||
+    lower.includes('session_not_found') ||
+    lower.includes('disposed')
+  );
+}
+
+function normalizeOptionalOption(value: string | null | undefined): string | null {
+  if (value == null) return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function mapFailureClass(failure: string | undefined): string {
@@ -396,41 +422,63 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
       cached = undefined;
     }
 
-    const targetModel = cmd.modelId ?? null;
-    const targetEffort = cmd.reasoningEffort ?? null;
-    const targetPersona = cmd.persona ?? null;
+    const targetModel = normalizeOptionalOption(cmd.modelId);
+    const targetEffort = normalizeOptionalOption(cmd.reasoningEffort);
+    const targetPersona = normalizeOptionalOption(cmd.persona);
+    const resumeTarget = cmd.nativeSessionId ?? cached?.nativeSessionId ?? null;
 
     let session: Session | null = null;
     if (cached && (!cmd.nativeSessionId || cached.nativeSessionId === cmd.nativeSessionId)) {
+      const personaChanged = cached.persona !== targetPersona;
+      const modelClearedToDefault = targetModel === null && cached.modelId !== null;
       const optionsChanged =
         cached.modelId !== targetModel || cached.reasoningEffort !== targetEffort;
-      if (!optionsChanged) {
+
+      if (personaChanged || modelClearedToDefault) {
+        // Persona update or clearing modelId back to default cannot be done via session.configure():
+        // dispose cached handle and resume with the updated options.
+        this.#sessions.delete(cacheKey);
+        await cached.session.dispose().catch(() => {});
+        cached = undefined;
+      } else if (!optionsChanged) {
         session = cached.session;
       } else if (typeof cached.session.configure === 'function') {
         // Runtimes with native between-turn configure() (e.g. Claude, Codex, Pi).
-        const outcome = await cached.session.configure({
-          ...(targetModel ? { model: targetModel } : {}),
-          effort: targetEffort,
-        });
-        if (outcome.kind === 'accepted') {
-          cached.modelId = targetModel;
-          cached.reasoningEffort = targetEffort;
-          session = cached.session;
-        } else if (
-          outcome.code === 'unsupported' ||
-          outcome.code === 'runtime_refused'
-        ) {
-          return {
-            status: 'FAILED',
-            nativeSessionId: cached.nativeSessionId,
-            failureCode: 'INVALID_RUNTIME_OPTION',
-            failureSummary: outcome.reason,
-          };
-        } else {
-          // Session exited or unavailable — dispose and fall through to resume.
-          this.#sessions.delete(cacheKey);
-          await cached.session.dispose().catch(() => {});
-          cached = undefined;
+        let outcome: Awaited<ReturnType<NonNullable<Session['configure']>>> | null = null;
+        try {
+          outcome = await cached.session.configure({
+            ...(targetModel ? { model: targetModel } : {}),
+            effort: targetEffort,
+          });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          if (isDeadSessionIndicator((error as { code?: string })?.code) || isDeadSessionIndicator(msg)) {
+            await this.#evictCachedSession(cacheKey, cached.session);
+            cached = undefined;
+          } else {
+            throw error;
+          }
+        }
+        if (outcome && cached) {
+          if (outcome.kind === 'accepted') {
+            cached.modelId = targetModel;
+            cached.reasoningEffort = targetEffort;
+            session = cached.session;
+          } else if (
+            outcome.code === 'unsupported' ||
+            outcome.code === 'runtime_refused'
+          ) {
+            return {
+              status: 'FAILED',
+              nativeSessionId: cached.nativeSessionId,
+              failureCode: 'INVALID_RUNTIME_OPTION',
+              failureSummary: outcome.reason,
+            };
+          } else {
+            // Session exited or unavailable — dispose and fall through to resume.
+            await this.#evictCachedSession(cacheKey, cached.session);
+            cached = undefined;
+          }
         }
       } else {
         // Runtimes without configure() (e.g. OpenCode, Cursor): dispose handle and resume with new options.
@@ -441,7 +489,12 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
     }
 
     if (!session) {
-      const openOptions = this.#buildSessionOptions(runtime, installation, cmd, shellEnv);
+      const openOptions = this.#buildSessionOptions(
+        runtime,
+        installation,
+        { ...cmd, nativeSessionId: resumeTarget },
+        shellEnv,
+      );
       try {
         session = await runtime.session(installation, openOptions);
       } catch (error) {
@@ -490,6 +543,12 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
             nativeSessionId: session.id,
           };
         }
+        if (
+          isDeadSessionIndicator(run.outcome.failure) ||
+          isDeadSessionIndicator(run.outcome.reason)
+        ) {
+          await this.#evictCachedSession(cacheKey, session);
+        }
         return {
           status: 'FAILED',
           nativeSessionId: session.id,
@@ -506,6 +565,12 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
       }
 
       if (run.kind === 'rejected') {
+        if (
+          isDeadSessionIndicator(run.code) ||
+          isDeadSessionIndicator(run.reason)
+        ) {
+          await this.#evictCachedSession(cacheKey, session);
+        }
         return {
           status: 'FAILED',
           nativeSessionId: session.id,
@@ -520,6 +585,15 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
         text: '',
       };
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (
+        error instanceof SessionNotFoundError ||
+        (error instanceof RuntimeFailureError && isDeadSessionIndicator(error.failure)) ||
+        isDeadSessionIndicator((error as { code?: string })?.code) ||
+        isDeadSessionIndicator(message)
+      ) {
+        await this.#evictCachedSession(cacheKey, session);
+      }
       if (error instanceof UnsupportedOptionError || error instanceof ModelConfirmationError) {
         return {
           status: 'FAILED',
@@ -532,11 +606,19 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
         status: 'FAILED',
         nativeSessionId: session.id,
         failureCode: 'RUNTIME_FAILED',
-        failureSummary: error instanceof Error ? error.message : String(error),
+        failureSummary: message,
       };
     } finally {
       this.#activeRuns.delete(cmd.runId);
     }
+  }
+
+  async #evictCachedSession(cacheKey: string, session: Session): Promise<void> {
+    const current = this.#sessions.get(cacheKey);
+    if (current?.session === session) {
+      this.#sessions.delete(cacheKey);
+    }
+    await session.dispose().catch(() => {});
   }
 
   #buildSessionOptions(
@@ -549,7 +631,9 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
     const refused = caps.refusedSessionOptions ?? runtime.refusedSessionOptions;
     const env =
       shellEnv && refused?.env === undefined ? shellEnv : undefined;
-    const persona = cmd.persona?.trim();
+    const persona = normalizeOptionalOption(cmd.persona);
+    const model = normalizeOptionalOption(cmd.modelId);
+    const effort = normalizeOptionalOption(cmd.reasoningEffort);
 
     let personaFields: Partial<SessionOptions> = {};
     if (persona) {
@@ -564,8 +648,8 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
     return {
       cwd: cmd.cwd,
       ...(cmd.nativeSessionId ? { resume: cmd.nativeSessionId } : {}),
-      ...(cmd.modelId ? { model: cmd.modelId } : {}),
-      ...(cmd.reasoningEffort ? { effort: cmd.reasoningEffort } : {}),
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
       ...(env !== undefined ? { env } : {}),
       ...personaFields,
     };
