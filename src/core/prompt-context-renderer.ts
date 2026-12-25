@@ -1,10 +1,11 @@
-import type {
-  ContextAttachment,
-  ContextMessage,
-  DeliveryContextResponse,
-  SenderType,
-  TriggerAttachment,
-  TriggerMessage,
+import {
+  normalizeMessageContent,
+  type ContextAttachment,
+  type ContextMessage,
+  type DeliveryContextResponse,
+  type SenderType,
+  type TriggerAttachment,
+  type TriggerMessage,
 } from '../ports/host-server-port.js';
 import type { TurnAttachmentInput } from '../ports/runtime-engine-port.js';
 
@@ -33,7 +34,11 @@ export interface RenderPromptContextInput {
   botId: string;
   triggerMessage: TriggerMessage;
   context: DeliveryContextResponse;
+  quotedAttachments?: readonly ResolvedQuotedAttachment[];
+  currentAttachments?: readonly DownloadedTriggerAttachment[];
+  /** @deprecated Prefer quotedAttachments */
   quotedAttachment?: ResolvedQuotedAttachment | null;
+  /** @deprecated Prefer currentAttachments */
   currentAttachment?: DownloadedTriggerAttachment | null;
 }
 
@@ -79,75 +84,113 @@ function formatMessageHeader(msg: ContextMessage, botId: string): string {
 
 function formatHistoryMessage(msg: ContextMessage, botId: string): string {
   const header = formatMessageHeader(msg, botId);
-  if (msg.kind === 'TEXT') {
-    return `${header}: ${msg.body.text}`;
+  const parts = normalizeMessageContent(msg);
+  if (parts.attachments.length === 0) {
+    return `${header}: ${parts.text ?? ''}`;
   }
-  const label = attachmentLabel(msg.body);
-  const typeTag = msg.kind === 'IMAGE' ? '图片' : '文件';
-  return `${header}: [${typeTag}: ${label}, attachmentId=${msg.body.attachmentId}]`;
+  const attSummaries = parts.attachments.map((att) => {
+    const label = attachmentLabel(att);
+    const typeTag = att.kind === 'IMAGE' ? '图片' : '文件';
+    return `[${typeTag}: ${label}, attachmentId=${att.attachmentId}]`;
+  });
+  if (parts.text !== null) {
+    return `${header}: ${parts.text}\n${attSummaries.join('\n')}`;
+  }
+  return `${header}: ${attSummaries.join('\n')}`;
+}
+
+function resolveAttachmentAt<T extends { attachment: { attachmentId: string } }>(
+  list: readonly T[],
+  index: number,
+  attachmentId: string,
+): T | undefined {
+  const direct = list[index];
+  if (direct && direct.attachment.attachmentId === attachmentId) {
+    return direct;
+  }
+  return list.find((item) => item.attachment.attachmentId === attachmentId);
 }
 
 function formatQuotedMessage(
   msg: ContextMessage,
   botId: string,
-  quotedAttachment: ResolvedQuotedAttachment | null | undefined,
+  quotedAttachments: readonly ResolvedQuotedAttachment[],
   images: TurnAttachmentInput[],
 ): string {
   const header = formatMessageHeader(msg, botId);
-  if (msg.kind === 'TEXT') {
-    return `${header}: ${msg.body.text}`;
+  const parts = normalizeMessageContent(msg);
+  if (parts.attachments.length === 0) {
+    return `${header}: ${parts.text ?? ''}`;
   }
 
-  const label = attachmentLabel(msg.body);
-  const typeTag = msg.kind === 'IMAGE' ? '引用图片' : '引用文件';
+  const attLines = parts.attachments.map((att, index) => {
+    const label = attachmentLabel(att);
+    const typeTag = att.kind === 'IMAGE' ? '引用图片' : '引用文件';
+    const resolved = resolveAttachmentAt(quotedAttachments, index, att.attachmentId);
 
-  if (!quotedAttachment || quotedAttachment.status === 'unavailable') {
-    return `${header}: [${typeTag}: ${label} (附件已过期/不可用)]`;
+    if (!resolved || resolved.status === 'unavailable') {
+      return `[${typeTag}: ${label} (附件已过期/不可用)]`;
+    }
+
+    if (resolved.kind === 'IMAGE' && isImageContentType(resolved.attachment.contentType)) {
+      images.push({
+        path: resolved.path,
+        contentType: resolved.attachment.contentType,
+        ...(resolved.attachment.fileName
+          ? { fileName: resolved.attachment.fileName }
+          : {}),
+      });
+      const imageIndex = images.length;
+      return `[图${imageIndex}: 引用图片 ${label}]`;
+    }
+
+    return `[引用文件: ${label}, 本地路径: ${resolved.path}]`;
+  });
+
+  if (parts.text !== null) {
+    return `${header}: ${parts.text}\n${attLines.join('\n')}`;
   }
-
-  if (isImageContentType(quotedAttachment.attachment.contentType)) {
-    images.push({
-      path: quotedAttachment.path,
-      contentType: quotedAttachment.attachment.contentType,
-      ...(quotedAttachment.attachment.fileName
-        ? { fileName: quotedAttachment.attachment.fileName }
-        : {}),
-    });
-    const imageIndex = images.length;
-    return `${header}: [图${imageIndex}: 引用图片 ${label}]`;
-  }
-
-  return `${header}: [引用文件: ${label}, 本地路径: ${quotedAttachment.path}]`;
+  return `${header}: ${attLines.join('\n')}`;
 }
 
 function formatCurrentMessage(
   triggerMessage: TriggerMessage,
-  currentAttachment: DownloadedTriggerAttachment | null | undefined,
+  currentAttachments: readonly DownloadedTriggerAttachment[],
   images: TurnAttachmentInput[],
 ): string {
-  if (triggerMessage.kind === 'TEXT') {
-    return triggerMessage.body.text;
+  const parts = normalizeMessageContent(triggerMessage);
+  if (parts.attachments.length === 0) {
+    return parts.text ?? '';
   }
 
-  const label = attachmentLabel(triggerMessage.body);
-  if (!currentAttachment) {
-    const typeTag = triggerMessage.kind === 'IMAGE' ? '图片' : '文件';
-    return `[${typeTag}: ${label}]`;
-  }
+  const attLines = parts.attachments.map((att, index) => {
+    const label = attachmentLabel(att);
+    const resolved = resolveAttachmentAt(currentAttachments, index, att.attachmentId);
 
-  if (isImageContentType(currentAttachment.attachment.contentType)) {
-    images.push({
-      path: currentAttachment.path,
-      contentType: currentAttachment.attachment.contentType,
-      ...(currentAttachment.attachment.fileName
-        ? { fileName: currentAttachment.attachment.fileName }
-        : {}),
-    });
-    const imageIndex = images.length;
-    return `[图${imageIndex}: 当前消息图片 ${label}]`;
-  }
+    if (!resolved) {
+      const typeTag = att.kind === 'IMAGE' ? '图片' : '文件';
+      return `[${typeTag}: ${label}]`;
+    }
 
-  return `[文件: ${label}, 本地路径: ${currentAttachment.path}]`;
+    if (resolved.kind === 'IMAGE' && isImageContentType(resolved.attachment.contentType)) {
+      images.push({
+        path: resolved.path,
+        contentType: resolved.attachment.contentType,
+        ...(resolved.attachment.fileName
+          ? { fileName: resolved.attachment.fileName }
+          : {}),
+      });
+      const imageIndex = images.length;
+      return `[图${imageIndex}: 当前消息图片 ${label}]`;
+    }
+
+    return `[文件: ${label}, 本地路径: ${resolved.path}]`;
+  });
+
+  if (parts.text !== null) {
+    return `${parts.text}\n${attLines.join('\n')}`;
+  }
+  return attLines.join('\n');
 }
 
 function extractPlaceholders(text: string): PlaceholderKey[] {
@@ -226,7 +269,11 @@ function foldEmptySectionsInTemplate(
  * - Keeps historical message attachments un-downloaded with light `attachmentId` summaries.
  */
 export function renderPromptContext(input: RenderPromptContextInput): RenderedPromptContext {
-  const { botId, triggerMessage, context, quotedAttachment, currentAttachment } = input;
+  const { botId, triggerMessage, context } = input;
+  const quotedAttachments: readonly ResolvedQuotedAttachment[] =
+    input.quotedAttachments ?? (input.quotedAttachment ? [input.quotedAttachment] : []);
+  const currentAttachments: readonly DownloadedTriggerAttachment[] =
+    input.currentAttachments ?? (input.currentAttachment ? [input.currentAttachment] : []);
   const images: TurnAttachmentInput[] = [];
 
   const contextSection =
@@ -240,12 +287,12 @@ export function renderPromptContext(input: RenderPromptContextInput): RenderedPr
     ? `【引用的消息】\n${formatQuotedMessage(
         context.quotedMessage,
         botId,
-        quotedAttachment,
+        quotedAttachments,
         images,
       )}`
     : '';
 
-  const currentSection = formatCurrentMessage(triggerMessage, currentAttachment, images);
+  const currentSection = formatCurrentMessage(triggerMessage, currentAttachments, images);
 
   const values: Record<PlaceholderKey, string> = {
     roomName: context.roomName ?? '',

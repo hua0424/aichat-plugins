@@ -50,13 +50,30 @@ export type TriggerScope =
 
 export type SenderType = 'HUMAN' | 'BOT';
 
+export const MAX_MESSAGE_ATTACHMENTS = 5;
+
+export type AttachmentKind = 'IMAGE' | 'FILE';
+
 export interface TriggerAttachment {
   attachmentId: string;
-  fileName?: string;
+  fileName?: string | null;
   contentType: string;
   byteSize: number;
-  sha256: string;
-  expiresAt: string;
+  expiresAt?: string;
+}
+
+export interface MixedAttachment {
+  kind: AttachmentKind;
+  attachmentId: string;
+  fileName?: string | null;
+  contentType: string;
+  byteSize: number;
+  expiresAt?: string;
+}
+
+export interface MixedMessageBody {
+  text?: string;
+  attachments: MixedAttachment[];
 }
 
 export type TriggerMessage = {
@@ -70,6 +87,7 @@ export type TriggerMessage = {
 } & (
   | { kind: 'TEXT'; body: { text: string } }
   | { kind: 'IMAGE' | 'FILE'; body: TriggerAttachment }
+  | { kind: 'MIXED'; body: MixedMessageBody }
 );
 
 export type RoomType = 'GROUP' | 'DIRECT';
@@ -79,8 +97,7 @@ export interface ContextAttachment {
   fileName?: string | null;
   contentType: string;
   byteSize: number;
-  sha256: string;
-  expiresAt: string;
+  expiresAt?: string;
 }
 
 export type ContextMessage = {
@@ -94,7 +111,39 @@ export type ContextMessage = {
 } & (
   | { kind: 'TEXT'; body: { text: string } }
   | { kind: 'IMAGE' | 'FILE'; body: ContextAttachment }
+  | { kind: 'MIXED'; body: MixedMessageBody }
 );
+
+export interface NormalizedMessageContent {
+  text: string | null;
+  attachments: MixedAttachment[];
+}
+
+export type MessageBodyUnion =
+  | { kind: 'TEXT'; body: { text: string } }
+  | { kind: 'IMAGE'; body: TriggerAttachment | ContextAttachment }
+  | { kind: 'FILE'; body: TriggerAttachment | ContextAttachment }
+  | { kind: 'MIXED'; body: MixedMessageBody };
+
+export function normalizeMessageContent(msg: MessageBodyUnion): NormalizedMessageContent {
+  if (msg.kind === 'TEXT') {
+    return { text: msg.body.text, attachments: [] };
+  }
+  if (msg.kind === 'IMAGE' || msg.kind === 'FILE') {
+    return {
+      text: null,
+      attachments: [{ kind: msg.kind, ...msg.body }],
+    };
+  }
+  const text =
+    typeof msg.body.text === 'string' && msg.body.text.trim().length > 0
+      ? msg.body.text
+      : null;
+  return {
+    text,
+    attachments: msg.body.attachments.slice(0, MAX_MESSAGE_ATTACHMENTS),
+  };
+}
 
 export interface DeliveryContextResponse {
   deliveryId: string;
@@ -133,6 +182,7 @@ export class AttachmentDownloadError extends Error {
 export function isAttachmentUnavailableError(error: unknown): error is AttachmentDownloadError {
   return (
     error instanceof AttachmentDownloadError &&
+    (error.code === 'ATTACHMENT_EXPIRED' || error.code === 'ATTACHMENT_NOT_FOUND') &&
     (error.status === 410 || error.status === 404)
   );
 }

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import {
   isAttachmentUnavailableError,
+  normalizeMessageContent,
   type BotTrigger,
   type ConnectedInfo,
   type DeliveryReceipt,
@@ -149,14 +150,20 @@ function extractPromptText(trigger: BotTrigger): string {
   if (trigger.message.kind === 'TEXT') {
     return trigger.message.body.text;
   }
-  const label = trigger.message.body.fileName || trigger.message.body.attachmentId;
-  return `[${trigger.message.kind}] ${label}`;
+  const normalized = normalizeMessageContent(trigger.message);
+  const attSummary = normalized.attachments
+    .map((att) => `[${att.kind}] ${att.fileName?.trim() || att.attachmentId}`)
+    .join(', ');
+  if (normalized.text && attSummary) {
+    return `${normalized.text}\n${attSummary}`;
+  }
+  return normalized.text ?? attSummary;
 }
 
-function attachmentExtension(contentType: string, fileName?: string | null): string {
-  if (fileName) {
-    const ext = extname(fileName);
-    if (ext && /^[A-Za-z0-9.]{1,12}$/.test(ext)) {
+function attachmentExtension(contentType: string, baseName?: string | null): string {
+  if (baseName) {
+    const ext = extname(baseName);
+    if (ext && /^\.[A-Za-z0-9]{1,11}$/.test(ext)) {
       return ext;
     }
   }
@@ -182,13 +189,26 @@ function attachmentExtension(contentType: string, fileName?: string | null): str
 
 function safeAttachmentFileName(
   prefix: 'quoted' | 'current',
+  index: number,
   attachmentId: string,
   contentType: string,
   fileName?: string | null,
 ): string {
-  const safeId = attachmentId.replace(/[^A-Za-z0-9_-]/g, '_') || 'att';
-  const ext = attachmentExtension(contentType, fileName);
-  return `${prefix}-${safeId}${ext}`;
+  const safeId = (attachmentId.replace(/[^A-Za-z0-9_-]/g, '_') || 'att').slice(0, 64);
+  const rawBaseName = fileName ? fileName.split(/[\\/]/).pop() ?? '' : '';
+  const ext = attachmentExtension(contentType, rawBaseName);
+  const rawStem =
+    rawBaseName && ext && rawBaseName.endsWith(ext)
+      ? rawBaseName.slice(0, -ext.length)
+      : rawBaseName;
+  const safeStem = rawStem
+    .replace(/[^A-Za-z0-9_-]/g, '_')
+    .replace(/^[_.-]+|[_.-]+$/g, '')
+    .slice(0, 48);
+  const seq = String(index + 1);
+  return safeStem
+    ? `${prefix}-${seq}-${safeId}-${safeStem}${ext}`
+    : `${prefix}-${seq}-${safeId}${ext}`;
 }
 
 function parseSeqNumber(seq: string): number {
@@ -638,56 +658,65 @@ export class HostRuntime {
         return attachmentTempDir;
       };
 
-      // Pre-download optional quoted attachment first (410/404 degrades to text notice).
-      let quotedAttachment: ResolvedQuotedAttachment | null = null;
-      if (
-        deliveryContext.quotedMessage &&
-        (deliveryContext.quotedMessage.kind === 'IMAGE' ||
-          deliveryContext.quotedMessage.kind === 'FILE')
-      ) {
-        const quotedMeta = deliveryContext.quotedMessage.body;
-        const destPath = join(
-          ensureTempDir(),
-          safeAttachmentFileName(
-            'quoted',
-            quotedMeta.attachmentId,
-            quotedMeta.contentType,
-            quotedMeta.fileName,
-          ),
-        );
-        try {
-          await this.#server.downloadAttachment(
-            trigger.deliveryId,
-            quotedMeta.attachmentId,
-            destPath,
+      // Pre-download optional quoted attachments (<= 5): per-attachment 410/404 degrades ONLY
+      // that attachment to an unavailable text notice; remaining healthy attachments proceed.
+      const quotedAttachments: ResolvedQuotedAttachment[] = [];
+      if (deliveryContext.quotedMessage) {
+        const quotedParts = normalizeMessageContent(deliveryContext.quotedMessage);
+        for (let i = 0; i < quotedParts.attachments.length; i += 1) {
+          if (entry.cancelled || this.#stopped) {
+            break;
+          }
+          const quotedMeta = quotedParts.attachments[i];
+          const destPath = join(
+            ensureTempDir(),
+            safeAttachmentFileName(
+              'quoted',
+              i,
+              quotedMeta.attachmentId,
+              quotedMeta.contentType,
+              quotedMeta.fileName,
+            ),
           );
-          quotedAttachment = {
-            status: 'downloaded',
-            kind: deliveryContext.quotedMessage.kind,
-            path: destPath,
-            attachment: quotedMeta,
-          };
-        } catch (error) {
-          if (isAttachmentUnavailableError(error)) {
-            quotedAttachment = {
-              status: 'unavailable',
-              kind: deliveryContext.quotedMessage.kind,
+          try {
+            await this.#server.downloadAttachment(
+              trigger.deliveryId,
+              quotedMeta.attachmentId,
+              destPath,
+            );
+            quotedAttachments.push({
+              status: 'downloaded',
+              kind: quotedMeta.kind,
+              path: destPath,
               attachment: quotedMeta,
-            };
-          } else {
-            throw error;
+            });
+          } catch (error) {
+            if (isAttachmentUnavailableError(error)) {
+              quotedAttachments.push({
+                status: 'unavailable',
+                kind: quotedMeta.kind,
+                attachment: quotedMeta,
+              });
+            } else {
+              throw error;
+            }
           }
         }
       }
 
-      // Pre-download optional current trigger attachment (ANY failure fails this run).
-      let currentAttachment: DownloadedTriggerAttachment | null = null;
-      if (trigger.message.kind === 'IMAGE' || trigger.message.kind === 'FILE') {
-        const currentMeta = trigger.message.body;
+      // Pre-download current trigger attachments (<= 5): ANY failure on ANY attachment fails this run.
+      const currentAttachments: DownloadedTriggerAttachment[] = [];
+      const triggerParts = normalizeMessageContent(trigger.message);
+      for (let i = 0; i < triggerParts.attachments.length; i += 1) {
+        if (entry.cancelled || this.#stopped) {
+          break;
+        }
+        const currentMeta = triggerParts.attachments[i];
         const destPath = join(
           ensureTempDir(),
           safeAttachmentFileName(
             'current',
+            i,
             currentMeta.attachmentId,
             currentMeta.contentType,
             currentMeta.fileName,
@@ -698,21 +727,12 @@ export class HostRuntime {
           currentMeta.attachmentId,
           destPath,
         );
-        currentAttachment = {
-          kind: trigger.message.kind,
+        currentAttachments.push({
+          kind: currentMeta.kind,
           path: destPath,
           attachment: currentMeta,
-        };
+        });
       }
-
-      // Render prompt purely in memory — deliveries_and_runs.prompt_text remains untouched raw input.
-      const rendered = renderPromptContext({
-        botId: trigger.botId,
-        triggerMessage: trigger.message,
-        context: deliveryContext,
-        quotedAttachment,
-        currentAttachment,
-      });
 
       // Short-circuit #2 (before executeTurn): skip run cancelled during context fetch / attachment download.
       if (entry.cancelled) {
@@ -722,6 +742,15 @@ export class HostRuntime {
       if (this.#stopped) {
         return;
       }
+
+      // Render prompt purely in memory — deliveries_and_runs.prompt_text remains untouched raw input.
+      const rendered = renderPromptContext({
+        botId: trigger.botId,
+        triggerMessage: trigger.message,
+        context: deliveryContext,
+        quotedAttachments,
+        currentAttachments,
+      });
 
       this.#store.markRunRunning(runId);
       entry.state = 'RUNNING';
