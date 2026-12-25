@@ -1090,3 +1090,233 @@ test('#617 Test 4: 14-enum resolvePhase without inputJson, 2.5s phase reporting 
     await new Promise<void>((r) => httpServer.close(() => r()));
   }
 });
+
+// ============================================================================
+// #617 MF-1 Regression: HostRuntime.stop() with [A(RUNNING), B(QUEUED)] in the
+// same room must NOT mis-mark A as CANCELLED or execute B; restarting recovers
+// both A and B as UNKNOWN_AFTER_RESTART (outbox_pending = 1) with watermark intact.
+// ============================================================================
+test('#617 MF-1: HostRuntime.stop() preserves RUNNING/QUEUED for UNKNOWN_AFTER_RESTART recovery without executing QUEUED runs', async () => {
+  const home = makeTempHome('stop-recovery');
+  try {
+    const dbPath = join(home, 'host.sqlite');
+    const store = new HostStateStore(dbPath);
+    const server = new InMemoryServerAdapter('h_617_stop');
+
+    const roomKey = 'group:rm_grp_617:main';
+    store.upsertSession({
+      botId: 'bot_stop',
+      roomKey,
+      contextGeneration: '1',
+      memberEpoch: 1,
+      frameworkId: 'claude',
+      nativeSessionId: 'sess_stop_existing',
+      cwd: join(home, 'workspaces', 'bot_stop', 'group', 'rm_grp_617', 'main'),
+      lastModelId: null,
+      lastReasoningEffort: null,
+      lastAbsorbedSeq: 10,
+    });
+
+    let turnAStartedResolve!: () => void;
+    const turnAStarted = new Promise<void>((r) => {
+      turnAStartedResolve = r;
+    });
+
+    const executedInputs: string[] = [];
+    // Real @botiverse/oar scriptedRuntime: session.dispose() ends the active turn with outcome='aborted',
+    // causing OarRuntimeAdapter.executeTurn() to resolve { status: 'CANCELLED' } just like real OAR 0.158.0.
+    const rt = scriptedRuntime({
+      id: 'claude',
+      turn: async (t) => {
+        executedInputs.push(t.input);
+        turnAStartedResolve();
+        await new Promise<void>((resolve) => {
+          if (t.signal.aborted) {
+            resolve();
+            return;
+          }
+          t.signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+      },
+    });
+
+    const host = new HostRuntime({
+      hostId: 'h_617_stop',
+      aichatHome: home,
+      server,
+      runtime: new OarRuntimeAdapter({ registry: createRuntimeRegistry([rt]) }),
+      store,
+      ackRetryDelayMs: 10,
+      outboxPollIntervalMs: 50,
+    });
+    await host.start();
+    await host.waitForIdle();
+
+    // A enters RUNNING
+    server.emitTrigger(
+      makeTrigger({ deliveryId: 'del_stop_a', botId: 'bot_stop', seq: '15', text: 'run-a' }),
+    );
+    await turnAStarted;
+    await waitForCondition(() => store.getDelivery('del_stop_a')?.state === 'RUNNING');
+
+    // B queues behind A in the same (botId, roomKey)
+    server.emitTrigger(
+      makeTrigger({ deliveryId: 'del_stop_b', botId: 'bot_stop', seq: '20', text: 'run-b' }),
+    );
+    await waitForCondition(() => store.getDelivery('del_stop_b')?.state === 'QUEUED');
+
+    // Graceful shutdown while [A(RUNNING), B(QUEUED)] are in flight
+    await host.stop();
+
+    assert.equal(executedInputs.length, 1, 'Queued run B must NEVER invoke executeTurn during stop()');
+    assert.equal(executedInputs[0].includes('run-a'), true);
+    assert.equal(
+      server.contextRequests.some((r) => r.deliveryId === 'del_stop_b'),
+      false,
+      'Queued run B must not penetrate into fetchDeliveryContext during stop()',
+    );
+    assert.equal(store.getDelivery('del_stop_a')?.state, 'RUNNING');
+    assert.equal(store.getDelivery('del_stop_b')?.state, 'QUEUED');
+    assert.equal(store.getSession('bot_stop', roomKey, '1', 1)?.lastAbsorbedSeq, 10);
+    store.close();
+
+    // Simulated restart: reopen SQLite and recover interrupted runs
+    const reopened = new HostStateStore(dbPath);
+    try {
+      const recovered = reopened.recoverInterruptedRuns();
+      assert.equal(recovered, 2, 'Both A(RUNNING) and B(QUEUED) must be recovered on restart');
+
+      const recA = reopened.getDelivery('del_stop_a')!;
+      const recB = reopened.getDelivery('del_stop_b')!;
+      assert.equal(recA.state, 'UNKNOWN_AFTER_RESTART');
+      assert.equal(recA.resultState, 'UNKNOWN_AFTER_RESTART');
+      assert.equal(recA.outboxPending, true);
+      assert.equal(recB.state, 'UNKNOWN_AFTER_RESTART');
+      assert.equal(recB.resultState, 'UNKNOWN_AFTER_RESTART');
+      assert.equal(recB.outboxPending, true);
+      assert.equal(reopened.listPendingOutbox(Date.now()).length, 2);
+      assert.equal(
+        reopened.getSession('bot_stop', roomKey, '1', 1)?.lastAbsorbedSeq,
+        10,
+        'Interrupted shutdown must never advance last_absorbed_seq',
+      );
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// #617 MF-2 Regression: HttpWsServerAdapter.sendProgress() must NOT emit an
+// empty /ws/host run.progress frame when text is empty and phase is non-whitelisted.
+// ============================================================================
+test('#617 MF-2: HttpWsServerAdapter.sendProgress() drops empty text with invalid phase without sending any WS frame', async () => {
+  const receivedFrames: Array<Record<string, unknown>> = [];
+
+  const httpServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+    if (req.url === '/api/v2/host/session') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          hostId: 'h_ws_mf2',
+          accessToken: 'tok_ws_mf2',
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          capabilities: { maxTextBytes: 262_144 },
+        }),
+      );
+      return;
+    }
+    if (req.url === '/api/v2/realtime/tickets') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ticket: 'tkt_ws_mf2' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const wss = new WebSocketServer({ server: httpServer, path: '/ws/host' });
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const frame = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+      receivedFrames.push(frame);
+      if (frame.type === 'ws.auth') {
+        ws.send(
+          JSON.stringify({
+            v: 2,
+            type: 'ws.ready',
+            payload: {
+              actorId: 'h_ws_mf2',
+              actorType: 'HOST',
+              connectionEpoch: 'ep_wire_mf2',
+              heartbeatIntervalMs: 25_000,
+            },
+          }),
+        );
+      }
+    });
+  });
+
+  await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', r));
+  const addr = httpServer.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+  const wsAdapter = new HttpWsServerAdapter({
+    serverUrl: `http://127.0.0.1:${port}`,
+    hostId: 'h_ws_mf2',
+    hostSecret: 'hs_ws_mf2',
+  });
+
+  try {
+    let connectedResolve!: () => void;
+    const connected = new Promise<void>((r) => {
+      connectedResolve = r;
+    });
+    wsAdapter.onConnected(() => connectedResolve());
+
+    await wsAdapter.connect();
+    await connected;
+
+    // Empty text + non-whitelisted phase MUST NOT send any WS frame
+    await wsAdapter.sendProgress({
+      runId: 'run_mf2',
+      chunkSeq: 1,
+      text: '',
+      phase: 'not_a_valid_phase' as unknown as RunPhase,
+    });
+    // Empty text + undefined phase MUST NOT send any WS frame
+    await wsAdapter.sendProgress({
+      runId: 'run_mf2',
+      chunkSeq: 2,
+      text: '',
+    });
+    // Sentinel valid frame to flush the WS connection and prove earlier invalid frames were dropped
+    await wsAdapter.sendProgress({
+      runId: 'run_mf2',
+      chunkSeq: 3,
+      text: '',
+      phase: 'thinking',
+    });
+
+    await waitForCondition(() => receivedFrames.some((f) => f.type === 'run.progress'));
+    const progressFrames = receivedFrames.filter((f) => f.type === 'run.progress');
+    assert.deepEqual(progressFrames, [
+      {
+        v: 2,
+        type: 'run.progress',
+        payload: {
+          runId: 'run_mf2',
+          chunkSeq: 3,
+          text: '',
+          phase: 'thinking',
+        },
+      },
+    ]);
+  } finally {
+    await wsAdapter.disconnect();
+    await new Promise<void>((r) => wss.close(() => r()));
+    await new Promise<void>((r) => httpServer.close(() => r()));
+  }
+});

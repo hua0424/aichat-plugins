@@ -597,6 +597,9 @@ export class HostRuntime {
         this.#store.recordTerminalResult(runId, { state: 'CANCELLED' }, { outboxPending: false });
         return;
       }
+      if (this.#stopped) {
+        return;
+      }
 
       // Fast-fail if Bot has no configured frameworkId.
       if (!trigger.frameworkId) {
@@ -716,6 +719,9 @@ export class HostRuntime {
         this.#store.recordTerminalResult(runId, { state: 'CANCELLED' }, { outboxPending: false });
         return;
       }
+      if (this.#stopped) {
+        return;
+      }
 
       this.#store.markRunRunning(runId);
       entry.state = 'RUNNING';
@@ -815,6 +821,10 @@ export class HostRuntime {
         clearInterval(progressTimer);
       }
 
+      if (this.#stopped && !entry.cancelled) {
+        return;
+      }
+
       const terminalPayload: RunResultPayload = entry.cancelled
         ? { state: 'CANCELLED' }
         : this.#buildTerminalPayload(execution);
@@ -840,7 +850,7 @@ export class HostRuntime {
         });
       }
 
-      if (terminalPayload.state === 'CANCELLED') {
+      if (entry.cancelled) {
         this.#store.recordTerminalResult(runId, { state: 'CANCELLED' }, { outboxPending: false });
         return;
       }
@@ -848,7 +858,7 @@ export class HostRuntime {
       this.#store.recordTerminalResult(runId, terminalPayload);
       await this.flushOutbox();
     } catch (error) {
-      if (this.#stopped) {
+      if (this.#stopped && !entry.cancelled) {
         return;
       }
       if (entry.cancelled) {

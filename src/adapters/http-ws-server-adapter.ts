@@ -802,13 +802,19 @@ export class HttpWsServerAdapter implements HostServerPort {
   }
 
   async sendProgress(progress: RunProgress): Promise<void> {
+    const text = truncateProgressTextUtf8(progress.text);
+    const phase =
+      progress.phase !== undefined && RUN_PHASE_WHITELIST.has(progress.phase)
+        ? progress.phase
+        : undefined;
+    if (text.length === 0 && phase === undefined) {
+      return;
+    }
     this.#sendWs('run.progress', {
       runId: progress.runId,
       chunkSeq: progress.chunkSeq,
-      text: truncateProgressTextUtf8(progress.text),
-      ...(progress.phase !== undefined && RUN_PHASE_WHITELIST.has(progress.phase)
-        ? { phase: progress.phase }
-        : {}),
+      text,
+      ...(phase !== undefined ? { phase } : {}),
     });
   }
 
