@@ -1,6 +1,7 @@
 import type {
   HostCatalogFramework,
   HostModelsResult,
+  RunPhase,
 } from './host-server-port.js';
 
 export interface HostScanCatalog {
@@ -58,6 +59,16 @@ export type TurnExecutionResult =
       nativeSessionId?: string;
     };
 
+export interface ExecuteTurnOptions {
+  /** Caller-owned cancellation signal forwarded directly to OAR promptAndWait(). */
+  signal?: AbortSignal;
+  /**
+   * Optional callback invoked once the turn's live OAR session is bound,
+   * registering a read-only O(1) phase sampler (`() => RunPhase | undefined`).
+   */
+  onPhaseSampler?: (getPhase: () => RunPhase | undefined) => void;
+}
+
 /**
  * External Seam 2: RuntimeEnginePort.
  * Directly adapts @botiverse/oar (0.158.0+) and optional extraRuntimes.
@@ -65,7 +76,6 @@ export type TurnExecutionResult =
 export interface RuntimeEnginePort {
   scanHost(): Promise<HostScanCatalog>;
   listModels(frameworkId: string): Promise<HostModelsResult>;
-  executeTurn(cmd: ExecuteTurnCommand): Promise<TurnExecutionResult>;
-  abortRun(runId: string): Promise<void>;
+  executeTurn(cmd: ExecuteTurnCommand, options?: ExecuteTurnOptions): Promise<TurnExecutionResult>;
   dispose(): Promise<void>;
 }

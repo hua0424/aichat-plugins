@@ -10,6 +10,7 @@ import {
   type HostServerPort,
   type HistoryQueryRequest,
   type ModelsRequest,
+  type RunPhase,
   type RunQueryRequest,
   type RunResultPayload,
   type RunSnapshot,
@@ -130,11 +131,14 @@ export interface HostRuntimeOptions {
   onLog?: (level: 'info' | 'warn' | 'error', message: string, detail?: unknown) => void;
 }
 
-interface ActiveRunTracker {
-  runId: string;
-  botId: string;
+interface ActiveEntry {
+  readonly deliveryId: string;
+  readonly runId: string;
+  readonly botId: string;
   state: 'QUEUED' | 'RUNNING';
   progressSeq: number;
+  readonly controller: AbortController;
+  cancelled: boolean;
 }
 
 function normalizeInlineText(text: string): string {
@@ -265,7 +269,7 @@ export class HostRuntime {
 
   readonly #ackingDeliveries = new Set<string>();
   readonly #queues = new Map<string, Promise<void>>();
-  readonly #activeRuns = new Map<string, ActiveRunTracker>();
+  readonly #activeEntries = new Map<string, ActiveEntry>();
   readonly #inFlightOutbox = new Set<string>();
   readonly #backgroundTasks = new Set<Promise<void>>();
 
@@ -304,6 +308,7 @@ export class HostRuntime {
       this.#server.onScanRequest((req) => this.#track(this.#handleScanRequest(req))),
       this.#server.onModelsRequest((req) => this.#track(this.#handleModelsRequest(req))),
       this.#server.onRunQuery((req) => this.#track(this.#handleRunQuery(req))),
+      this.#server.onRunCancel((cancel) => this.cancelRun({ deliveryId: cancel.deliveryId })),
       this.#server.onHistoryQuery((req) => this.#track(this.#handleHistoryQuery(req))),
     ];
 
@@ -350,6 +355,24 @@ export class HostRuntime {
       const pending = [...this.#backgroundTasks, ...this.#queues.values()];
       await Promise.allSettled(pending);
     }
+  }
+
+  /** Number of currently tracked QUEUED/RUNNING deliveries in the single-key in-flight map. */
+  get activeEntryCount(): number {
+    return this.#activeEntries.size;
+  }
+
+  /**
+   * Cancel an in-flight (QUEUED or RUNNING) delivery by its immutable deliveryId.
+   * Unknown or already-settled deliveryIds are ignored.
+   */
+  cancelRun({ deliveryId }: { deliveryId: string }): void {
+    const entry = this.#activeEntries.get(deliveryId);
+    if (!entry) {
+      return;
+    }
+    entry.cancelled = true;
+    entry.controller.abort();
   }
 
   #track(promise: Promise<void>): void {
@@ -493,25 +516,28 @@ export class HostRuntime {
     }
 
     const runId = receipt.runId;
-    const tracker: ActiveRunTracker = {
+    const entry: ActiveEntry = {
+      deliveryId: trigger.deliveryId,
       runId,
       botId: trigger.botId,
       state: 'QUEUED',
       progressSeq: 1,
+      controller: new AbortController(),
+      cancelled: false,
     };
-    this.#activeRuns.set(runId, tracker);
+    this.#activeEntries.set(trigger.deliveryId, entry);
     void this.#server
       .sendHeartbeat({
         runId,
         botId: trigger.botId,
-        progressSeq: tracker.progressSeq,
+        progressSeq: entry.progressSeq,
         state: 'QUEUED',
       })
       .catch(() => {});
 
     // 4. Enqueue into per-(botId, roomKey) FIFO queue (different keys run concurrently).
     this.#enqueueRoomTask(trigger.botId, workspace.roomKey, async () => {
-      await this.#executeRun(trigger, runId, workspace.roomKey, workspace.cwd, tracker);
+      await this.#executeRun(trigger, runId, workspace.roomKey, workspace.cwd, entry);
     });
   }
 
@@ -562,10 +588,16 @@ export class HostRuntime {
     runId: string,
     roomKey: string,
     cwd: string,
-    tracker: ActiveRunTracker,
+    entry: ActiveEntry,
   ): Promise<void> {
     let attachmentTempDir: string | null = null;
     try {
+      // Short-circuit #1 (before fetchDeliveryContext): skip QUEUED run cancelled before FIFO head.
+      if (entry.cancelled) {
+        this.#store.recordTerminalResult(runId, { state: 'CANCELLED' }, { outboxPending: false });
+        return;
+      }
+
       // Fast-fail if Bot has no configured frameworkId.
       if (!trigger.frameworkId) {
         this.#store.recordTerminalResult(runId, {
@@ -679,37 +711,53 @@ export class HostRuntime {
         currentAttachment,
       });
 
+      // Short-circuit #2 (before executeTurn): skip run cancelled during context fetch / attachment download.
+      if (entry.cancelled) {
+        this.#store.recordTerminalResult(runId, { state: 'CANCELLED' }, { outboxPending: false });
+        return;
+      }
+
       this.#store.markRunRunning(runId);
-      tracker.state = 'RUNNING';
-      tracker.progressSeq += 1;
+      entry.state = 'RUNNING';
+      entry.progressSeq += 1;
       void this.#server
         .sendHeartbeat({
           runId,
           botId: trigger.botId,
-          progressSeq: tracker.progressSeq,
+          progressSeq: entry.progressSeq,
           state: 'RUNNING',
         })
         .catch(() => {});
 
       let accumulatedText = '';
-      let lastSentSnapshot = '';
-      let hasPendingUpdate = false;
+      let lastSentText = '';
+      let lastSentPhase: RunPhase | undefined = undefined;
       let chunkSeq = 0;
       let progressStopped = false;
+      let getPhase: (() => RunPhase | undefined) | null = null;
 
       const emitProgressIfChanged = (): void => {
-        if (progressStopped || this.#stopped || !this.#connectionEpoch) {
+        if (progressStopped || this.#stopped || !this.#connectionEpoch || entry.cancelled) {
           return;
         }
-        if (!hasPendingUpdate || accumulatedText.length === 0) {
+        const snapshot =
+          accumulatedText.length > 0 ? truncateProgressTextUtf8(accumulatedText) : '';
+        let phase: RunPhase | undefined;
+        if (getPhase) {
+          try {
+            phase = getPhase();
+          } catch {
+            phase = undefined;
+          }
+        }
+        if (snapshot.length === 0 && phase === undefined) {
           return;
         }
-        const snapshot = truncateProgressTextUtf8(accumulatedText);
-        hasPendingUpdate = false;
-        if (snapshot === lastSentSnapshot) {
+        if (snapshot === lastSentText && phase === lastSentPhase) {
           return;
         }
-        lastSentSnapshot = snapshot;
+        lastSentText = snapshot;
+        lastSentPhase = phase;
         chunkSeq += 1;
         try {
           void Promise.resolve(
@@ -717,6 +765,7 @@ export class HostRuntime {
               runId,
               chunkSeq,
               text: snapshot,
+              ...(phase !== undefined ? { phase } : {}),
             }),
           ).catch(() => {
             // Best-effort only: silently ignore progress send errors; never write to SQLite outbox.
@@ -731,34 +780,44 @@ export class HostRuntime {
 
       let execution: Awaited<ReturnType<RuntimeEnginePort['executeTurn']>>;
       try {
-        execution = await this.#runtime.executeTurn({
-          runId,
-          botId: trigger.botId,
-          roomKey,
-          contextGeneration,
-          memberEpoch,
-          frameworkId: trigger.frameworkId,
-          nativeSessionId: existingSession?.nativeSessionId ?? null,
-          modelId: trigger.modelId,
-          reasoningEffort: trigger.reasoningEffort,
-          persona: trigger.persona,
-          cwd,
-          prompt: rendered.prompt,
-          attachments: rendered.images,
-          onTextDelta: (delta) => {
-            if (progressStopped || delta.length === 0) {
-              return;
-            }
-            accumulatedText += delta;
-            hasPendingUpdate = true;
+        execution = await this.#runtime.executeTurn(
+          {
+            runId,
+            botId: trigger.botId,
+            roomKey,
+            contextGeneration,
+            memberEpoch,
+            frameworkId: trigger.frameworkId,
+            nativeSessionId: existingSession?.nativeSessionId ?? null,
+            modelId: trigger.modelId,
+            reasoningEffort: trigger.reasoningEffort,
+            persona: trigger.persona,
+            cwd,
+            prompt: rendered.prompt,
+            attachments: rendered.images,
+            onTextDelta: (delta) => {
+              if (progressStopped || delta.length === 0) {
+                return;
+              }
+              accumulatedText += delta;
+            },
           },
-        });
+          {
+            signal: entry.controller.signal,
+            onPhaseSampler: (sampler) => {
+              getPhase = sampler;
+            },
+          },
+        );
       } finally {
         progressStopped = true;
+        getPhase = null;
         clearInterval(progressTimer);
       }
 
-      const terminalPayload = this.#buildTerminalPayload(execution);
+      const terminalPayload: RunResultPayload = entry.cancelled
+        ? { state: 'CANCELLED' }
+        : this.#buildTerminalPayload(execution);
       const shouldAdvanceWatermark =
         terminalPayload.state === 'COMPLETED' || terminalPayload.state === 'NO_REPLY';
       const sessionIdToPersist =
@@ -781,10 +840,19 @@ export class HostRuntime {
         });
       }
 
+      if (terminalPayload.state === 'CANCELLED') {
+        this.#store.recordTerminalResult(runId, { state: 'CANCELLED' }, { outboxPending: false });
+        return;
+      }
+
       this.#store.recordTerminalResult(runId, terminalPayload);
       await this.flushOutbox();
     } catch (error) {
       if (this.#stopped) {
+        return;
+      }
+      if (entry.cancelled) {
+        this.#store.recordTerminalResult(runId, { state: 'CANCELLED' }, { outboxPending: false });
         return;
       }
       this.#store.recordTerminalResult(runId, {
@@ -796,7 +864,7 @@ export class HostRuntime {
       });
       await this.flushOutbox();
     } finally {
-      this.#activeRuns.delete(runId);
+      this.#activeEntries.delete(trigger.deliveryId);
       if (attachmentTempDir) {
         rmSync(attachmentTempDir, { recursive: true, force: true });
       }
@@ -844,14 +912,17 @@ export class HostRuntime {
     if (this.#stopped || !this.#connectionEpoch) {
       return;
     }
-    for (const tracker of this.#activeRuns.values()) {
-      tracker.progressSeq += 1;
+    for (const entry of this.#activeEntries.values()) {
+      if (entry.cancelled) {
+        continue;
+      }
+      entry.progressSeq += 1;
       await this.#server
         .sendHeartbeat({
-          runId: tracker.runId,
-          botId: tracker.botId,
-          progressSeq: tracker.progressSeq,
-          state: tracker.state,
+          runId: entry.runId,
+          botId: entry.botId,
+          progressSeq: entry.progressSeq,
+          state: entry.state,
         })
         .catch(() => {});
     }
