@@ -41,6 +41,7 @@ export interface FakeRuntimeAdapterOptions {
 
 interface LiveFakeSession {
   contextGeneration: string;
+  memberEpoch: number;
   frameworkId: string;
   nativeSessionId: string;
   cwd: string;
@@ -216,10 +217,12 @@ export class FakeRuntimeAdapter implements RuntimeEnginePort {
     }
 
     const cacheKey = `${cmd.botId}\0${cmd.roomKey}`;
+    const targetMemberEpoch = cmd.memberEpoch ?? 0;
     let cached = this.#sessions.get(cacheKey);
     if (
       cached &&
       (cached.contextGeneration !== cmd.contextGeneration ||
+        cached.memberEpoch !== targetMemberEpoch ||
         cached.frameworkId !== cmd.frameworkId ||
         cached.cwd !== cmd.cwd)
     ) {
@@ -262,6 +265,7 @@ export class FakeRuntimeAdapter implements RuntimeEnginePort {
         resumedWithNewOptions = true;
         this.#sessions.set(cacheKey, {
           contextGeneration: cmd.contextGeneration,
+          memberEpoch: targetMemberEpoch,
           frameworkId: cmd.frameworkId,
           nativeSessionId,
           cwd: cmd.cwd,
@@ -277,6 +281,7 @@ export class FakeRuntimeAdapter implements RuntimeEnginePort {
       reusedSession = Boolean(resumeId);
       this.#sessions.set(cacheKey, {
         contextGeneration: cmd.contextGeneration,
+        memberEpoch: targetMemberEpoch,
         frameworkId: cmd.frameworkId,
         nativeSessionId,
         cwd: cmd.cwd,

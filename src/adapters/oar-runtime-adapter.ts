@@ -48,6 +48,7 @@ export interface OarRuntimeAdapterOptions {
 
 interface CachedSession {
   contextGeneration: string;
+  memberEpoch: number;
   frameworkId: string;
   nativeSessionId: string;
   cwd: string;
@@ -438,12 +439,14 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
     }
 
     const cacheKey = `${cmd.botId}\0${cmd.roomKey}`;
+    const targetMemberEpoch = cmd.memberEpoch ?? 0;
     let cached = this.#sessions.get(cacheKey);
 
-    // Dispose old session handle if contextGeneration, frameworkId, or cwd changed.
+    // Dispose old session handle if contextGeneration, memberEpoch, frameworkId, or cwd changed.
     if (
       cached &&
       (cached.contextGeneration !== cmd.contextGeneration ||
+        cached.memberEpoch !== targetMemberEpoch ||
         cached.frameworkId !== cmd.frameworkId ||
         cached.cwd !== cmd.cwd)
     ) {
@@ -532,6 +535,7 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
       }
       this.#sessions.set(cacheKey, {
         contextGeneration: cmd.contextGeneration,
+        memberEpoch: targetMemberEpoch,
         frameworkId: cmd.frameworkId,
         nativeSessionId: session.id,
         cwd: cmd.cwd,
@@ -557,7 +561,7 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
       const images: InputImage[] = [];
       if (cmd.attachments && cmd.attachments.length > 0 && session.capabilities.images) {
         for (const att of cmd.attachments) {
-          if (att.contentType.startsWith('image/')) {
+          if (att.contentType.toLowerCase().startsWith('image/')) {
             images.push({ path: att.path, mediaType: att.contentType });
           }
         }

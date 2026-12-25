@@ -12,12 +12,32 @@ export interface BotSessionRecord {
   botId: string;
   roomKey: string;
   contextGeneration: string;
+  memberEpoch: number;
   frameworkId: string;
   nativeSessionId: string;
   cwd: string;
   lastModelId: string | null;
   lastReasoningEffort: string | null;
+  lastAbsorbedSeq: number;
   updatedAt: string;
+}
+
+export interface UpsertBotSessionInput {
+  botId: string;
+  roomKey: string;
+  contextGeneration: string;
+  memberEpoch?: number;
+  frameworkId: string;
+  nativeSessionId: string;
+  cwd: string;
+  lastModelId: string | null;
+  lastReasoningEffort: string | null;
+  /**
+   * Optional watermark to advance monotonically (MAX(existing, value)).
+   * Omit on failed runs so existing last_absorbed_seq is preserved (or 0 on insert).
+   */
+  lastAbsorbedSeq?: number;
+  updatedAt?: string;
 }
 
 export type DeliveryLifecycleState =
@@ -81,11 +101,13 @@ interface RawSessionRow {
   bot_id: string;
   room_key: string;
   context_generation: string;
+  member_epoch: number;
   framework_id: string;
   native_session_id: string;
   cwd: string;
   last_model_id: string | null;
   last_reasoning_effort: string | null;
+  last_absorbed_seq: number;
   updated_at: string;
 }
 
@@ -124,13 +146,15 @@ CREATE TABLE IF NOT EXISTS bot_sessions (
   bot_id TEXT NOT NULL,
   room_key TEXT NOT NULL,
   context_generation TEXT NOT NULL,
+  member_epoch INTEGER NOT NULL DEFAULT 0,
   framework_id TEXT NOT NULL,
   native_session_id TEXT NOT NULL,
   cwd TEXT NOT NULL,
   last_model_id TEXT,
   last_reasoning_effort TEXT,
+  last_absorbed_seq INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL,
-  PRIMARY KEY (bot_id, room_key, context_generation)
+  PRIMARY KEY (bot_id, room_key, context_generation, member_epoch)
 );
 
 CREATE TABLE IF NOT EXISTS deliveries_and_runs (
@@ -165,7 +189,30 @@ CREATE INDEX IF NOT EXISTS idx_deliveries_outbox
   ON deliveries_and_runs (outbox_pending, next_retry_at);
 `;
 
+function normalizeNonNegativeInt(value: number | undefined): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    return 0;
+  }
+  return value;
+}
+
 function mapSession(row: RawSessionRow): BotSessionRecord {
+  return {
+    botId: row.bot_id,
+    roomKey: row.room_key,
+    contextGeneration: String(row.context_generation),
+    memberEpoch: Number(row.member_epoch ?? 0),
+    frameworkId: row.framework_id,
+    nativeSessionId: row.native_session_id,
+    cwd: row.cwd,
+    lastModelId: row.last_model_id,
+    lastReasoningEffort: row.last_reasoning_effort,
+    lastAbsorbedSeq: Number(row.last_absorbed_seq ?? 0),
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapHistorySession(row: RawSessionRow): HistorySessionItem {
   return {
     botId: row.bot_id,
     roomKey: row.room_key,
@@ -240,6 +287,62 @@ export class HostStateStore {
     }
     this.#db.exec('PRAGMA synchronous = NORMAL;');
     this.#db.exec(SCHEMA_SQL);
+    this.#migrateBotSessionsIfNeeded();
+  }
+
+  #migrateBotSessionsIfNeeded(): void {
+    const cols = this.#db
+      .prepare('PRAGMA table_info(bot_sessions)')
+      .all() as unknown as Array<{ name: string; pk: number }>;
+    const colByName = new Map(cols.map((c) => [c.name, c]));
+    const hasMemberEpochPk = (colByName.get('member_epoch')?.pk ?? 0) > 0;
+    const hasLastAbsorbedSeq = colByName.has('last_absorbed_seq');
+    if (hasMemberEpochPk && hasLastAbsorbedSeq) {
+      return;
+    }
+
+    const memberEpochExpr = colByName.has('member_epoch') ? 'COALESCE(member_epoch, 0)' : '0';
+    const lastAbsorbedSeqExpr = colByName.has('last_absorbed_seq')
+      ? 'COALESCE(last_absorbed_seq, 0)'
+      : '0';
+
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      this.#db.exec(`
+        CREATE TABLE bot_sessions_v2 (
+          bot_id TEXT NOT NULL,
+          room_key TEXT NOT NULL,
+          context_generation TEXT NOT NULL,
+          member_epoch INTEGER NOT NULL DEFAULT 0,
+          framework_id TEXT NOT NULL,
+          native_session_id TEXT NOT NULL,
+          cwd TEXT NOT NULL,
+          last_model_id TEXT,
+          last_reasoning_effort TEXT,
+          last_absorbed_seq INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (bot_id, room_key, context_generation, member_epoch)
+        );
+
+        INSERT INTO bot_sessions_v2 (
+          bot_id, room_key, context_generation, member_epoch,
+          framework_id, native_session_id, cwd, last_model_id,
+          last_reasoning_effort, last_absorbed_seq, updated_at
+        )
+        SELECT
+          bot_id, room_key, context_generation, ${memberEpochExpr},
+          framework_id, native_session_id, cwd, last_model_id,
+          last_reasoning_effort, ${lastAbsorbedSeqExpr}, updated_at
+        FROM bot_sessions;
+
+        DROP TABLE bot_sessions;
+        ALTER TABLE bot_sessions_v2 RENAME TO bot_sessions;
+      `);
+      this.#db.exec('COMMIT');
+    } catch (error) {
+      this.#db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   close(): void {
@@ -266,43 +369,81 @@ export class HostStateStore {
     botId: string,
     roomKey: string,
     contextGeneration: string,
+    memberEpoch = 0,
   ): BotSessionRecord | null {
+    const epoch = normalizeNonNegativeInt(memberEpoch);
     const row = this.#db
       .prepare(
-        `SELECT bot_id, room_key, context_generation, framework_id, native_session_id,
-                cwd, last_model_id, last_reasoning_effort, updated_at
+        `SELECT bot_id, room_key, context_generation, member_epoch, framework_id, native_session_id,
+                cwd, last_model_id, last_reasoning_effort, last_absorbed_seq, updated_at
            FROM bot_sessions
-          WHERE bot_id = ? AND room_key = ? AND context_generation = ?`,
+          WHERE bot_id = ? AND room_key = ? AND context_generation = ? AND member_epoch = ?`,
       )
-      .get(botId, roomKey, String(contextGeneration)) as RawSessionRow | undefined;
+      .get(botId, roomKey, String(contextGeneration), epoch) as RawSessionRow | undefined;
     return row ? mapSession(row) : null;
   }
 
-  upsertSession(record: Omit<BotSessionRecord, 'updatedAt'> & { updatedAt?: string }): void {
+  upsertSession(record: UpsertBotSessionInput): void {
     const updatedAt = record.updatedAt ?? new Date().toISOString();
+    const memberEpoch = normalizeNonNegativeInt(record.memberEpoch);
+
+    if (record.lastAbsorbedSeq === undefined) {
+      this.#db
+        .prepare(
+          `INSERT INTO bot_sessions (
+             bot_id, room_key, context_generation, member_epoch, framework_id, native_session_id,
+             cwd, last_model_id, last_reasoning_effort, last_absorbed_seq, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+           ON CONFLICT(bot_id, room_key, context_generation, member_epoch) DO UPDATE SET
+             framework_id = excluded.framework_id,
+             native_session_id = excluded.native_session_id,
+             cwd = excluded.cwd,
+             last_model_id = excluded.last_model_id,
+             last_reasoning_effort = excluded.last_reasoning_effort,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          record.botId,
+          record.roomKey,
+          String(record.contextGeneration),
+          memberEpoch,
+          record.frameworkId,
+          record.nativeSessionId,
+          record.cwd,
+          record.lastModelId,
+          record.lastReasoningEffort,
+          updatedAt,
+        );
+      return;
+    }
+
+    const lastAbsorbedSeq = normalizeNonNegativeInt(record.lastAbsorbedSeq);
     this.#db
       .prepare(
         `INSERT INTO bot_sessions (
-           bot_id, room_key, context_generation, framework_id, native_session_id,
-           cwd, last_model_id, last_reasoning_effort, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(bot_id, room_key, context_generation) DO UPDATE SET
+           bot_id, room_key, context_generation, member_epoch, framework_id, native_session_id,
+           cwd, last_model_id, last_reasoning_effort, last_absorbed_seq, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(bot_id, room_key, context_generation, member_epoch) DO UPDATE SET
            framework_id = excluded.framework_id,
            native_session_id = excluded.native_session_id,
            cwd = excluded.cwd,
            last_model_id = excluded.last_model_id,
            last_reasoning_effort = excluded.last_reasoning_effort,
+           last_absorbed_seq = MAX(bot_sessions.last_absorbed_seq, excluded.last_absorbed_seq),
            updated_at = excluded.updated_at`,
       )
       .run(
         record.botId,
         record.roomKey,
         String(record.contextGeneration),
+        memberEpoch,
         record.frameworkId,
         record.nativeSessionId,
         record.cwd,
         record.lastModelId,
         record.lastReasoningEffort,
+        lastAbsorbedSeq,
         updatedAt,
       );
   }
@@ -528,11 +669,11 @@ export class HostStateStore {
     const offset = parseOffsetCursor(cursor);
     const rows = this.#db
       .prepare(
-        `SELECT bot_id, room_key, context_generation, framework_id, native_session_id,
-                cwd, last_model_id, last_reasoning_effort, updated_at
+        `SELECT bot_id, room_key, context_generation, member_epoch, framework_id, native_session_id,
+                cwd, last_model_id, last_reasoning_effort, last_absorbed_seq, updated_at
            FROM bot_sessions
           WHERE bot_id = ?
-          ORDER BY updated_at DESC, room_key ASC, context_generation DESC
+          ORDER BY updated_at DESC, room_key ASC, context_generation DESC, member_epoch DESC
           LIMIT ? OFFSET ?`,
       )
       .all(botId, pageSize + 1, offset) as unknown as RawSessionRow[];
@@ -540,7 +681,7 @@ export class HostStateStore {
     const hasMore = rows.length > pageSize;
     const slice = hasMore ? rows.slice(0, pageSize) : rows;
     return {
-      items: slice.map(mapSession),
+      items: slice.map(mapHistorySession),
       nextCursor: hasMore ? String(offset + pageSize) : null,
     };
   }
