@@ -1,9 +1,11 @@
-import type {
-  ContextAttachment,
-  ContextMessage,
-  DeliveryContextResponse,
-  RoomType,
-  SenderType,
+import {
+  MAX_MESSAGE_ATTACHMENTS,
+  type ContextAttachment,
+  type ContextMessage,
+  type DeliveryContextResponse,
+  type MixedAttachment,
+  type RoomType,
+  type SenderType,
 } from '../ports/host-server-port.js';
 
 export interface ContextClientOptions {
@@ -36,25 +38,23 @@ function parseSenderType(value: unknown): SenderType | null {
   return value === 'HUMAN' || value === 'BOT' ? value : null;
 }
 
-function parseContextAttachment(raw: unknown): ContextAttachment {
+export function parseContextAttachment(raw: unknown): ContextAttachment {
   if (!raw || typeof raw !== 'object') {
     throw new Error('Invalid delivery context attachment payload');
   }
   const obj = raw as Record<string, unknown>;
   const attachmentId = asNonEmptyString(obj.attachmentId);
   const contentType = asNonEmptyString(obj.contentType);
-  const sha256 = asNonEmptyString(obj.sha256);
-  const expiresAt = asNonEmptyString(obj.expiresAt);
   const byteSize =
     typeof obj.byteSize === 'number' && Number.isFinite(obj.byteSize) && obj.byteSize >= 0
       ? obj.byteSize
       : -1;
 
-  if (!attachmentId || !contentType || !sha256 || !expiresAt || byteSize < 0) {
+  if (!attachmentId || !contentType || byteSize < 0) {
     throw new Error('Invalid delivery context attachment fields');
   }
 
-  let fileName: string | null | undefined;
+  let fileName: string | null = null;
   if (obj.fileName === undefined || obj.fileName === null) {
     fileName = null;
   } else if (typeof obj.fileName === 'string') {
@@ -63,13 +63,37 @@ function parseContextAttachment(raw: unknown): ContextAttachment {
     throw new Error('Invalid delivery context attachment fileName');
   }
 
+  let expiresAt: string | undefined;
+  if (obj.expiresAt !== undefined && obj.expiresAt !== null) {
+    if (typeof obj.expiresAt !== 'string') {
+      throw new Error('Invalid delivery context attachment expiresAt');
+    }
+    if (obj.expiresAt.length > 0) {
+      expiresAt = obj.expiresAt;
+    }
+  }
+
+  // Legacy sha256 fields (if any) are intentionally ignored per #624.
   return {
     attachmentId,
     ...(fileName !== null ? { fileName } : {}),
     contentType,
     byteSize,
-    sha256,
-    expiresAt,
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+  };
+}
+
+function parseContextMixedAttachment(raw: unknown): MixedAttachment {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('Invalid delivery context mixed attachment entry');
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.kind !== 'IMAGE' && obj.kind !== 'FILE') {
+    throw new Error(`Invalid delivery context mixed attachment kind: ${String(obj.kind)}`);
+  }
+  return {
+    kind: obj.kind,
+    ...parseContextAttachment(obj),
   };
 }
 
@@ -137,6 +161,36 @@ function parseContextMessage(raw: unknown): ContextMessage {
       ...base,
       kind,
       body: parseContextAttachment(body),
+    };
+  }
+
+  if (kind === 'MIXED') {
+    let text: string | undefined;
+    if (body.text !== undefined && body.text !== null) {
+      if (typeof body.text !== 'string') {
+        throw new Error('Invalid MIXED text in delivery context message');
+      }
+      if (body.text.trim().length > 0) {
+        text = body.text;
+      }
+    }
+    if (
+      !Array.isArray(body.attachments) ||
+      body.attachments.length < 1 ||
+      body.attachments.length > MAX_MESSAGE_ATTACHMENTS
+    ) {
+      throw new Error(
+        `Invalid MIXED attachments in delivery context message (expected 1..${MAX_MESSAGE_ATTACHMENTS})`,
+      );
+    }
+    const attachments = body.attachments.map(parseContextMixedAttachment);
+    return {
+      ...base,
+      kind: 'MIXED',
+      body: {
+        ...(text !== undefined ? { text } : {}),
+        attachments,
+      },
     };
   }
 

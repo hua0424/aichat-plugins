@@ -78,8 +78,8 @@ export class InMemoryServerAdapter implements HostServerPort {
   readonly #httpResultScript: SubmitRunResultOutcome[] = [];
   /** Fake attachment bytes keyed by `${deliveryId}:${attachmentId}`. */
   readonly #attachments = new Map<string, Buffer>();
-  /** Scripted attachment download HTTP status failures keyed by `${deliveryId}:${attachmentId}`. */
-  readonly #attachmentErrors = new Map<string, number>();
+  /** Scripted attachment download failures (HTTP status or custom Error) keyed by `${deliveryId}:${attachmentId}`. */
+  readonly #attachmentErrors = new Map<string, number | Error>();
   /** Per-deliveryId scripted delivery context responses or errors. */
   readonly #contextResponses = new Map<string, DeliveryContextResponse | Error>();
   /** Optional custom context fetch handler. */
@@ -119,9 +119,9 @@ export class InMemoryServerAdapter implements HostServerPort {
     this.#attachments.set(`${deliveryId}:${attachmentId}`, bytes);
   }
 
-  setAttachmentError(deliveryId: string, attachmentId: string, status: number): void {
+  setAttachmentError(deliveryId: string, attachmentId: string, errorOrStatus: number | Error): void {
     this.#attachments.delete(`${deliveryId}:${attachmentId}`);
-    this.#attachmentErrors.set(`${deliveryId}:${attachmentId}`, status);
+    this.#attachmentErrors.set(`${deliveryId}:${attachmentId}`, errorOrStatus);
   }
 
   setDeliveryContext(deliveryId: string, response: DeliveryContextResponse | Error): void {
@@ -304,18 +304,21 @@ export class InMemoryServerAdapter implements HostServerPort {
   ): Promise<void> {
     this.attachmentDownloads.push({ deliveryId, attachmentId });
     const key = `${deliveryId}:${attachmentId}`;
-    const scriptedStatus = this.#attachmentErrors.get(key);
-    if (scriptedStatus !== undefined) {
-      if (scriptedStatus === 410) {
+    const scriptedError = this.#attachmentErrors.get(key);
+    if (scriptedError !== undefined) {
+      if (scriptedError instanceof Error) {
+        throw scriptedError;
+      }
+      if (scriptedError === 410) {
         throw new AttachmentDownloadError(410, 'ATTACHMENT_EXPIRED');
       }
-      if (scriptedStatus === 404) {
+      if (scriptedError === 404) {
         throw new AttachmentDownloadError(404, 'ATTACHMENT_NOT_FOUND');
       }
       throw new AttachmentDownloadError(
-        scriptedStatus,
+        scriptedError,
         'ATTACHMENT_DOWNLOAD_FAILED',
-        `Attachment download failed (HTTP ${scriptedStatus})`,
+        `Attachment download failed (HTTP ${scriptedError})`,
       );
     }
     const bytes = this.#attachments.get(key);

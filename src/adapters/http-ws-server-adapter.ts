@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { createWriteStream } from 'node:fs';
-import { Readable } from 'node:stream';
+import { createWriteStream, rmSync } from 'node:fs';
+import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
@@ -11,6 +11,7 @@ import {
 } from '../core/host-runtime.js';
 import {
   AttachmentDownloadError,
+  MAX_MESSAGE_ATTACHMENTS,
   RUN_PHASE_WHITELIST,
   type BotTrigger,
   type ConnectedInfo,
@@ -22,6 +23,7 @@ import {
   type HostCatalogReport,
   type HostModelsResult,
   type HostServerPort,
+  type MixedAttachment,
   type ModelsRequest,
   type RunCancel,
   type RunHeartbeat,
@@ -32,10 +34,14 @@ import {
   type SenderType,
   type SubmitRunResultCommand,
   type SubmitRunResultOutcome,
+  type TriggerAttachment,
   type TriggerScope,
   type Unsubscribe,
 } from '../ports/host-server-port.js';
 import { ContextClient } from './context-client.js';
+
+export const DEFAULT_ATTACHMENT_DOWNLOAD_TIMEOUT_MS = 60_000;
+export const DEFAULT_ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024; // 50 MiB (52,428,800 bytes)
 
 export interface HttpWsServerAdapterOptions {
   serverUrl: string;
@@ -44,6 +50,8 @@ export interface HttpWsServerAdapterOptions {
   ackTimeoutMs?: number;
   httpTimeoutMs?: number;
   wsHandshakeTimeoutMs?: number;
+  attachmentDownloadTimeoutMs?: number;
+  attachmentMaxBytes?: number;
   onLog?: (level: 'info' | 'warn' | 'error', message: string, detail?: unknown) => void;
 }
 
@@ -112,6 +120,50 @@ function parseNonNegativeInt(value: unknown, defaultValue: number): number | nul
 
 function parseSenderType(value: unknown): SenderType | undefined {
   return value === 'HUMAN' || value === 'BOT' ? value : undefined;
+}
+
+function parseTriggerAttachment(raw: unknown): TriggerAttachment | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const attachmentId = asNonEmptyString(obj.attachmentId);
+  const contentType = asNonEmptyString(obj.contentType);
+  const byteSize =
+    typeof obj.byteSize === 'number' && Number.isFinite(obj.byteSize) && obj.byteSize >= 1
+      ? obj.byteSize
+      : -1;
+  if (!attachmentId || !contentType || byteSize < 1) {
+    return null;
+  }
+  if (obj.fileName !== undefined && obj.fileName !== null && typeof obj.fileName !== 'string') {
+    return null;
+  }
+  if (obj.expiresAt !== undefined && obj.expiresAt !== null && typeof obj.expiresAt !== 'string') {
+    return null;
+  }
+  // Legacy sha256 fields (if present) are silently ignored per #624.
+  return {
+    attachmentId,
+    ...(typeof obj.fileName === 'string' ? { fileName: obj.fileName } : {}),
+    contentType,
+    byteSize,
+    ...(typeof obj.expiresAt === 'string' && obj.expiresAt.length > 0
+      ? { expiresAt: obj.expiresAt }
+      : {}),
+  };
+}
+
+function parseTriggerMixedAttachment(raw: unknown): MixedAttachment | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.kind !== 'IMAGE' && obj.kind !== 'FILE') {
+    return null;
+  }
+  const att = parseTriggerAttachment(obj);
+  if (!att) return null;
+  return {
+    kind: obj.kind,
+    ...att,
+  };
 }
 
 export function parseTrigger(payload: Record<string, unknown>): BotTrigger | null {
@@ -183,24 +235,40 @@ export function parseTrigger(payload: Record<string, unknown>): BotTrigger | nul
     if (typeof body.text !== 'string') return null;
     message = { ...baseMsg, kind: 'TEXT', body: { text: body.text } };
   } else if (kind === 'IMAGE' || kind === 'FILE') {
-    const attachmentId = asNonEmptyString(body.attachmentId);
-    const contentType = asNonEmptyString(body.contentType);
-    const sha256 = asNonEmptyString(body.sha256);
-    const expiresAt = asNonEmptyString(body.expiresAt);
-    const byteSize = typeof body.byteSize === 'number' ? body.byteSize : -1;
-    if (!attachmentId || !contentType || !sha256 || !expiresAt || byteSize < 1) {
-      return null;
-    }
+    const att = parseTriggerAttachment(body);
+    if (!att) return null;
     message = {
       ...baseMsg,
       kind,
+      body: att,
+    };
+  } else if (kind === 'MIXED') {
+    let text: string | undefined;
+    if (body.text !== undefined && body.text !== null) {
+      if (typeof body.text !== 'string') return null;
+      if (body.text.trim().length > 0) {
+        text = body.text;
+      }
+    }
+    if (
+      !Array.isArray(body.attachments) ||
+      body.attachments.length < 1 ||
+      body.attachments.length > MAX_MESSAGE_ATTACHMENTS
+    ) {
+      return null;
+    }
+    const attachments: MixedAttachment[] = [];
+    for (const rawAtt of body.attachments) {
+      const parsedAtt = parseTriggerMixedAttachment(rawAtt);
+      if (!parsedAtt) return null;
+      attachments.push(parsedAtt);
+    }
+    message = {
+      ...baseMsg,
+      kind: 'MIXED',
       body: {
-        attachmentId,
-        ...(typeof body.fileName === 'string' ? { fileName: body.fileName } : {}),
-        contentType,
-        byteSize,
-        sha256,
-        expiresAt,
+        ...(text !== undefined ? { text } : {}),
+        attachments,
       },
     };
   } else {
@@ -246,6 +314,8 @@ export class HttpWsServerAdapter implements HostServerPort {
   readonly #ackTimeoutMs: number;
   readonly #httpTimeoutMs: number;
   readonly #wsHandshakeTimeoutMs: number;
+  readonly #attachmentDownloadTimeoutMs: number;
+  readonly #attachmentMaxBytes: number;
   readonly #log: (level: 'info' | 'warn' | 'error', message: string, detail?: unknown) => void;
   readonly #contextClient: ContextClient;
 
@@ -278,6 +348,10 @@ export class HttpWsServerAdapter implements HostServerPort {
     this.#ackTimeoutMs = options.ackTimeoutMs ?? 4_000;
     this.#httpTimeoutMs = options.httpTimeoutMs ?? 15_000;
     this.#wsHandshakeTimeoutMs = options.wsHandshakeTimeoutMs ?? 5_000;
+    this.#attachmentDownloadTimeoutMs =
+      options.attachmentDownloadTimeoutMs ?? DEFAULT_ATTACHMENT_DOWNLOAD_TIMEOUT_MS;
+    this.#attachmentMaxBytes =
+      options.attachmentMaxBytes ?? DEFAULT_ATTACHMENT_MAX_BYTES;
     this.#log = options.onLog ?? (() => {});
     this.#contextClient = new ContextClient({
       serverUrl: this.#serverUrl,
@@ -928,64 +1002,180 @@ export class HttpWsServerAdapter implements HostServerPort {
     const url =
       `${this.#serverUrl}/api/v2/host/deliveries/${encodeURIComponent(deliveryId)}` +
       `/attachments/${encodeURIComponent(attachmentId)}/content`;
-    const response = await fetch(url, {
+    const downloadSignal = AbortSignal.any([
+      this.#shutdownController.signal,
+      AbortSignal.timeout(this.#attachmentDownloadTimeoutMs),
+    ]);
+
+    const firstResponse = await fetch(url, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${token}`,
       },
-      signal: AbortSignal.any([
-        this.#shutdownController.signal,
-        AbortSignal.timeout(60_000),
-      ]),
+      redirect: 'manual',
+      signal: downloadSignal,
     });
-    if (!response.ok || !response.body) {
-      if (response.status === 401) {
-        this.#accessToken = null;
+
+    if (firstResponse.status === 302) {
+      await firstResponse.body?.cancel().catch(() => {});
+      const rawLocation = firstResponse.headers.get('location')?.trim();
+      if (!rawLocation) {
+        throw new AttachmentDownloadError(
+          502,
+          'ATTACHMENT_DOWNLOAD_FAILED',
+          'Attachment redirect missing Location header',
+        );
       }
-      let serverCode: string | undefined;
-      let serverMessage: string | undefined;
+      let targetUrl: URL;
       try {
-        const bodyText = await response.text();
-        if (bodyText.trim().length > 0) {
-          const parsed = JSON.parse(bodyText) as {
-            error?: { code?: unknown; message?: unknown };
-          };
-          if (typeof parsed.error?.code === 'string' && parsed.error.code.length > 0) {
-            serverCode = parsed.error.code;
-          }
-          if (typeof parsed.error?.message === 'string' && parsed.error.message.length > 0) {
-            serverMessage = parsed.error.message;
-          }
-        }
+        targetUrl = new URL(rawLocation, url);
       } catch {
-        // Non-JSON error body; fall back to HTTP status classification below.
-      }
-      if (response.status === 410 || serverCode === 'ATTACHMENT_EXPIRED') {
         throw new AttachmentDownloadError(
-          410,
-          'ATTACHMENT_EXPIRED',
-          serverMessage ?? 'Attachment expired (HTTP 410, ATTACHMENT_EXPIRED)',
+          502,
+          'ATTACHMENT_DOWNLOAD_FAILED',
+          'Attachment redirect has invalid Location URL',
         );
       }
-      if (response.status === 404 || serverCode === 'ATTACHMENT_NOT_FOUND') {
+      if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
         throw new AttachmentDownloadError(
-          404,
-          'ATTACHMENT_NOT_FOUND',
-          serverMessage ?? 'Attachment not found (HTTP 404, ATTACHMENT_NOT_FOUND)',
+          502,
+          'ATTACHMENT_DOWNLOAD_FAILED',
+          `Attachment redirect has unsupported protocol: ${targetUrl.protocol}`,
         );
       }
+
+      // Second hop (OSS/MinIO Presigned GET): strictly single-hop with empty headers
+      // (no Authorization/Cookie/custom headers). NEVER clear #accessToken on OSS 401/403!
+      const secondResponse = await fetch(targetUrl.toString(), {
+        method: 'GET',
+        headers: {},
+        redirect: 'manual',
+        signal: downloadSignal,
+      });
+
+      if (secondResponse.status >= 300 && secondResponse.status < 400) {
+        await secondResponse.body?.cancel().catch(() => {});
+        throw new AttachmentDownloadError(
+          secondResponse.status,
+          'ATTACHMENT_DOWNLOAD_FAILED',
+          `Attachment redirect exceeded single-hop limit (HTTP ${secondResponse.status})`,
+        );
+      }
+      if (secondResponse.status !== 200 || !secondResponse.body) {
+        await secondResponse.body?.cancel().catch(() => {});
+        throw new AttachmentDownloadError(
+          secondResponse.status,
+          'ATTACHMENT_DOWNLOAD_FAILED',
+          `Attachment storage download failed (HTTP ${secondResponse.status})`,
+        );
+      }
+
+      await this.#writeResponseWithLimit(secondResponse, destPath, downloadSignal);
+      return;
+    }
+
+    if (firstResponse.status === 200 && firstResponse.body) {
+      await this.#writeResponseWithLimit(firstResponse, destPath, downloadSignal);
+      return;
+    }
+
+    // Only first-hop Host endpoint 401 invalidates the cached Host access token.
+    if (firstResponse.status === 401) {
+      this.#accessToken = null;
+    }
+    let serverCode: string | undefined;
+    let serverMessage: string | undefined;
+    try {
+      const bodyText = await firstResponse.text();
+      if (bodyText.trim().length > 0) {
+        const parsed = JSON.parse(bodyText) as {
+          error?: { code?: unknown; message?: unknown };
+        };
+        if (typeof parsed.error?.code === 'string' && parsed.error.code.length > 0) {
+          serverCode = parsed.error.code;
+        }
+        if (typeof parsed.error?.message === 'string' && parsed.error.message.length > 0) {
+          serverMessage = parsed.error.message;
+        }
+      }
+    } catch {
+      // Non-JSON error body; fall back to HTTP status classification below.
+    }
+    if (firstResponse.status === 410 || serverCode === 'ATTACHMENT_EXPIRED') {
       throw new AttachmentDownloadError(
-        response.status,
-        'ATTACHMENT_DOWNLOAD_FAILED',
-        serverMessage
-          ? `Attachment download failed (HTTP ${response.status}): ${serverMessage}`
-          : `Attachment download failed (HTTP ${response.status})`,
+        410,
+        'ATTACHMENT_EXPIRED',
+        serverMessage ?? 'Attachment expired (HTTP 410, ATTACHMENT_EXPIRED)',
       );
     }
-    await pipeline(
-      Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]),
-      createWriteStream(destPath),
+    if (firstResponse.status === 404 || serverCode === 'ATTACHMENT_NOT_FOUND') {
+      throw new AttachmentDownloadError(
+        404,
+        'ATTACHMENT_NOT_FOUND',
+        serverMessage ?? 'Attachment not found (HTTP 404, ATTACHMENT_NOT_FOUND)',
+      );
+    }
+    throw new AttachmentDownloadError(
+      firstResponse.status,
+      'ATTACHMENT_DOWNLOAD_FAILED',
+      serverMessage
+        ? `Attachment download failed (HTTP ${firstResponse.status}): ${serverMessage}`
+        : `Attachment download failed (HTTP ${firstResponse.status})`,
     );
+  }
+
+  async #writeResponseWithLimit(
+    response: Response,
+    destPath: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const maxBytes = this.#attachmentMaxBytes;
+    const contentLengthHeader = response.headers.get('content-length')?.trim();
+    if (contentLengthHeader && /^\d+$/.test(contentLengthHeader)) {
+      const declaredBytes = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+        await response.body?.cancel().catch(() => {});
+        throw new AttachmentDownloadError(
+          413,
+          'ATTACHMENT_DOWNLOAD_FAILED',
+          `Attachment exceeds maximum allowed size of ${maxBytes} bytes (Content-Length: ${declaredBytes})`,
+        );
+      }
+    }
+
+    if (!response.body) {
+      throw new AttachmentDownloadError(
+        502,
+        'ATTACHMENT_DOWNLOAD_FAILED',
+        'Attachment download response missing body',
+      );
+    }
+
+    let totalBytes = 0;
+    const byteGuard = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        totalBytes += chunk.byteLength;
+        if (totalBytes > maxBytes) {
+          callback(
+            new AttachmentDownloadError(
+              413,
+              'ATTACHMENT_DOWNLOAD_FAILED',
+              `Attachment exceeds maximum allowed size of ${maxBytes} bytes`,
+            ),
+          );
+          return;
+        }
+        callback(null, chunk);
+      },
+    });
+
+    const source = Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]);
+    try {
+      await pipeline(source, byteGuard, createWriteStream(destPath), { signal });
+    } catch (error) {
+      rmSync(destPath, { force: true });
+      throw error;
+    }
   }
 
   onConnected(handler: (info: ConnectedInfo) => void): Unsubscribe {

@@ -180,7 +180,6 @@ test('#617 Test 1: QUEUED run cancelled before FIFO head short-circuits without 
             fileName: 'shot.png',
             contentType: 'image/png',
             byteSize: 9,
-            sha256: 'a'.repeat(64),
             expiresAt: new Date(Date.now() + 60_000).toISOString(),
           },
           mentions: [],
