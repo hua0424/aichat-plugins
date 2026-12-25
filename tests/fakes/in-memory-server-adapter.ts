@@ -12,6 +12,7 @@ import {
   type HostModelsResult,
   type HostServerPort,
   type ModelsRequest,
+  type RunCancel,
   type RunHeartbeat,
   type RunProgress,
   type RunQueryRequest,
@@ -93,6 +94,7 @@ export class InMemoryServerAdapter implements HostServerPort {
   readonly #scanListeners = new Set<(req: ScanRequest) => void>();
   readonly #modelsListeners = new Set<(req: ModelsRequest) => void>();
   readonly #runQueryListeners = new Set<(req: RunQueryRequest) => void>();
+  readonly #runCancelListeners = new Set<(cancel: RunCancel) => void>();
   readonly #historyQueryListeners = new Set<(req: HistoryQueryRequest) => void>();
   readonly #fatalListeners = new Set<(info: FatalDisconnectInfo) => void>();
 
@@ -185,6 +187,12 @@ export class InMemoryServerAdapter implements HostServerPort {
   emitRunQuery(requestId: string, runId: string, botId: string): void {
     for (const listener of this.#runQueryListeners) {
       listener({ requestId, runId, botId });
+    }
+  }
+
+  emitRunCancel(cancel: RunCancel): void {
+    for (const listener of this.#runCancelListeners) {
+      listener(cancel);
     }
   }
 
@@ -344,6 +352,11 @@ export class InMemoryServerAdapter implements HostServerPort {
   onRunQuery(handler: (req: RunQueryRequest) => void): Unsubscribe {
     this.#runQueryListeners.add(handler);
     return () => this.#runQueryListeners.delete(handler);
+  }
+
+  onRunCancel(handler: (cancel: RunCancel) => void): Unsubscribe {
+    this.#runCancelListeners.add(handler);
+    return () => this.#runCancelListeners.delete(handler);
   }
 
   onHistoryQuery(handler: (req: HistoryQueryRequest) => void): Unsubscribe {

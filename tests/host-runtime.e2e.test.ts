@@ -673,7 +673,6 @@ test('Fix #1: FAILED fields truncate by Unicode code points and normalize blank 
     const customRuntime = {
       scanHost: () => runtime.scanHost(),
       listModels: (fw: string) => runtime.listModels(fw),
-      abortRun: (id: string) => runtime.abortRun(id),
       dispose: () => runtime.dispose(),
       executeTurn: async () =>
         mode === 'long'

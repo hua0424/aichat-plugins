@@ -333,16 +333,18 @@ test('#615 Test 3: Watermark advances only on COMPLETED/NO_REPLY, never on failu
     const runtime = {
       scanHost: () => oar.scanHost(),
       listModels: (fw: string) => oar.listModels(fw),
-      abortRun: (id: string) => oar.abortRun(id),
       dispose: () => oar.dispose(),
-      executeTurn: async (cmd: Parameters<OarRuntimeAdapter['executeTurn']>[0]) => {
+      executeTurn: async (
+        cmd: Parameters<OarRuntimeAdapter['executeTurn']>[0],
+        options?: Parameters<OarRuntimeAdapter['executeTurn']>[1],
+      ) => {
         if (returnNoReplyOnTurn3) {
           returnNoReplyOnTurn3 = false;
-          const res = await oar.executeTurn(cmd);
+          const res = await oar.executeTurn(cmd, options);
           if (res.nativeSessionId) observedNativeSessionIds.push(res.nativeSessionId);
           return { status: 'NO_REPLY' as const, nativeSessionId: res.nativeSessionId };
         }
-        const res = await oar.executeTurn(cmd);
+        const res = await oar.executeTurn(cmd, options);
         if (res.nativeSessionId) observedNativeSessionIds.push(res.nativeSessionId);
         return res;
       },

@@ -11,6 +11,7 @@ import {
 } from '../core/host-runtime.js';
 import {
   AttachmentDownloadError,
+  RUN_PHASE_WHITELIST,
   type BotTrigger,
   type ConnectedInfo,
   type DeliveryContextResponse,
@@ -22,6 +23,7 @@ import {
   type HostModelsResult,
   type HostServerPort,
   type ModelsRequest,
+  type RunCancel,
   type RunHeartbeat,
   type RunProgress,
   type RunQueryRequest,
@@ -265,6 +267,7 @@ export class HttpWsServerAdapter implements HostServerPort {
   readonly #scanListeners = new Set<(req: ScanRequest) => void>();
   readonly #modelsListeners = new Set<(req: ModelsRequest) => void>();
   readonly #runQueryListeners = new Set<(req: RunQueryRequest) => void>();
+  readonly #runCancelListeners = new Set<(cancel: RunCancel) => void>();
   readonly #historyQueryListeners = new Set<(req: HistoryQueryRequest) => void>();
   readonly #fatalListeners = new Set<(info: FatalDisconnectInfo) => void>();
 
@@ -679,6 +682,17 @@ export class HttpWsServerAdapter implements HostServerPort {
       return;
     }
 
+    if (type === 'run.cancel') {
+      const deliveryId = asNonEmptyString(payload.deliveryId);
+      if (!deliveryId) return;
+      const runId = asNonEmptyString(payload.runId);
+      const cancel: RunCancel = runId ? { deliveryId, runId } : { deliveryId };
+      for (const listener of this.#runCancelListeners) {
+        listener(cancel);
+      }
+      return;
+    }
+
     if (type === 'run.query' && requestId) {
       const runId = asNonEmptyString(payload.runId);
       const botId = asNonEmptyString(payload.botId);
@@ -788,10 +802,19 @@ export class HttpWsServerAdapter implements HostServerPort {
   }
 
   async sendProgress(progress: RunProgress): Promise<void> {
+    const text = truncateProgressTextUtf8(progress.text);
+    const phase =
+      progress.phase !== undefined && RUN_PHASE_WHITELIST.has(progress.phase)
+        ? progress.phase
+        : undefined;
+    if (text.length === 0 && phase === undefined) {
+      return;
+    }
     this.#sendWs('run.progress', {
       runId: progress.runId,
       chunkSeq: progress.chunkSeq,
-      text: truncateProgressTextUtf8(progress.text),
+      text,
+      ...(phase !== undefined ? { phase } : {}),
     });
   }
 
@@ -988,6 +1011,11 @@ export class HttpWsServerAdapter implements HostServerPort {
   onRunQuery(handler: (req: RunQueryRequest) => void): Unsubscribe {
     this.#runQueryListeners.add(handler);
     return () => this.#runQueryListeners.delete(handler);
+  }
+
+  onRunCancel(handler: (cancel: RunCancel) => void): Unsubscribe {
+    this.#runCancelListeners.add(handler);
+    return () => this.#runCancelListeners.delete(handler);
   }
 
   onHistoryQuery(handler: (req: HistoryQueryRequest) => void): Unsubscribe {

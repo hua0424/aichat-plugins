@@ -360,7 +360,8 @@ test('#607 Test 2: Throttling merges high-frequency text_delta, increments chunk
       assert.equal(terminal.result.body.text, second.text);
     }
 
-    // 2. Silent run (no text_delta) -> MUST NOT emit any empty run.progress frame
+    // 2. Thinking-only run (no text_delta) -> emits exactly 1 phase-only run.progress frame
+    //    (text: '', phase: 'thinking') with zero reasoning leak and zero duplicate ticks.
     server.emitTrigger(
       makeTrigger({
         deliveryId: 'del_silent_1',
@@ -370,11 +371,11 @@ test('#607 Test 2: Throttling merges high-frequency text_delta, increments chunk
     );
     await host.waitForIdle();
     const silentRunId = store.getDelivery('del_silent_1')!.runId!;
-    assert.equal(
-      server.progressFrames.filter((p) => p.runId === silentRunId).length,
-      0,
-      'Empty cumulative text must never emit run.progress',
-    );
+    const silentFrames = server.progressFrames.filter((p) => p.runId === silentRunId);
+    assert.equal(silentFrames.length, 1);
+    assert.equal(silentFrames[0].chunkSeq, 1);
+    assert.equal(silentFrames[0].text, '');
+    assert.equal(silentFrames[0].phase, 'thinking');
 
     await host.stop();
     store.close();
@@ -650,7 +651,7 @@ test('#607 Test 4: Send error never blocks terminal HTTP or touches outbox; fina
       'No late progress frames may fire after failed turn finally',
     );
 
-    // Case C: Active run aborted via abortRun -> observer unsubscribed & timer cleared in finally
+    // Case C: Active run cancelled via run.cancel -> observer unsubscribed & timer cleared in finally
     server.emitTrigger(
       makeTrigger({
         deliveryId: 'del_abort_clean',
@@ -661,7 +662,7 @@ test('#607 Test 4: Send error never blocks terminal HTTP or touches outbox; fina
     await abortTurnStarted;
     await waitForCondition(() => server.progressFrames.length > framesRightAfterB);
     const abortRunId = store.getDelivery('del_abort_clean')!.runId!;
-    await adapter.abortRun(abortRunId);
+    server.emitRunCancel({ deliveryId: 'del_abort_clean', runId: abortRunId });
     await host.waitForIdle();
 
     assert.equal(unsubscribeCount, 3, 'Observer must be unsubscribed after aborted turn');

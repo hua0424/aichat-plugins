@@ -554,12 +554,17 @@ export class HostStateStore {
       .run(runId);
   }
 
-  recordTerminalResult(runId: string, payload: RunResultPayload): void {
+  recordTerminalResult(
+    runId: string,
+    payload: RunResultPayload,
+    options?: { outboxPending?: boolean },
+  ): void {
     const finishedAt = new Date().toISOString();
     const resultText = payload.state === 'COMPLETED' ? payload.result.body.text : null;
     const failureCode = payload.state === 'FAILED' ? sanitizeFailureCode(payload.failureCode) : null;
     const failureSummary =
       payload.state === 'FAILED' ? sanitizeFailureSummary(payload.failureSummary) : null;
+    const outboxPending = options?.outboxPending === false ? 0 : 1;
 
     this.#db.exec('BEGIN IMMEDIATE');
     try {
@@ -571,7 +576,7 @@ export class HostStateStore {
                   result_text = ?,
                   failure_code = ?,
                   failure_summary = ?,
-                  outbox_pending = 1,
+                  outbox_pending = ?,
                   retry_count = 0,
                   next_retry_at = NULL,
                   finished_at = ?
@@ -583,6 +588,7 @@ export class HostStateStore {
           resultText,
           failureCode,
           failureSummary,
+          outboxPending,
           finishedAt,
           runId,
         );

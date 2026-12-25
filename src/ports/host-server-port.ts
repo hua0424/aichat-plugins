@@ -170,10 +170,37 @@ export interface RunHeartbeat {
   summary?: string;
 }
 
+export const RUN_PHASES = [
+  'waiting_model',
+  'thinking',
+  'responding',
+  'compacting',
+  'run_command',
+  'read_file',
+  'edit_file',
+  'search',
+  'web',
+  'fetch',
+  'subagent',
+  'mcp',
+  'wait',
+  'other',
+] as const;
+
+export type RunPhase = (typeof RUN_PHASES)[number];
+
+export const RUN_PHASE_WHITELIST: ReadonlySet<string> = new Set<string>(RUN_PHASES);
+
 export interface RunProgress {
   runId: string;
   chunkSeq: number;
   text: string;
+  phase?: RunPhase;
+}
+
+export interface RunCancel {
+  deliveryId: string;
+  runId?: string;
 }
 
 export type RunResultPayload =
@@ -353,6 +380,7 @@ export interface HostServerPort {
   onScanRequest(handler: (req: ScanRequest) => void): Unsubscribe;
   onModelsRequest(handler: (req: ModelsRequest) => void): Unsubscribe;
   onRunQuery(handler: (req: RunQueryRequest) => void): Unsubscribe;
+  onRunCancel(handler: (cancel: RunCancel) => void): Unsubscribe;
   onHistoryQuery(handler: (req: HistoryQueryRequest) => void): Unsubscribe;
   onFatalDisconnect?(handler: (info: FatalDisconnectInfo) => void): Unsubscribe;
 }

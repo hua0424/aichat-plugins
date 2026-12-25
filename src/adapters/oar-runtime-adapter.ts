@@ -7,6 +7,7 @@ import {
   RuntimeFailureError,
   SessionNotFoundError,
   UnsupportedOptionError,
+  classifyTool,
   createRuntimeRegistry,
   defaultRuntimes,
   installedSessionCapabilities,
@@ -23,13 +24,16 @@ import {
   type Session,
   type SessionOptions,
 } from '@botiverse/oar';
-import type {
-  FrameworkAuthStatus,
-  HostCatalogFramework,
-  HostModelsResult,
+import {
+  RUN_PHASE_WHITELIST,
+  type FrameworkAuthStatus,
+  type HostCatalogFramework,
+  type HostModelsResult,
+  type RunPhase,
 } from '../ports/host-server-port.js';
 import type {
   ExecuteTurnCommand,
+  ExecuteTurnOptions,
   HostScanCatalog,
   RuntimeEnginePort,
   TurnExecutionResult,
@@ -56,11 +60,6 @@ interface CachedSession {
   reasoningEffort: string | null;
   persona: string | null;
   session: Session;
-}
-
-interface ActiveRunHandle {
-  session: Session;
-  controller: AbortController;
 }
 
 function isOarRuntime(value: unknown): value is Runtime {
@@ -169,6 +168,52 @@ function mapFailureClass(failure: string | undefined): string {
 }
 
 /**
+ * Resolve a coarse-grained, sanitized execution phase from OAR's O(1) `session.status().value`.
+ * Security boundary: when classifying a tool call, MUST NEVER pass the 3rd `inputJson` argument
+ * to `classifyTool()` so host file paths, command arguments, tool inputs/outputs, and reasoning
+ * text are never inspected or leaked.
+ */
+export function resolvePhase(
+  session: Pick<Session, 'status'>,
+  runtimeId: string,
+  classify: (runtimeId: string, tool: string) => { kind: string } = classifyTool,
+): RunPhase | undefined {
+  const status = session.status().value;
+  if (status.kind !== 'running') {
+    return undefined;
+  }
+  if (typeof status.phase === 'string') {
+    return RUN_PHASE_WHITELIST.has(status.phase) ? (status.phase as RunPhase) : undefined;
+  }
+  if (status.phase && typeof status.phase === 'object' && typeof status.phase.tool === 'string') {
+    const kind = classify(runtimeId, status.phase.tool).kind;
+    return RUN_PHASE_WHITELIST.has(kind) ? (kind as RunPhase) : undefined;
+  }
+  return undefined;
+}
+
+function hasSessionExitedOrReleased(
+  session: Pick<Session, 'id' | 'records'>,
+  startSeq: number,
+): boolean {
+  const records = session.records();
+  for (let i = records.length - 1; i >= 0; i -= 1) {
+    const rec = records[i];
+    if (rec.seq <= startSeq) {
+      break;
+    }
+    if (
+      rec.sessionId === session.id &&
+      rec.kind === 'response' &&
+      (rec.body.kind === 'exited' || rec.body.kind === 'released')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Subscribe to root-agent `text_delta` events strictly after the session's current record cursor.
  * Filters out historical records (`seq <= startSeq`), foreign child sessions (`sessionId !== session.id`),
  * and sub-agent output (`agentPath.length > 0`).
@@ -214,7 +259,6 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
 
   readonly #installations = new Map<string, AvailableInstallation>();
   readonly #sessions = new Map<string, CachedSession>();
-  readonly #activeRuns = new Map<string, ActiveRunHandle>();
 
   constructor(options: OarRuntimeAdapterOptions = {}) {
     this.#extraSpecifiers = options.extraRuntimes ?? [];
@@ -417,7 +461,17 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
     }
   }
 
-  async executeTurn(cmd: ExecuteTurnCommand): Promise<TurnExecutionResult> {
+  async executeTurn(
+    cmd: ExecuteTurnCommand,
+    options?: ExecuteTurnOptions,
+  ): Promise<TurnExecutionResult> {
+    if (options?.signal?.aborted) {
+      return {
+        status: 'CANCELLED',
+        ...(cmd.nativeSessionId ? { nativeSessionId: cmd.nativeSessionId } : {}),
+      };
+    }
+
     const registry = await this.#getRegistry();
     const runtime = registry.get(cmd.frameworkId);
     if (!runtime) {
@@ -546,8 +600,16 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
       });
     }
 
-    const controller = new AbortController();
-    this.#activeRuns.set(cmd.runId, { session, controller });
+    if (options?.signal?.aborted) {
+      return {
+        status: 'CANCELLED',
+        nativeSessionId: session.id,
+      };
+    }
+
+    const startSeq = session.records().at(-1)?.seq ?? -1;
+    options?.onPhaseSampler?.(() => resolvePhase(session, cmd.frameworkId));
+
     let unsubscribeEvents: (() => void) | null = null;
     try {
       if (cmd.onTextDelta) {
@@ -568,7 +630,7 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
       }
 
       const run = await promptAndWait(session, cmd.prompt, {
-        signal: controller.signal,
+        ...(options?.signal ? { signal: options.signal } : {}),
         ...(images.length > 0 ? { images } : {}),
       });
 
@@ -581,12 +643,16 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
           };
         }
         if (run.outcome.kind === 'aborted') {
+          if (hasSessionExitedOrReleased(session, startSeq)) {
+            await this.#evictCachedSession(cacheKey, session);
+          }
           return {
             status: 'CANCELLED',
             nativeSessionId: session.id,
           };
         }
         if (
+          hasSessionExitedOrReleased(session, startSeq) ||
           isDeadSessionIndicator(run.outcome.failure) ||
           isDeadSessionIndicator(run.outcome.reason)
         ) {
@@ -601,6 +667,9 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
       }
 
       if (run.kind === 'interrupted') {
+        if (hasSessionExitedOrReleased(session, startSeq)) {
+          await this.#evictCachedSession(cacheKey, session);
+        }
         return {
           status: 'CANCELLED',
           nativeSessionId: session.id,
@@ -609,6 +678,7 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
 
       if (run.kind === 'rejected') {
         if (
+          hasSessionExitedOrReleased(session, startSeq) ||
           isDeadSessionIndicator(run.code) ||
           isDeadSessionIndicator(run.reason)
         ) {
@@ -630,12 +700,19 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (
+        hasSessionExitedOrReleased(session, startSeq) ||
         error instanceof SessionNotFoundError ||
         (error instanceof RuntimeFailureError && isDeadSessionIndicator(error.failure)) ||
         isDeadSessionIndicator((error as { code?: string })?.code) ||
         isDeadSessionIndicator(message)
       ) {
         await this.#evictCachedSession(cacheKey, session);
+      }
+      if (options?.signal?.aborted) {
+        return {
+          status: 'CANCELLED',
+          nativeSessionId: session.id,
+        };
       }
       if (error instanceof UnsupportedOptionError || error instanceof ModelConfirmationError) {
         return {
@@ -659,7 +736,6 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
           // Ignore observer unsubscribe errors.
         }
       }
-      this.#activeRuns.delete(cmd.runId);
     }
   }
 
@@ -731,23 +807,7 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
     };
   }
 
-  async abortRun(runId: string): Promise<void> {
-    const active = this.#activeRuns.get(runId);
-    if (!active) {
-      return;
-    }
-    active.controller.abort();
-    await active.session.abort().catch(() => {});
-  }
-
   async dispose(): Promise<void> {
-    const aborts = [...this.#activeRuns.values()].map(async (active) => {
-      active.controller.abort();
-      await active.session.abort().catch(() => {});
-    });
-    await Promise.allSettled(aborts);
-    this.#activeRuns.clear();
-
     const sessions = [...this.#sessions.values()];
     this.#sessions.clear();
     await Promise.allSettled(sessions.map((entry) => entry.session.dispose()));

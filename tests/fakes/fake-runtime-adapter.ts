@@ -5,7 +5,10 @@ import {
   type Session,
 } from '@botiverse/oar';
 import { scriptedRuntime, type ScriptedTurn } from '@botiverse/oar/testing';
-import { subscribeRootTextDeltas } from '../../src/adapters/oar-runtime-adapter.js';
+import {
+  resolvePhase,
+  subscribeRootTextDeltas,
+} from '../../src/adapters/oar-runtime-adapter.js';
 import type {
   HostCatalogFramework,
   HostModelsResult,
@@ -13,6 +16,7 @@ import type {
 } from '../../src/ports/host-server-port.js';
 import type {
   ExecuteTurnCommand,
+  ExecuteTurnOptions,
   HostScanCatalog,
   RuntimeEnginePort,
   TurnExecutionResult,
@@ -65,7 +69,6 @@ export class FakeRuntimeAdapter implements RuntimeEnginePort {
 
   readonly calls: FakeTurnCall[] = [];
   readonly #sessions = new Map<string, LiveFakeSession>();
-  readonly #activeRuns = new Map<string, { session: Session; controller: AbortController }>();
   #activeCmdBySessionId = new Map<
     string,
     { cmd: ExecuteTurnCommand; reusedSession: boolean }
@@ -187,7 +190,17 @@ export class FakeRuntimeAdapter implements RuntimeEnginePort {
     };
   }
 
-  async executeTurn(cmd: ExecuteTurnCommand): Promise<TurnExecutionResult> {
+  async executeTurn(
+    cmd: ExecuteTurnCommand,
+    options?: ExecuteTurnOptions,
+  ): Promise<TurnExecutionResult> {
+    if (options?.signal?.aborted) {
+      return {
+        status: 'CANCELLED',
+        ...(cmd.nativeSessionId ? { nativeSessionId: cmd.nativeSessionId } : {}),
+      };
+    }
+
     const fw = this.#frameworks.find((f) => f.id === cmd.frameworkId);
     if (!fw || !fw.installed) {
       return {
@@ -300,14 +313,15 @@ export class FakeRuntimeAdapter implements RuntimeEnginePort {
     });
 
     this.#activeCmdBySessionId.set(nativeSessionId, { cmd, reusedSession });
-    const controller = new AbortController();
-    this.#activeRuns.set(cmd.runId, { session, controller });
+    options?.onPhaseSampler?.(() => resolvePhase(session, cmd.frameworkId));
     let unsubscribeEvents: (() => void) | null = null;
     try {
       if (cmd.onTextDelta) {
         unsubscribeEvents = subscribeRootTextDeltas(session, cmd.onTextDelta);
       }
-      const run = await promptAndWait(session, cmd.prompt, { signal: controller.signal });
+      const run = await promptAndWait(session, cmd.prompt, {
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
       if (run.kind === 'ended' && run.outcome.kind === 'completed') {
         return {
           status: 'COMPLETED',
@@ -343,7 +357,6 @@ export class FakeRuntimeAdapter implements RuntimeEnginePort {
           // ignore
         }
       }
-      this.#activeRuns.delete(cmd.runId);
       this.#activeCmdBySessionId.delete(nativeSessionId);
     }
   }
@@ -371,15 +384,6 @@ export class FakeRuntimeAdapter implements RuntimeEnginePort {
       },
     });
     return rt.session(BUNDLED, { cwd, resume: assignedId });
-  }
-
-  async abortRun(runId: string): Promise<void> {
-    const active = this.#activeRuns.get(runId);
-    if (!active) {
-      return;
-    }
-    active.controller.abort();
-    await active.session.abort().catch(() => {});
   }
 
   async dispose(): Promise<void> {
