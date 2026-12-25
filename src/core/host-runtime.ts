@@ -1,25 +1,28 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
-import type {
-  BotTrigger,
-  ConnectedInfo,
-  DeliveryReceipt,
-  HostCatalogReport,
-  HostServerPort,
-  HistoryQueryRequest,
-  ModelsRequest,
-  RunQueryRequest,
-  RunResultPayload,
-  RunSnapshot,
-  ScanRequest,
-  Unsubscribe,
+import {
+  isAttachmentUnavailableError,
+  type BotTrigger,
+  type ConnectedInfo,
+  type DeliveryReceipt,
+  type HostCatalogReport,
+  type HostServerPort,
+  type HistoryQueryRequest,
+  type ModelsRequest,
+  type RunQueryRequest,
+  type RunResultPayload,
+  type RunSnapshot,
+  type ScanRequest,
+  type Unsubscribe,
 } from '../ports/host-server-port.js';
-import type {
-  RuntimeEnginePort,
-  TurnAttachmentInput,
-} from '../ports/runtime-engine-port.js';
+import type { RuntimeEnginePort } from '../ports/runtime-engine-port.js';
 import { HostStateStore, type DeliveryRunRecord } from './host-state-store.js';
+import {
+  renderPromptContext,
+  type DownloadedTriggerAttachment,
+  type ResolvedQuotedAttachment,
+} from './prompt-context-renderer.js';
 import { ensureWorkspaceDirectory, resolveWorkspace } from './workspace-resolver.js';
 
 export const DEFAULT_MAX_TEXT_BYTES = 262_144;
@@ -146,14 +149,14 @@ function extractPromptText(trigger: BotTrigger): string {
   return `[${trigger.message.kind}] ${label}`;
 }
 
-function attachmentExtension(contentType: string, fileName?: string): string {
+function attachmentExtension(contentType: string, fileName?: string | null): string {
   if (fileName) {
     const ext = extname(fileName);
     if (ext && /^[A-Za-z0-9.]{1,12}$/.test(ext)) {
       return ext;
     }
   }
-  switch (contentType) {
+  switch (contentType.toLowerCase()) {
     case 'image/png':
       return '.png';
     case 'image/jpeg':
@@ -162,9 +165,49 @@ function attachmentExtension(contentType: string, fileName?: string): string {
       return '.gif';
     case 'image/webp':
       return '.webp';
+    case 'application/pdf':
+      return '.pdf';
+    case 'text/plain':
+      return '.txt';
+    case 'application/json':
+      return '.json';
     default:
       return '.bin';
   }
+}
+
+function safeAttachmentFileName(
+  prefix: 'quoted' | 'current',
+  attachmentId: string,
+  contentType: string,
+  fileName?: string | null,
+): string {
+  const safeId = attachmentId.replace(/[^A-Za-z0-9_-]/g, '_') || 'att';
+  const ext = attachmentExtension(contentType, fileName);
+  return `${prefix}-${safeId}${ext}`;
+}
+
+function parseSeqNumber(seq: string): number {
+  if (/^\d+$/.test(seq)) {
+    const parsed = Number.parseInt(seq, 10);
+    if (Number.isSafeInteger(parsed) && parsed >= 0) {
+      return parsed;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Resolve local SQLite `bot_sessions.member_epoch` per #615 locked contract:
+ * - Direct rooms normalize to `0` to seamlessly continue legacy pre-#615 sessions.
+ * - Group rooms use `trigger.targetMemberEpoch` (non-negative integer, defaulting to `0`).
+ */
+function resolveSessionMemberEpoch(trigger: BotTrigger): number {
+  if (trigger.scope.kind === 'direct') {
+    return 0;
+  }
+  const epoch = trigger.targetMemberEpoch;
+  return typeof epoch === 'number' && Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : 0;
 }
 
 function payloadFromRecord(record: DeliveryRunRecord): RunResultPayload | null {
@@ -536,26 +579,105 @@ export class HostRuntime {
 
       ensureWorkspaceDirectory(cwd);
       const contextGeneration = String(trigger.contextGeneration);
-      const existingSession = this.#store.getSession(trigger.botId, roomKey, contextGeneration);
+      const memberEpoch = resolveSessionMemberEpoch(trigger);
+      const existingSession = this.#store.getSession(
+        trigger.botId,
+        roomKey,
+        contextGeneration,
+        memberEpoch,
+      );
 
-      // Prepare optional attachment input.
-      const attachments: TurnAttachmentInput[] = [];
-      let prompt = '';
-      if (trigger.message.kind === 'TEXT') {
-        prompt = trigger.message.body.text;
-      } else {
-        attachmentTempDir = mkdtempSync(join(tmpdir(), 'aichat-input-'));
-        const meta = trigger.message.body;
-        const ext = attachmentExtension(meta.contentType, meta.fileName);
-        const destPath = join(attachmentTempDir, `${meta.attachmentId}${ext}`);
-        await this.#server.downloadAttachment(trigger.deliveryId, meta.attachmentId, destPath);
-        attachments.push({
-          path: destPath,
-          contentType: meta.contentType,
-          fileName: meta.fileName,
-        });
-        prompt = `用户发送了一个${trigger.message.kind === 'IMAGE' ? '图片' : '文件'}附件：${destPath}`;
+      // Warm resumable session passes last_absorbed_seq; cold session passes 0.
+      const afterSeq = existingSession ? existingSession.lastAbsorbedSeq : 0;
+
+      // Single-shot context fetch at FIFO head; failures MUST fail this run (no silent degradation).
+      const deliveryContext = await this.#server.fetchDeliveryContext(
+        trigger.deliveryId,
+        afterSeq,
+      );
+
+      const ensureTempDir = (): string => {
+        if (!attachmentTempDir) {
+          attachmentTempDir = mkdtempSync(join(tmpdir(), 'aichat-input-'));
+        }
+        return attachmentTempDir;
+      };
+
+      // Pre-download optional quoted attachment first (410/404 degrades to text notice).
+      let quotedAttachment: ResolvedQuotedAttachment | null = null;
+      if (
+        deliveryContext.quotedMessage &&
+        (deliveryContext.quotedMessage.kind === 'IMAGE' ||
+          deliveryContext.quotedMessage.kind === 'FILE')
+      ) {
+        const quotedMeta = deliveryContext.quotedMessage.body;
+        const destPath = join(
+          ensureTempDir(),
+          safeAttachmentFileName(
+            'quoted',
+            quotedMeta.attachmentId,
+            quotedMeta.contentType,
+            quotedMeta.fileName,
+          ),
+        );
+        try {
+          await this.#server.downloadAttachment(
+            trigger.deliveryId,
+            quotedMeta.attachmentId,
+            destPath,
+          );
+          quotedAttachment = {
+            status: 'downloaded',
+            kind: deliveryContext.quotedMessage.kind,
+            path: destPath,
+            attachment: quotedMeta,
+          };
+        } catch (error) {
+          if (isAttachmentUnavailableError(error)) {
+            quotedAttachment = {
+              status: 'unavailable',
+              kind: deliveryContext.quotedMessage.kind,
+              attachment: quotedMeta,
+            };
+          } else {
+            throw error;
+          }
+        }
       }
+
+      // Pre-download optional current trigger attachment (ANY failure fails this run).
+      let currentAttachment: DownloadedTriggerAttachment | null = null;
+      if (trigger.message.kind === 'IMAGE' || trigger.message.kind === 'FILE') {
+        const currentMeta = trigger.message.body;
+        const destPath = join(
+          ensureTempDir(),
+          safeAttachmentFileName(
+            'current',
+            currentMeta.attachmentId,
+            currentMeta.contentType,
+            currentMeta.fileName,
+          ),
+        );
+        await this.#server.downloadAttachment(
+          trigger.deliveryId,
+          currentMeta.attachmentId,
+          destPath,
+        );
+        currentAttachment = {
+          kind: trigger.message.kind,
+          path: destPath,
+          attachment: currentMeta,
+        };
+      }
+
+      // Render prompt purely in memory — deliveries_and_runs.prompt_text remains untouched raw input.
+      const rendered = renderPromptContext({
+        botId: trigger.botId,
+        triggerMessage: trigger.message,
+        context: deliveryContext,
+        quotedAttachment,
+        currentAttachment,
+      });
 
       this.#store.markRunRunning(runId);
       tracker.state = 'RUNNING';
@@ -614,14 +736,15 @@ export class HostRuntime {
           botId: trigger.botId,
           roomKey,
           contextGeneration,
+          memberEpoch,
           frameworkId: trigger.frameworkId,
           nativeSessionId: existingSession?.nativeSessionId ?? null,
           modelId: trigger.modelId,
           reasoningEffort: trigger.reasoningEffort,
           persona: trigger.persona,
           cwd,
-          prompt,
-          attachments,
+          prompt: rendered.prompt,
+          attachments: rendered.images,
           onTextDelta: (delta) => {
             if (progressStopped || delta.length === 0) {
               return;
@@ -635,20 +758,29 @@ export class HostRuntime {
         clearInterval(progressTimer);
       }
 
-      if (execution.nativeSessionId) {
+      const terminalPayload = this.#buildTerminalPayload(execution);
+      const shouldAdvanceWatermark =
+        terminalPayload.state === 'COMPLETED' || terminalPayload.state === 'NO_REPLY';
+      const sessionIdToPersist =
+        execution.nativeSessionId ?? existingSession?.nativeSessionId ?? null;
+
+      if (sessionIdToPersist) {
         this.#store.upsertSession({
           botId: trigger.botId,
           roomKey,
           contextGeneration,
+          memberEpoch,
           frameworkId: trigger.frameworkId,
-          nativeSessionId: execution.nativeSessionId,
+          nativeSessionId: sessionIdToPersist,
           cwd,
           lastModelId: trigger.modelId,
           lastReasoningEffort: trigger.reasoningEffort,
+          ...(shouldAdvanceWatermark
+            ? { lastAbsorbedSeq: parseSeqNumber(trigger.message.seq) }
+            : {}),
         });
       }
 
-      const terminalPayload = this.#buildTerminalPayload(execution);
       this.#store.recordTerminalResult(runId, terminalPayload);
       await this.flushOutbox();
     } catch (error) {

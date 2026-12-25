@@ -48,6 +48,8 @@ export type TriggerScope =
       topicId?: string | null;
     };
 
+export type SenderType = 'HUMAN' | 'BOT';
+
 export interface TriggerAttachment {
   attachmentId: string;
   fileName?: string;
@@ -61,7 +63,7 @@ export type TriggerMessage = {
   messageId: string;
   seq: string;
   senderId: string;
-  senderType?: string;
+  senderType?: SenderType;
   mentions?: string[];
   inReplyTo?: string | null;
   committedAt: string;
@@ -69,6 +71,71 @@ export type TriggerMessage = {
   | { kind: 'TEXT'; body: { text: string } }
   | { kind: 'IMAGE' | 'FILE'; body: TriggerAttachment }
 );
+
+export type RoomType = 'GROUP' | 'DIRECT';
+
+export interface ContextAttachment {
+  attachmentId: string;
+  fileName?: string | null;
+  contentType: string;
+  byteSize: number;
+  sha256: string;
+  expiresAt: string;
+}
+
+export type ContextMessage = {
+  messageId: string;
+  seq: string;
+  senderId: string;
+  senderType: SenderType;
+  senderDisplayName: string;
+  committedAt: string;
+  inReplyTo: string | null;
+} & (
+  | { kind: 'TEXT'; body: { text: string } }
+  | { kind: 'IMAGE' | 'FILE'; body: ContextAttachment }
+);
+
+export interface DeliveryContextResponse {
+  deliveryId: string;
+  roomId: string;
+  roomType: RoomType;
+  roomName: string | null;
+  botId: string;
+  botDisplayName: string;
+  triggerSenderId: string;
+  triggerSenderDisplayName: string;
+  triggerMessageSeq: string;
+  effectiveAfterSeq: string;
+  targetMemberEpoch: string;
+  promptTemplate: string;
+  contextMessages: ContextMessage[];
+  quotedMessage: ContextMessage | null;
+}
+
+export type AttachmentDownloadErrorCode =
+  | 'ATTACHMENT_EXPIRED'
+  | 'ATTACHMENT_NOT_FOUND'
+  | 'ATTACHMENT_DOWNLOAD_FAILED';
+
+export class AttachmentDownloadError extends Error {
+  readonly status: number;
+  readonly code: AttachmentDownloadErrorCode;
+
+  constructor(status: number, code: AttachmentDownloadErrorCode, message?: string) {
+    super(message ?? `Attachment download failed (HTTP ${status}, ${code})`);
+    this.name = 'AttachmentDownloadError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function isAttachmentUnavailableError(error: unknown): error is AttachmentDownloadError {
+  return (
+    error instanceof AttachmentDownloadError &&
+    (error.status === 410 || error.status === 404)
+  );
+}
 
 export interface BotTrigger {
   deliveryId: string;
@@ -81,6 +148,7 @@ export interface BotTrigger {
   reasoningEffort: string | null;
   persona: string | null;
   contextGeneration: string;
+  targetMemberEpoch?: number;
   connectionEpoch: string;
   handoverDeadline: string;
   triggerUserId: string;
@@ -277,6 +345,7 @@ export interface HostServerPort {
   submitRunResult(cmd: SubmitRunResultCommand): Promise<SubmitRunResultOutcome>;
   respondRunQuery(snapshot: RunSnapshot, requestId: string): Promise<void>;
   respondHistory(response: HistoryResponse, requestId: string): Promise<void>;
+  fetchDeliveryContext(deliveryId: string, afterSeq: number): Promise<DeliveryContextResponse>;
   downloadAttachment(deliveryId: string, attachmentId: string, destPath: string): Promise<void>;
 
   onConnected(handler: (info: ConnectedInfo) => void): Unsubscribe;

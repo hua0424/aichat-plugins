@@ -9,27 +9,31 @@ import {
   sanitizeFailureSummary,
   truncateProgressTextUtf8,
 } from '../core/host-runtime.js';
-import type {
-  BotTrigger,
-  ConnectedInfo,
-  DeliveryReceipt,
-  FatalDisconnectInfo,
-  HistoryQueryRequest,
-  HistoryResponse,
-  HostCatalogReport,
-  HostModelsResult,
-  HostServerPort,
-  ModelsRequest,
-  RunHeartbeat,
-  RunProgress,
-  RunQueryRequest,
-  RunSnapshot,
-  ScanRequest,
-  SubmitRunResultCommand,
-  SubmitRunResultOutcome,
-  TriggerScope,
-  Unsubscribe,
+import {
+  AttachmentDownloadError,
+  type BotTrigger,
+  type ConnectedInfo,
+  type DeliveryContextResponse,
+  type DeliveryReceipt,
+  type FatalDisconnectInfo,
+  type HistoryQueryRequest,
+  type HistoryResponse,
+  type HostCatalogReport,
+  type HostModelsResult,
+  type HostServerPort,
+  type ModelsRequest,
+  type RunHeartbeat,
+  type RunProgress,
+  type RunQueryRequest,
+  type RunSnapshot,
+  type ScanRequest,
+  type SenderType,
+  type SubmitRunResultCommand,
+  type SubmitRunResultOutcome,
+  type TriggerScope,
+  type Unsubscribe,
 } from '../ports/host-server-port.js';
+import { ContextClient } from './context-client.js';
 
 export interface HttpWsServerAdapterOptions {
   serverUrl: string;
@@ -94,13 +98,28 @@ function parseScope(raw: unknown): TriggerScope | null {
   return null;
 }
 
-function parseTrigger(payload: Record<string, unknown>): BotTrigger | null {
+function parseNonNegativeInt(value: unknown, defaultValue: number): number | null {
+  if (value === undefined || value === null) return defaultValue;
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
+  if (typeof value === 'string' && /^\d+$/.test(value)) {
+    const parsed = Number.parseInt(value, 10);
+    if (Number.isSafeInteger(parsed) && parsed >= 0) return parsed;
+  }
+  return null;
+}
+
+function parseSenderType(value: unknown): SenderType | undefined {
+  return value === 'HUMAN' || value === 'BOT' ? value : undefined;
+}
+
+export function parseTrigger(payload: Record<string, unknown>): BotTrigger | null {
   const deliveryId = asNonEmptyString(payload.deliveryId);
   const botId = asNonEmptyString(payload.botId);
   const ownerAccountId = asNonEmptyString(payload.ownerAccountId);
   const roomId = asNonEmptyString(payload.roomId);
   const scope = parseScope(payload.scope);
   const contextGeneration = asStringIdOrVersion(payload.contextGeneration);
+  const targetMemberEpoch = parseNonNegativeInt(payload.targetMemberEpoch, 0);
   const connectionEpoch = asNonEmptyString(payload.connectionEpoch);
   const handoverDeadline = asNonEmptyString(payload.handoverDeadline);
   const triggerUserId = asNonEmptyString(payload.triggerUserId);
@@ -112,6 +131,7 @@ function parseTrigger(payload: Record<string, unknown>): BotTrigger | null {
     !roomId ||
     !scope ||
     !contextGeneration ||
+    targetMemberEpoch === null ||
     !connectionEpoch ||
     !handoverDeadline ||
     !triggerUserId
@@ -131,17 +151,28 @@ function parseTrigger(payload: Record<string, unknown>): BotTrigger | null {
     return null;
   }
 
+  if (
+    rawMsg.inReplyTo !== undefined &&
+    rawMsg.inReplyTo !== null &&
+    typeof rawMsg.inReplyTo !== 'string'
+  ) {
+    return null;
+  }
+  const inReplyTo =
+    typeof rawMsg.inReplyTo === 'string' && rawMsg.inReplyTo.length > 0
+      ? rawMsg.inReplyTo
+      : null;
+  const senderType = parseSenderType(rawMsg.senderType);
+
   const baseMsg = {
     messageId,
     seq,
     senderId,
-    ...(typeof rawMsg.senderType === 'string' ? { senderType: rawMsg.senderType } : {}),
+    ...(senderType !== undefined ? { senderType } : {}),
     ...(Array.isArray(rawMsg.mentions)
       ? { mentions: rawMsg.mentions.filter((m): m is string => typeof m === 'string') }
       : {}),
-    ...(rawMsg.inReplyTo === null || typeof rawMsg.inReplyTo === 'string'
-      ? { inReplyTo: rawMsg.inReplyTo }
-      : {}),
+    inReplyTo,
     committedAt,
   };
 
@@ -194,6 +225,7 @@ function parseTrigger(payload: Record<string, unknown>): BotTrigger | null {
         : null,
     persona: typeof payload.persona === 'string' ? payload.persona : null,
     contextGeneration,
+    targetMemberEpoch,
     connectionEpoch,
     handoverDeadline,
     triggerUserId,
@@ -213,6 +245,7 @@ export class HttpWsServerAdapter implements HostServerPort {
   readonly #httpTimeoutMs: number;
   readonly #wsHandshakeTimeoutMs: number;
   readonly #log: (level: 'info' | 'warn' | 'error', message: string, detail?: unknown) => void;
+  readonly #contextClient: ContextClient;
 
   #accessToken: string | null = null;
   #maxTextBytes = 262_144;
@@ -243,6 +276,25 @@ export class HttpWsServerAdapter implements HostServerPort {
     this.#httpTimeoutMs = options.httpTimeoutMs ?? 15_000;
     this.#wsHandshakeTimeoutMs = options.wsHandshakeTimeoutMs ?? 5_000;
     this.#log = options.onLog ?? (() => {});
+    this.#contextClient = new ContextClient({
+      serverUrl: this.#serverUrl,
+      getAccessToken: () => this.#ensureAccessToken(),
+      getSignal: () => this.#shutdownController.signal,
+      httpTimeoutMs: this.#httpTimeoutMs,
+      onUnauthorized: () => {
+        this.#accessToken = null;
+      },
+    });
+  }
+
+  async #ensureAccessToken(): Promise<string> {
+    if (!this.#accessToken) {
+      await this.#loginHostSession();
+    }
+    if (!this.#accessToken) {
+      throw new Error('Host session access token unavailable');
+    }
+    return this.#accessToken;
   }
 
   async connect(): Promise<void> {
@@ -837,21 +889,26 @@ export class HttpWsServerAdapter implements HostServerPort {
     this.#sendWs('history.response', response, requestId);
   }
 
+  async fetchDeliveryContext(
+    deliveryId: string,
+    afterSeq: number,
+  ): Promise<DeliveryContextResponse> {
+    return this.#contextClient.fetchDeliveryContext(deliveryId, afterSeq);
+  }
+
   async downloadAttachment(
     deliveryId: string,
     attachmentId: string,
     destPath: string,
   ): Promise<void> {
-    if (!this.#accessToken) {
-      await this.#loginHostSession();
-    }
+    const token = await this.#ensureAccessToken();
     const url =
       `${this.#serverUrl}/api/v2/host/deliveries/${encodeURIComponent(deliveryId)}` +
       `/attachments/${encodeURIComponent(attachmentId)}/content`;
     const response = await fetch(url, {
       method: 'GET',
       headers: {
-        Authorization: `Bearer ${this.#accessToken}`,
+        Authorization: `Bearer ${token}`,
       },
       signal: AbortSignal.any([
         this.#shutdownController.signal,
@@ -859,8 +916,48 @@ export class HttpWsServerAdapter implements HostServerPort {
       ]),
     });
     if (!response.ok || !response.body) {
-      await response.body?.cancel();
-      throw new Error(`Attachment download failed (HTTP ${response.status})`);
+      if (response.status === 401) {
+        this.#accessToken = null;
+      }
+      let serverCode: string | undefined;
+      let serverMessage: string | undefined;
+      try {
+        const bodyText = await response.text();
+        if (bodyText.trim().length > 0) {
+          const parsed = JSON.parse(bodyText) as {
+            error?: { code?: unknown; message?: unknown };
+          };
+          if (typeof parsed.error?.code === 'string' && parsed.error.code.length > 0) {
+            serverCode = parsed.error.code;
+          }
+          if (typeof parsed.error?.message === 'string' && parsed.error.message.length > 0) {
+            serverMessage = parsed.error.message;
+          }
+        }
+      } catch {
+        // Non-JSON error body; fall back to HTTP status classification below.
+      }
+      if (response.status === 410 || serverCode === 'ATTACHMENT_EXPIRED') {
+        throw new AttachmentDownloadError(
+          410,
+          'ATTACHMENT_EXPIRED',
+          serverMessage ?? 'Attachment expired (HTTP 410, ATTACHMENT_EXPIRED)',
+        );
+      }
+      if (response.status === 404 || serverCode === 'ATTACHMENT_NOT_FOUND') {
+        throw new AttachmentDownloadError(
+          404,
+          'ATTACHMENT_NOT_FOUND',
+          serverMessage ?? 'Attachment not found (HTTP 404, ATTACHMENT_NOT_FOUND)',
+        );
+      }
+      throw new AttachmentDownloadError(
+        response.status,
+        'ATTACHMENT_DOWNLOAD_FAILED',
+        serverMessage
+          ? `Attachment download failed (HTTP ${response.status}): ${serverMessage}`
+          : `Attachment download failed (HTTP ${response.status})`,
+      );
     }
     await pipeline(
       Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]),

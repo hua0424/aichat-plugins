@@ -20,6 +20,7 @@ export interface ExecuteTurnCommand {
   botId: string;
   roomKey: string;
   contextGeneration: string;
+  memberEpoch?: number;
   frameworkId: string;
   nativeSessionId?: string | null;
   modelId?: string | null;

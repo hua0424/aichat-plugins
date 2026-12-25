@@ -1,23 +1,25 @@
 import { writeFileSync } from 'node:fs';
-import type {
-  BotTrigger,
-  ConnectedInfo,
-  DeliveryReceipt,
-  FatalDisconnectInfo,
-  HistoryQueryRequest,
-  HistoryResponse,
-  HostCatalogReport,
-  HostModelsResult,
-  HostServerPort,
-  ModelsRequest,
-  RunHeartbeat,
-  RunProgress,
-  RunQueryRequest,
-  RunSnapshot,
-  ScanRequest,
-  SubmitRunResultCommand,
-  SubmitRunResultOutcome,
-  Unsubscribe,
+import {
+  AttachmentDownloadError,
+  type BotTrigger,
+  type ConnectedInfo,
+  type DeliveryContextResponse,
+  type DeliveryReceipt,
+  type FatalDisconnectInfo,
+  type HistoryQueryRequest,
+  type HistoryResponse,
+  type HostCatalogReport,
+  type HostModelsResult,
+  type HostServerPort,
+  type ModelsRequest,
+  type RunHeartbeat,
+  type RunProgress,
+  type RunQueryRequest,
+  type RunSnapshot,
+  type ScanRequest,
+  type SubmitRunResultCommand,
+  type SubmitRunResultOutcome,
+  type Unsubscribe,
 } from '../../src/ports/host-server-port.js';
 
 export interface RecordedCatalogReport {
@@ -61,6 +63,8 @@ export class InMemoryServerAdapter implements HostServerPort {
   readonly httpResultSubmissions: SubmitRunResultCommand[] = [];
   readonly runSnapshots: RecordedRunSnapshot[] = [];
   readonly historyResponses: RecordedHistoryResponse[] = [];
+  readonly contextRequests: Array<{ deliveryId: string; afterSeq: number }> = [];
+  readonly attachmentDownloads: Array<{ deliveryId: string; attachmentId: string }> = [];
 
   /** Per-deliveryId scripted ack behaviors (shifted one by one per attempt). */
   readonly #ackBehaviors = new Map<
@@ -73,6 +77,14 @@ export class InMemoryServerAdapter implements HostServerPort {
   readonly #httpResultScript: SubmitRunResultOutcome[] = [];
   /** Fake attachment bytes keyed by `${deliveryId}:${attachmentId}`. */
   readonly #attachments = new Map<string, Buffer>();
+  /** Scripted attachment download HTTP status failures keyed by `${deliveryId}:${attachmentId}`. */
+  readonly #attachmentErrors = new Map<string, number>();
+  /** Per-deliveryId scripted delivery context responses or errors. */
+  readonly #contextResponses = new Map<string, DeliveryContextResponse | Error>();
+  /** Optional custom context fetch handler. */
+  #contextHandler:
+    | ((deliveryId: string, afterSeq: number) => DeliveryContextResponse | Promise<DeliveryContextResponse>)
+    | null = null;
   /** Optional custom progress handler (can throw/reject to test silent fault tolerance). */
   #progressHandler: ((progress: RunProgress) => void | Promise<void>) | null = null;
 
@@ -101,7 +113,25 @@ export class InMemoryServerAdapter implements HostServerPort {
   }
 
   setAttachment(deliveryId: string, attachmentId: string, bytes: Buffer): void {
+    this.#attachmentErrors.delete(`${deliveryId}:${attachmentId}`);
     this.#attachments.set(`${deliveryId}:${attachmentId}`, bytes);
+  }
+
+  setAttachmentError(deliveryId: string, attachmentId: string, status: number): void {
+    this.#attachments.delete(`${deliveryId}:${attachmentId}`);
+    this.#attachmentErrors.set(`${deliveryId}:${attachmentId}`, status);
+  }
+
+  setDeliveryContext(deliveryId: string, response: DeliveryContextResponse | Error): void {
+    this.#contextResponses.set(deliveryId, response);
+  }
+
+  scriptContextHandler(
+    handler:
+      | ((deliveryId: string, afterSeq: number) => DeliveryContextResponse | Promise<DeliveryContextResponse>)
+      | null,
+  ): void {
+    this.#contextHandler = handler;
   }
 
   scriptProgressHandler(
@@ -226,14 +256,67 @@ export class InMemoryServerAdapter implements HostServerPort {
     this.historyResponses.push({ response, requestId });
   }
 
+  async fetchDeliveryContext(
+    deliveryId: string,
+    afterSeq: number,
+  ): Promise<DeliveryContextResponse> {
+    this.contextRequests.push({ deliveryId, afterSeq });
+    if (this.#contextHandler) {
+      return await this.#contextHandler(deliveryId, afterSeq);
+    }
+    const scripted = this.#contextResponses.get(deliveryId);
+    if (scripted instanceof Error) {
+      throw scripted;
+    }
+    if (scripted) {
+      return scripted;
+    }
+    return {
+      deliveryId,
+      roomId: 'rm_default',
+      roomType: 'DIRECT',
+      roomName: null,
+      botId: 'bot_default',
+      botDisplayName: 'Bot',
+      triggerSenderId: 'u_default',
+      triggerSenderDisplayName: 'User',
+      triggerMessageSeq: '1',
+      effectiveAfterSeq: String(afterSeq),
+      targetMemberEpoch: '1',
+      promptTemplate: '{{currentMessage}}',
+      contextMessages: [],
+      quotedMessage: null,
+    };
+  }
+
   async downloadAttachment(
     deliveryId: string,
     attachmentId: string,
     destPath: string,
   ): Promise<void> {
-    const bytes = this.#attachments.get(`${deliveryId}:${attachmentId}`);
+    this.attachmentDownloads.push({ deliveryId, attachmentId });
+    const key = `${deliveryId}:${attachmentId}`;
+    const scriptedStatus = this.#attachmentErrors.get(key);
+    if (scriptedStatus !== undefined) {
+      if (scriptedStatus === 410) {
+        throw new AttachmentDownloadError(410, 'ATTACHMENT_EXPIRED');
+      }
+      if (scriptedStatus === 404) {
+        throw new AttachmentDownloadError(404, 'ATTACHMENT_NOT_FOUND');
+      }
+      throw new AttachmentDownloadError(
+        scriptedStatus,
+        'ATTACHMENT_DOWNLOAD_FAILED',
+        `Attachment download failed (HTTP ${scriptedStatus})`,
+      );
+    }
+    const bytes = this.#attachments.get(key);
     if (!bytes) {
-      throw new Error(`Attachment not found: ${deliveryId}/${attachmentId}`);
+      throw new AttachmentDownloadError(
+        404,
+        'ATTACHMENT_NOT_FOUND',
+        `Attachment not found: ${deliveryId}/${attachmentId}`,
+      );
     }
     writeFileSync(destPath, bytes);
   }
