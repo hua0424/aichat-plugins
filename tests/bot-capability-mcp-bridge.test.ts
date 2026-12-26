@@ -291,6 +291,101 @@ test('#627 dropping a real MCP request aborts the signal seen by the Host port',
   await aborted;
 });
 
+for (const tail of ['NO_REPLY', '', ' \n ']) {
+  test(`#628 current-room send silences pre-tool narration with tail ${JSON.stringify(tail)}`, async t => {
+    const cmd = command(t);
+    const { adapter, server } = fixture(t, async turn => {
+      turn.say('收到，正在准备文件。');
+      await turn.tool('aichat_get_context', '{}');
+      turn.say('正在发送。');
+      const args = { text: '文件已生成', files: ['notes.txt'], mentions: ['user_2'] };
+      await turn.tool('aichat_aichat_send_message', JSON.stringify(args), async () =>
+        JSON.stringify(await call(endpoint(turn.options), 'send_message', args)));
+      if (tail) turn.say(tail);
+    });
+    writeFileSync(join(cmd.cwd, 'notes.txt'), 'notes');
+    const result = await adapter.executeTurn(cmd);
+    assert.equal(result.status, 'COMPLETED');
+    assert.deepEqual(server.botMessages.map(message => message.roomId), [cmd.roomId]);
+    assert.equal(result.text, '');
+  });
+}
+
+test('#628 private send preserves the whole confirmation and cannot silence an empty tail', async t => {
+  const cmd = command(t);
+  const { adapter, server } = fixture(t, async turn => {
+    turn.say('正在私聊。');
+    const args = { peerUserId: 'user_2', text: '你好' };
+    await turn.tool('aichat_send_message', JSON.stringify(args), async () =>
+      JSON.stringify(await call(endpoint(turn.options), 'send_message', args)));
+    turn.say(turn.input);
+  });
+  for (const prompt of ['已私聊发送。', ' ']) {
+    const result = await adapter.executeTurn({ ...cmd, prompt });
+    assert.equal(result.status, 'COMPLETED');
+    assert.equal(result.text, '正在私聊。' + prompt);
+  }
+  assert.deepEqual(server.botMessages.map(message => message.roomId), ['direct_user_2', 'direct_user_2']);
+});
+
+test('#628 only a standalone NO_REPLY after the last query silences the turn', async t => {
+  const cmd = command(t);
+  const { adapter } = fixture(t, async turn => {
+    turn.say('查询中。');
+    await turn.tool('aichat_get_context', '{}', () => ({ roomId: cmd.roomId }));
+    turn.say(turn.input.slice(0, 4));
+    turn.say(turn.input.slice(4));
+  });
+  for (const prompt of [' \nNO_REPLY ', '有三条记录。', '标记是 NO_REPLY', 'NO_REPLY 是保留字', ' ']) {
+    const result = await adapter.executeTurn({ ...cmd, prompt });
+    assert.equal(result.status, 'COMPLETED');
+    assert.equal(result.text, prompt.trim() === 'NO_REPLY' ? '' : '查询中。' + prompt);
+  }
+});
+
+test('#628 an unrelated result or unreadable send receipt cannot confirm delivery', async t => {
+  const cmd = command(t);
+  const { adapter } = fixture(t, async turn => {
+    turn.say('正在尝试。');
+    const pending = deferred<string>();
+    const send = turn.tool('aichat_send_message', JSON.stringify({ roomId: cmd.roomId }), () => pending.promise);
+    await turn.tool('aichat_get_messages', '{}', () => ({ roomId: cmd.roomId, messageId: 'm', seq: '3' }));
+    pending.resolve('unreadable');
+    await send;
+  });
+  const result = await adapter.executeTurn(cmd);
+  assert.equal(result.status, 'COMPLETED');
+  assert.equal(result.text, '正在尝试。');
+});
+
+test('#628 a successful send only covers its own tail in the current turn', async t => {
+  const cmd = command(t);
+  const { adapter, opens } = fixture(t, async turn => {
+    if (turn.input === 'plain') {
+      turn.say(' NO_REPLY ');
+      return;
+    }
+    turn.say('发送中。');
+    if (turn.input === 'failed') {
+      await assert.rejects(turn.tool('aichat_send_message', JSON.stringify({ roomId: cmd.roomId }), () => {
+        throw new Error(JSON.stringify({ roomId: cmd.roomId, code: 'ROOM_MUTED' }));
+      }), /ROOM_MUTED/);
+      return;
+    }
+    await turn.tool('aichat_send_message', '{}', () => ({ roomId: cmd.roomId, messageId: 'm', seq: '3' }));
+    turn.say(turn.input);
+    await turn.tool('aichat_list_rooms', '{}');
+  });
+  for (const [prompt, expected] of [
+    ['另有说明。', '发送中。另有说明。'], ['NO_REPLY', ''], ['plain', ' NO_REPLY '], ['failed', '发送中。'],
+  ]) {
+    const result = await adapter.executeTurn({ ...cmd, prompt });
+    assert.equal(result.status, 'COMPLETED');
+    assert.equal(result.text, expected, prompt);
+  }
+  assert.equal(opens.length, 1);
+});
+
 test('#628 send_message sends ordered workspace files, mentions and a quote in the active room', async t => {
   const { cmd, server, entry } = await activeBridge(t);
   const file = join(cmd.cwd, 'notes.txt');
