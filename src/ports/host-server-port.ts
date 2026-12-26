@@ -51,6 +51,8 @@ export type TriggerScope =
 export type SenderType = 'HUMAN' | 'BOT';
 
 export const MAX_MESSAGE_ATTACHMENTS = 5;
+export const MAX_MESSAGE_TEXT_BYTES = 262_144;
+export const DEFAULT_ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
 
 export type AttachmentKind = 'IMAGE' | 'FILE';
 
@@ -148,7 +150,7 @@ export function normalizeMessageContent(msg: MessageBodyUnion): NormalizedMessag
 export const DEFAULT_REPLY_INLINE_MAX_BYTES = 65_536;
 
 export function parseReplyInlineMaxBytes(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 256 && value <= 262_144
+  return typeof value === 'number' && Number.isInteger(value) && value >= 256 && value <= MAX_MESSAGE_TEXT_BYTES
     ? value
     : undefined;
 }
@@ -186,17 +188,38 @@ export type BotCapabilityQuery =
   | { kind: 'messages'; roomId: string; beforeSeq?: string; afterSeq?: string; limit?: number }
   | { kind: 'message'; roomId: string; messageId: string };
 
+export interface BotMessageAttachment {
+  attachmentId: string;
+  role?: 'FULL_TEXT';
+}
+
+export interface BotMessage {
+  text?: string;
+  attachments?: BotMessageAttachment[];
+  mentions?: string[];
+  inReplyTo?: string;
+}
+
 export interface UploadRoomAttachmentCommand {
   botId: string;
   roomId: string;
   fileName: string;
   contentType: string;
   data: Uint8Array<ArrayBuffer>;
+  signal?: AbortSignal;
 }
 
-export class AttachmentUploadError extends Error {
-  constructor(readonly stage: 'presign' | 'PUT', readonly status: number) {
-    super(`Attachment ${stage} failed (HTTP ${status})`);
+export class HostHttpError extends Error {
+  constructor(readonly status: number, readonly code?: string) {
+    super(`Host request failed (HTTP ${status}${code ? ', ' + code : ''})`);
+    this.name = 'HostHttpError';
+  }
+}
+
+export class AttachmentUploadError extends HostHttpError {
+  constructor(readonly stage: 'presign' | 'PUT', status: number, code?: string) {
+    super(status, code);
+    this.message = `Attachment ${stage} failed (HTTP ${status}${code ? ', ' + code : ''})`;
     this.name = 'AttachmentUploadError';
   }
 
@@ -318,10 +341,7 @@ export type RunResultPayload = StoredRunResult | {
   state: 'COMPLETED';
   result: {
     kind: 'MIXED';
-    body: {
-      text?: string;
-      attachments: Array<{ attachmentId: string; role?: 'FULL_TEXT' }>;
-    };
+    body: { text?: string; attachments: BotMessageAttachment[] };
   };
 };
 
@@ -480,6 +500,10 @@ export interface HostServerPort {
     query: BotCapabilityQuery,
     signal: AbortSignal,
   ): Promise<Record<string, unknown>>;
+  openDirectRoom(botId: string, peerUserId: string, signal: AbortSignal): Promise<string>;
+  sendBotMessage(
+    botId: string, roomId: string, body: BotMessage, signal: AbortSignal,
+  ): Promise<{ messageId: string; seq: string; roomId: string }>;
   downloadRoomAttachment(
     botId: string,
     roomId: string,

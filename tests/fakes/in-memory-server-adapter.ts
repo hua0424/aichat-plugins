@@ -2,6 +2,7 @@ import { writeFileSync } from 'node:fs';
 import {
   AttachmentDownloadError,
   type BotCapabilityQuery,
+  type BotMessage,
   type BotTrigger,
   type ConnectedInfo,
   type DeliveryContextResponse,
@@ -67,6 +68,8 @@ export class InMemoryServerAdapter implements HostServerPort {
   readonly runSnapshots: RecordedRunSnapshot[] = [];
   readonly historyResponses: RecordedHistoryResponse[] = [];
   readonly contextRequests: Array<{ deliveryId: string; afterSeq: number }> = [];
+  readonly directRooms: Array<{ botId: string; peerUserId: string; signal: AbortSignal }> = [];
+  readonly botMessages: Array<{ botId: string; roomId: string; body: BotMessage; signal: AbortSignal }> = [];
   readonly attachmentUploads: UploadRoomAttachmentCommand[] = [];
   readonly attachmentDownloads: Array<{ deliveryId: string; attachmentId: string }> = [];
 
@@ -312,7 +315,21 @@ export class InMemoryServerAdapter implements HostServerPort {
     await this.downloadAttachment(`${botId}:${roomId}`, attachmentId, destPath);
   }
 
+  async openDirectRoom(botId: string, peerUserId: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    this.directRooms.push({ botId, peerUserId, signal });
+    return `direct_${peerUserId}`;
+  }
+
+  async sendBotMessage(botId: string, roomId: string, body: BotMessage, signal: AbortSignal) {
+    signal.throwIfAborted();
+    this.botMessages.push({ botId, roomId, body, signal });
+    const seq = String(this.botMessages.length);
+    return { messageId: `msg_${seq}`, seq, roomId };
+  }
+
   async uploadRoomAttachment(cmd: UploadRoomAttachmentCommand): Promise<string> {
+    cmd.signal?.throwIfAborted();
     this.attachmentUploads.push(cmd);
     return `att_${this.attachmentUploads.length}`;
   }

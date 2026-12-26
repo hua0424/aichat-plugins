@@ -49,7 +49,7 @@ async function startHost(t: TestContext, sessionLimit = 65_536, home = makeHome(
   await host.start();
   await host.waitForIdle();
 
-  async function reply(runId: string, text: string, contextLimit?: number) {
+  async function execute(runId: string, text: string, contextLimit?: number, seq = '1') {
     const deliveryId = `del_${runId}`;
     server.scriptDeliveryAck(deliveryId, [{ runId }]);
     if (contextLimit !== undefined) {
@@ -86,7 +86,7 @@ async function startHost(t: TestContext, sessionLimit = 65_536, home = makeHome(
       triggerUserId: 'owner',
       message: {
         messageId: `msg_${runId}`,
-        seq: '1',
+        seq,
         senderId: 'owner',
         committedAt: new Date().toISOString(),
         kind: 'TEXT',
@@ -94,14 +94,18 @@ async function startHost(t: TestContext, sessionLimit = 65_536, home = makeHome(
       },
     });
     await host.waitForIdle();
-    const row = store.getDeliveryByRunId(runId)!;
+    return store.getDeliveryByRunId(runId)!;
+  }
+
+  async function reply(runId: string, text: string, contextLimit?: number) {
+    const row = await execute(runId, text, contextLimit);
     assert.equal(row.state, 'COMPLETED');
     assert.equal(row.resultText, text.replaceAll('\r\n', '\n'));
     assert.equal(row.failureCode, null);
     return row;
   }
 
-  return { host, server, store, runtime, reply, close, logs };
+  return { host, server, store, runtime, execute, reply, close, logs };
 }
 
 test('#625 context overrides session per turn, including the UTF-8 boundary and whitespace preview', async (t) => {
@@ -428,4 +432,25 @@ test('#625 transient uploads stay queued and retry the entire presign, PUT and H
   });
   assert.equal(store.getDeliveryByRunId('run_retry')!.outboxPending, false);
   assert.doesNotMatch(JSON.stringify(logs), /secret|signature|token_|staging/);
+});
+
+test('#628 NO_REPLY and empty completed turns advance the watermark without a reply body', async t => {
+  const { host, server, store, execute, reply } = await startHost(t);
+  for (const [index, text] of ['', ' \r\n ', 'NO_REPLY', '\n NO_REPLY  '].entries()) {
+    const runId = `silent_${index}`;
+    const row = await execute(runId, text, undefined, String(index + 1));
+    assert.equal(row.state, 'NO_REPLY');
+    assert.equal(row.resultText, null);
+    assert.equal(row.outboxPending, false);
+    assert.equal(store.getSession('bot_test', 'direct:master', '1')?.lastAbsorbedSeq, index + 1);
+    assert.deepEqual(server.httpResultSubmissions[index], {
+      runId, botId: 'bot_test', connectionEpoch: server.connectionEpoch, state: 'NO_REPLY',
+    });
+  }
+  await host.flushOutbox();
+  assert.equal(server.httpResultSubmissions.length, 4);
+  assert.equal(server.attachmentUploads.length, 0);
+  assert.deepEqual(server.contextRequests.map(r => r.afterSeq), [0, 1, 2, 3]);
+  await reply('ordinary', ' NO_REPLY is a marker. ');
+  assert.equal(server.httpResultSubmissions[4].state, 'COMPLETED');
 });

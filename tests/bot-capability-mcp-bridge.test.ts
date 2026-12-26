@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { createRuntimeRegistry, type Runtime, type ServedMcpTools, type SessionOptions } from '@botiverse/oar';
 import { scriptedRuntime, type ScriptedTurn } from '@botiverse/oar/testing';
 import { BotCapabilityMcpBridge, TOOL_INSTRUCTIONS } from '../src/adapters/bot-capability-mcp-bridge.js';
 import { OarRuntimeAdapter } from '../src/adapters/oar-runtime-adapter.js';
+import { HostHttpError } from '../src/ports/host-server-port.js';
 import type { ExecuteTurnCommand } from '../src/ports/runtime-engine-port.js';
 import { InMemoryServerAdapter } from './fakes/in-memory-server-adapter.js';
 
@@ -216,11 +217,11 @@ async function activeBridge(t: TestContext) {
   return { cmd, server, entry: bridge.served.server };
 }
 
-test('#627 seven tools route only scoped and validated calls, preserving string seq', async t => {
+test('#627 read tools route only scoped and validated calls, preserving string seq', async t => {
   const { entry } = await activeBridge(t);
   assert.deepEqual((await rpc(entry, 'tools/list')).tools.map(tool => tool.name), [
     'aichat_get_context', 'aichat_search_users', 'aichat_list_friends', 'aichat_list_rooms',
-    'aichat_get_room_members', 'aichat_get_messages', 'aichat_download_attachment',
+    'aichat_get_room_members', 'aichat_get_messages', 'aichat_download_attachment', 'aichat_send_message',
   ]);
   assert.deepEqual(await call(entry, 'search_users', { q: '李', cursor: 'p', limit: 5 }),
     { botId: 'bot_1', kind: 'search', q: '李', cursor: 'p', limit: 5 });
@@ -288,4 +289,135 @@ test('#627 dropping a real MCP request aborts the signal seen by the Host port',
   controller.abort();
   await assert.rejects(pending, { name: 'AbortError' });
   await aborted;
+});
+
+test('#628 send_message sends ordered workspace files, mentions and a quote in the active room', async t => {
+  const { cmd, server, entry } = await activeBridge(t);
+  const file = join(cmd.cwd, 'notes.txt');
+  writeFileSync(file, 'notes');
+  writeFileSync(join(cmd.cwd, 'photo.PNG'), 'image');
+  symlinkSync('photo.PNG', join(cmd.cwd, 'alias.png'));
+  const result = await call(entry, 'send_message', {
+    text: '作品', files: ['alias.png', file], mentions: ['u_1', 'bot_2'], inReplyTo: 'msg_q',
+  });
+  assert.deepEqual(result, { messageId: 'msg_1', seq: '1', roomId: 'rm_1' });
+  assert.deepEqual(server.directRooms, []);
+  const [{ botId, roomId, body, signal }] = server.botMessages;
+  assert.deepEqual([botId, roomId], ['bot_1', 'rm_1']);
+  assert.deepEqual(body, {
+    text: '作品', attachments: [{ attachmentId: 'att_1' }, { attachmentId: 'att_2' }],
+    mentions: ['u_1', 'bot_2'], inReplyTo: 'msg_q',
+  });
+  assert.ok(signal instanceof AbortSignal);
+  assert.deepEqual(server.attachmentUploads.map(upload => {
+    assert.equal(upload.signal, signal);
+    return [upload.fileName, upload.contentType, Buffer.from(upload.data).toString()];
+  }), [['alias.png', 'image/png', 'image'], ['notes.txt', 'application/octet-stream', 'notes']]);
+  assert.match(TOOL_INSTRUCTIONS, /aichat_send_message.*NO_REPLY/);
+});
+
+test('#628 send_message checks all fields and paths before opening a room or uploading', async t => {
+  const { cmd, server, entry } = await activeBridge(t);
+  const outside = cmd.cwd + '-outside';
+  mkdirSync(outside);
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const secret = join(outside, 'file');
+  writeFileSync(secret, 'private');
+  symlinkSync(secret, join(cmd.cwd, 'link'));
+  mkdirSync(join(cmd.cwd, 'dir'));
+  writeFileSync(join(cmd.cwd, 'ok'), 'file');
+  writeFileSync(join(cmd.cwd, 'empty'), '');
+  writeFileSync(join(cmd.cwd, 'huge'), '');
+  truncateSync(join(cmd.cwd, 'huge'), 50 * 1024 * 1024 + 1);
+  for (const path of ['link', secret, relative(cmd.cwd, secret), '/etc/passwd',
+    'dir', '.', 'huge', 'empty', 'missing']) {
+    await assert.rejects(call(entry, 'send_message', { peerUserId: 'u', files: ['ok', path] }),
+      /INVALID_ARGUMENT|ENOENT/);
+  }
+  for (const args of [
+    { roomId: 'r', peerUserId: 'u' }, { peerUserId: 'bot_1' }, { roomId: '..' },
+    { peerUserId: 'u', mentions: ['u'] }, { mentions: ['u', '../'] }, { inReplyTo: 1 },
+    { mentions: null }, { inReplyTo: null }, { text: 5 }, { files: ['ok', 1] },
+    { files: 'ok' }, { files: Array(6).fill('ok') }, { botId: 'other' },
+  ]) {
+    await assert.rejects(call(entry, 'send_message', { files: ['ok'], ...args }),
+      /INVALID_ARGUMENT|Invalid workspace segment/);
+  }
+  cmd.roomType = 'DIRECT';
+  await assert.rejects(call(entry, 'send_message', { files: ['ok'], mentions: ['u'] }), /仅适用于群聊/);
+  for (const args of [{}, { text: ' ' }, { files: [] }]) {
+    await assert.rejects(call(entry, 'send_message', args), /INVALID_ARGUMENT/);
+  }
+  assert.deepEqual([server.directRooms, server.attachmentUploads, server.botMessages], [[], [], []]);
+});
+
+test('#628 send_message enforces the five-file UTF-8 boundary and shares Markdown previews', async t => {
+  const { cmd, server, entry } = await activeBridge(t);
+  writeFileSync(join(cmd.cwd, 'file'), 'ok');
+  const files = Array(5).fill('file');
+  const exact = '🙂'.repeat(65_536);
+  const text = exact + 'x';
+  await assert.rejects(call(entry, 'send_message', { files, text }), /5 .*262144/);
+  assert.equal(server.attachmentUploads.length, 0);
+  await call(entry, 'send_message', { roomId: 'other', files, text: exact });
+  assert.equal(server.attachmentUploads.length, 5);
+  const [sent] = server.botMessages;
+  assert.equal(sent.roomId, 'other');
+  assert.equal(sent.body.text, exact);
+  assert.equal(sent.body.attachments?.length, 5);
+  assert.ok(server.attachmentUploads.every(a => a.roomId === 'other'));
+  const result = await call(entry, 'send_message', { peerUserId: 'u', files: files.slice(1), text });
+  assert.deepEqual(result, { messageId: 'msg_2', seq: '2', roomId: 'direct_u' });
+  const { body, signal } = server.botMessages[1];
+  assert.deepEqual(server.directRooms, [{ botId: 'bot_1', peerUserId: 'u', signal }]);
+  assert.ok(server.attachmentUploads.slice(5).every(a => a.roomId === 'direct_u' && a.signal === signal));
+  assert.equal(body.text, '🙂'.repeat(255) + '…');
+  assert.equal(body.attachments?.length, 5);
+  assert.deepEqual(body.attachments?.at(-1), { attachmentId: 'att_10', role: 'FULL_TEXT' });
+  const full = server.attachmentUploads[9];
+  assert.match(full.fileName, /\.md$/);
+  assert.equal(full.contentType, 'text/markdown; charset=utf-8');
+  assert.deepEqual(full.data, Buffer.from(text));
+  await call(entry, 'send_message', { files: ['file'] });
+  assert.deepEqual(server.botMessages[2].body, { attachments: [{ attachmentId: 'att_11' }] });
+  await call(entry, 'send_message', { text: 'x'.repeat(cmd.inlineMaxBytes), mentions: [] });
+  assert.deepEqual(server.botMessages[3].body, { text: 'x'.repeat(cmd.inlineMaxBytes) });
+});
+
+test('#628 send_message translates structured Host errors from room lookup and sending', async t => {
+  const { server, entry } = await activeBridge(t);
+  for (const [code, reason] of [
+    ['ROOM_MUTED', '全员禁言'], ['MEMBER_MUTED', '已被禁言'], ['USER_BLOCKED', '拉黑'],
+    ['BOT_PRIVATE', '主人'], ['BOT_NOT_FRIEND', '好友'], ['ROOM_FORBIDDEN', '无访问权限'],
+  ]) {
+    const status = code === 'ROOM_FORBIDDEN' ? 404 : 403;
+    server.sendBotMessage = async () => { throw new HostHttpError(status, code); };
+    await assert.rejects(call(entry, 'send_message', { text: 'test' }), new RegExp(`${status} ${code}.*${reason}`));
+  }
+  server.openDirectRoom = async () => { throw new HostHttpError(403, 'USER_BLOCKED'); };
+  await assert.rejects(call(entry, 'send_message', { text: 'test', peerUserId: 'u' }), /拉黑/);
+});
+
+test('#628 send_message propagates MCP disconnect to the upload and stops before sending', { timeout: 8000 }, async t => {
+  const { server, entry, cmd } = await activeBridge(t);
+  const received = deferred<AbortSignal>();
+  const cancelled = deferred<void>();
+  server.uploadRoomAttachment = async ({ signal }) => {
+    assert.ok(signal);
+    received.resolve(signal);
+    await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    cancelled.resolve();
+    signal.throwIfAborted();
+    return 'unused';
+  };
+  const controller = new AbortController();
+  const pending = rpc(entry, 'tools/call', {
+    name: 'aichat_send_message', arguments: { text: 'x'.repeat(cmd.inlineMaxBytes + 1) },
+  }, controller.signal);
+  const signal = await received.promise;
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  await cancelled.promise;
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(server.botMessages, []);
 });
