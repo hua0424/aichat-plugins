@@ -16,11 +16,13 @@ aichat-plugins/
 │   │   ├── host-server-port.ts
 │   │   └── runtime-engine-port.ts
 │   ├── adapters/                   # 生产适配器（每接缝 1 个）
-│   │   ├── bot-capability-mcp-bridge.ts  # 每个会话的只读工具与活跃轮次上下文
+│   │   ├── bot-capability-mcp-bridge.ts  # 每个会话的 MCP 工具与活跃轮次上下文
 │   │   ├── http-ws-server-adapter.ts
 │   │   └── oar-runtime-adapter.ts
 │   ├── core/                       # 3 个内部核心深度模块
 │   │   ├── host-runtime.ts         # 1 Host -> N Bots 调度、交接防重、心跳与 HTTP Outbox
+│   │   ├── send-message.ts         # 主动发送消息与本地文件
+│   │   ├── full-text.ts            # 超长正文的 Markdown 附件与预览
 │   │   ├── host-state-store.ts     # node:sqlite 3 表事务存储
 │   │   └── workspace-resolver.ts   # 纯函数作用域目录映射与单行白名单校验
 │   └── index.ts
@@ -59,14 +61,18 @@ aichat-plugins/
 
 `extraRuntimes` 可配置第三方标准 `@botiverse/oar` `Runtime` ESM 包名或模块路径，启动时通过 `createRuntimeRegistry([...defaultRuntimes.list(), ...loadedExtraRuntimes])` 自动注册。
 
-## Bot 只读工具
+## Bot 工具
 
-`start` 为支持 HTTP MCP 且接受服务器配置和凭证的 OAR 运行时自动启用七个工具。其他运行时保留被动回复。每个 Bot 和房间工作区复用独立的本机 MCP 服务，仅在执行对话时接受调用。
+`start` 为支持 HTTP MCP 且接受服务器配置和凭证的 OAR 运行时自动启用八个工具。其他运行时保留被动回复。每个 Bot 和房间工作区复用独立的本机 MCP 服务，仅在执行对话时接受调用。
 
 - 用 `aichat_get_context` 查看自身资料与当前触发信息。
 - 用 `aichat_search_users`、`aichat_list_friends`、`aichat_list_rooms`、`aichat_get_room_members` 查询可见用户和房间。
 - 用 `aichat_get_messages` 翻页或按消息 ID 查询。ID、序号和游标均为字符串。
 - 将历史消息的 `attachmentId` 和可选的 `fileName` 传给 `aichat_download_attachment`。每次下载都由服务端重新鉴权，成功后直接写入当前工作区的 `.aichat-downloads/`，同名文件会被覆盖。文件保留在本地，请按需清理。
+- 用 `aichat_send_message` 发送正文或文件。默认发往当前房间，也可指定 `roomId` 或好友 `peerUserId`，两者互斥。用 `inReplyTo` 引用消息，群聊可用 `mentions` 指定账号 ID。群内 @ 其他 Bot 仅展示，不触发执行。
+- `files` 接受当前工作区内的相对或绝对路径，每条最多 5 个普通文件，每个 1 B 至 50 MiB。超过内联阈值的正文会转为 Markdown 全文附件。已有 5 个附件时，正文按 UTF-8 计最多可内联 262144 字节。
+
+普通文本回复直接输出最终回答即可。若已通过工具完成回复，最终文本留空或仅输出 `NO_REPLY`，Host 会静音完结本轮并推进会话水位。
 
 ## CLI 命令
 

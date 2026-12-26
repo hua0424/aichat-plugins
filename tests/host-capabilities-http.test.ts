@@ -7,7 +7,7 @@ import { test, type TestContext } from 'node:test';
 import {
   DEFAULT_ATTACHMENT_DOWNLOAD_TIMEOUT_MS, DEFAULT_ATTACHMENT_MAX_BYTES, HttpWsServerAdapter,
 } from '../src/adapters/http-ws-server-adapter.js';
-import type { BotCapabilityQuery } from '../src/ports/host-server-port.js';
+import { HostHttpError, type BotCapabilityQuery } from '../src/ports/host-server-port.js';
 
 const prefix = '/api/v2/host/bots/bot_1';
 const signal = new AbortController().signal;
@@ -237,4 +237,70 @@ test('#627 download rechecks the destination after Host authentication', async t
   writeFileSync(other, 'original');
   await assert.rejects(download('att'), /Unsafe attachment path/);
   assert.equal(readFileSync(other, 'utf8'), 'original');
+});
+
+test('#628 send_message Host wire opens direct rooms and posts flat messages with string seq', async t => {
+  const requests: unknown[] = [];
+  const roomId = 'r_1';
+  const receipt = { roomId, messageId: 'm_1', seq: '9007199254740993' };
+  const { adapter } = await localHost(t, async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push([req.method, req.url, req.headers.authorization, JSON.parse(body)]);
+    if (req.url === prefix + '/rooms/direct') {
+      res.writeHead(requests.length === 1 ? 201 : 200).end(JSON.stringify({
+        roomId, roomType: 'DIRECT', memberEpoch: '1', membershipVersion: '1',
+      }));
+    } else {
+      res.writeHead(201).end(JSON.stringify(receipt));
+    }
+  });
+  for (let i = 0; i < 2; i++) {
+    assert.equal(await adapter.openDirectRoom('bot_1', 'u_1', signal), roomId);
+    assert.deepEqual(requests[i], ['POST', prefix + '/rooms/direct', 'Bearer token_1', { peerUserId: 'u_1' }]);
+  }
+  const bodies = [
+    { text: 'hello' },
+    { attachments: [{ attachmentId: 'att_1' }] },
+    {
+      text: 'preview…', attachments: [{ attachmentId: 'att_2' }, { attachmentId: 'att_3', role: 'FULL_TEXT' as const }],
+      mentions: ['u_1'], inReplyTo: 'msg_q',
+    },
+  ];
+  for (const body of bodies) {
+    assert.deepEqual(await adapter.sendBotMessage('bot_1', roomId, body, signal), receipt);
+    assert.deepEqual(requests.at(-1), ['POST', prefix + '/rooms/r_1/messages', 'Bearer token_1', body]);
+  }
+});
+
+test('#628 send_message Host HTTP errors retain only status and code, including presign', async t => {
+  const { adapter } = await localHost(t, (_, res) => error(res, 403, 'ROOM_MUTED'));
+  const check = (err: unknown) => {
+    assert.ok(err instanceof HostHttpError);
+    assert.equal(err.status, 403);
+    assert.equal(err.code, 'ROOM_MUTED');
+    assert.doesNotMatch(err.message, /detail/);
+    return true;
+  };
+  await assert.rejects(adapter.sendBotMessage('bot_1', 'room', { text: 'hi' }, signal), check);
+  await assert.rejects(adapter.uploadRoomAttachment({
+    botId: 'bot_1', roomId: 'room', fileName: 'file', contentType: 'text/plain', data: Buffer.from('x'), signal,
+  }), check);
+});
+
+test('#628 send_message can abort both Host presign and storage PUT', { timeout: 8000 }, async t => {
+  for (const stage of ['presign', 'PUT']) {
+    const controller = new AbortController();
+    const { adapter } = await localHost(t, (req, res) => {
+      if (stage === 'presign' || req.method === 'PUT') {
+        controller.abort();
+        return;
+      }
+      res.end(JSON.stringify({ attachmentId: 'att', uploadUrl: `http://${req.headers.host}/put` }));
+    });
+    await assert.rejects(adapter.uploadRoomAttachment({
+      botId: 'bot_1', roomId: 'room', fileName: 'file', contentType: 'text/plain',
+      data: Buffer.from('x'), signal: controller.signal,
+    }), { name: 'AbortError' });
+  }
 });

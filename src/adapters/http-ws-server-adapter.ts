@@ -12,11 +12,14 @@ import {
 import {
   AttachmentDownloadError,
   AttachmentUploadError,
+  DEFAULT_ATTACHMENT_MAX_BYTES,
   DEFAULT_REPLY_INLINE_MAX_BYTES,
+  HostHttpError,
   MAX_MESSAGE_ATTACHMENTS,
   RUN_PHASE_WHITELIST,
   parseReplyInlineMaxBytes,
   type BotCapabilityQuery,
+  type BotMessage,
   type BotTrigger,
   type ConnectedInfo,
   type DeliveryContextResponse,
@@ -47,7 +50,7 @@ import { assertSafeDownloadPath } from '../core/workspace-resolver.js';
 import { ContextClient } from './context-client.js';
 
 export const DEFAULT_ATTACHMENT_DOWNLOAD_TIMEOUT_MS = 60_000;
-export const DEFAULT_ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024; // 50 MiB (52,428,800 bytes)
+export { DEFAULT_ATTACHMENT_MAX_BYTES };
 
 export interface HttpWsServerAdapterOptions {
   serverUrl: string;
@@ -1049,12 +1052,9 @@ export class HttpWsServerAdapter implements HostServerPort {
       ...(options.signal ? [options.signal] : []),
     ]), options.body);
     if (!response.ok) {
-      if (options.presign) {
-        await response.body?.cancel().catch(() => {});
-        throw new AttachmentUploadError('presign', response.status);
-      }
       const code = await hostErrorCode(response);
-      throw new Error(`Host request failed (HTTP ${response.status}${code ? ', ' + code : ''})`);
+      if (options.presign) throw new AttachmentUploadError('presign', response.status, code);
+      throw new HostHttpError(response.status, code);
     }
     return await response.json() as Record<string, unknown>;
   }
@@ -1095,6 +1095,27 @@ export class HttpWsServerAdapter implements HostServerPort {
     }
   }
 
+  async openDirectRoom(botId: string, peerUserId: string, signal: AbortSignal): Promise<string> {
+    const url = `${this.#serverUrl}/api/v2/host/bots/${encodeURIComponent(botId)}/rooms/direct`;
+    const response = await this.#hostFetchJson(url, { body: { peerUserId }, signal });
+    const roomId = asNonEmptyString(response.roomId);
+    if (!roomId) throw new Error('Invalid direct room response');
+    return roomId;
+  }
+
+  async sendBotMessage(botId: string, roomId: string, body: BotMessage, signal: AbortSignal) {
+    const url =
+      `${this.#serverUrl}/api/v2/host/bots/${encodeURIComponent(botId)}` +
+      `/rooms/${encodeURIComponent(roomId)}/messages`;
+    const response = await this.#hostFetchJson(url, { body, signal });
+    const messageId = asNonEmptyString(response.messageId);
+    const seq = asNonEmptyString(response.seq);
+    if (response.roomId !== roomId || !messageId || !seq || !/^\d+$/.test(seq)) {
+      throw new Error('Invalid sent message response');
+    }
+    return { messageId, seq, roomId };
+  }
+
   async uploadRoomAttachment(cmd: UploadRoomAttachmentCommand): Promise<string> {
     const { botId, roomId, fileName, contentType, data } = cmd;
     const url =
@@ -1104,6 +1125,7 @@ export class HttpWsServerAdapter implements HostServerPort {
     const ticket = await this.#hostFetchJson(url, {
       body: { fileName, contentType, byteSize: data.byteLength },
       presign: true,
+      signal: cmd.signal,
     }) as { attachmentId?: string; uploadUrl?: string; uploadHeaders?: Record<string, string> };
     const attachmentId = asNonEmptyString(ticket.attachmentId);
     const uploadUrl = asNonEmptyString(ticket.uploadUrl);
@@ -1126,6 +1148,7 @@ export class HttpWsServerAdapter implements HostServerPort {
       signal: AbortSignal.any([
         this.#shutdownController.signal,
         AbortSignal.timeout(60_000),
+        ...(cmd.signal ? [cmd.signal] : []),
       ]),
     });
     await put.body?.cancel().catch(() => {});

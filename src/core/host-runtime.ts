@@ -23,6 +23,7 @@ import {
   type Unsubscribe,
 } from '../ports/host-server-port.js';
 import type { RuntimeEnginePort } from '../ports/runtime-engine-port.js';
+import { truncatePrefixUtf8, uploadFullText } from './full-text.js';
 import { HostStateStore, type DeliveryRunRecord } from './host-state-store.js';
 import {
   renderPromptContext,
@@ -104,23 +105,7 @@ export function truncateProgressTextUtf8(
   return prefix + text.slice(startIndex);
 }
 
-/** Keep a complete UTF-8 prefix, counting the suffix only when truncation is needed. */
-export function truncatePrefixUtf8(text: string, maxBytes: number, suffix: string): string {
-  if (text.length <= maxBytes && Buffer.byteLength(text) <= maxBytes) {
-    return text;
-  }
-  let remaining = maxBytes - Buffer.byteLength(suffix);
-  if (remaining < 0) {
-    return '';
-  }
-  let end = 0;
-  for (const point of text) {
-    remaining -= Buffer.byteLength(point);
-    if (remaining < 0) break;
-    end += point.length;
-  }
-  return text.slice(0, end) + suffix;
-}
+export { truncatePrefixUtf8 };
 
 export function sanitizeFailureCode(code: string | null | undefined): string {
   const trimmed = (code ?? '').trim();
@@ -947,6 +932,8 @@ export class HostRuntime {
     execution: Awaited<ReturnType<RuntimeEnginePort['executeTurn']>>,
   ): StoredRunResult {
     if (execution.status === 'COMPLETED') {
+      const trimmed = execution.text.trim();
+      if (!trimmed || trimmed === 'NO_REPLY') return { state: 'NO_REPLY' };
       return {
         state: 'COMPLETED',
         result: {
@@ -991,34 +978,6 @@ export class HostRuntime {
     }
   }
 
-  async #uploadFullReply(
-    row: DeliveryRunRecord,
-    runId: string,
-    text: string,
-    inlineMaxBytes: number,
-  ): Promise<RunResultPayload> {
-    const shortRunId = runId.slice(-8).replace(/[^a-zA-Z0-9_-]/g, '_');
-    const attachmentId = await this.#server.uploadRoomAttachment({
-      botId: row.botId,
-      roomId: row.roomId,
-      fileName: `reply-${shortRunId}.md`,
-      contentType: 'text/markdown; charset=utf-8',
-      data: Buffer.from(text, 'utf8'),
-    });
-    const preview = truncatePrefixUtf8(text, Math.min(2048, inlineMaxBytes), '…');
-    // The ellipsis by itself must not make a whitespace-only prefix visible.
-    return {
-      state: 'COMPLETED',
-      result: {
-        kind: 'MIXED',
-        body: {
-          ...(preview.slice(0, -1).trim() ? { text: preview } : {}),
-          attachments: [{ attachmentId, role: 'FULL_TEXT' }],
-        },
-      },
-    };
-  }
-
   #finishOutbox(runId: string): void {
     this.#store.markOutboxDelivered(runId);
     this.#inlineMaxBytesByRun.delete(runId);
@@ -1046,7 +1005,12 @@ export class HostRuntime {
           const text = stored.result.body.text;
           const limit = this.#inlineMaxBytesByRun.get(runId) ?? this.#sessionInlineMaxBytes;
           if (Buffer.byteLength(text) > limit) {
-            payload = await this.#uploadFullReply(row, runId, text, limit);
+            const shortRunId = runId.slice(-8).replace(/[^a-zA-Z0-9_-]/g, '_');
+            const body = await uploadFullText({
+              server: this.#server, botId: row.botId, roomId: row.roomId,
+              fileName: `reply-${shortRunId}.md`, text, inlineMaxBytes: limit,
+            });
+            payload = { state: 'COMPLETED', result: { kind: 'MIXED', body } };
           }
         }
         if (this.#stopped || !this.#connectionEpoch) return;
