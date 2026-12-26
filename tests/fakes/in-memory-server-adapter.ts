@@ -1,6 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import {
   AttachmentDownloadError,
+  type BotCapabilityQuery,
   type BotTrigger,
   type ConnectedInfo,
   type DeliveryContextResponse,
@@ -297,6 +298,18 @@ export class InMemoryServerAdapter implements HostServerPort {
       contextMessages: [],
       quotedMessage: null,
     };
+  }
+
+  async readBotCapability(botId: string, query: BotCapabilityQuery, signal: AbortSignal) {
+    signal.throwIfAborted();
+    return { botId, ...query };
+  }
+
+  async downloadRoomAttachment(
+    botId: string, roomId: string, attachmentId: string, destPath: string, signal: AbortSignal,
+  ): Promise<void> {
+    signal.throwIfAborted();
+    await this.downloadAttachment(`${botId}:${roomId}`, attachmentId, destPath);
   }
 
   async uploadRoomAttachment(cmd: UploadRoomAttachmentCommand): Promise<string> {

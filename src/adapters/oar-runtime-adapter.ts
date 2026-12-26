@@ -29,6 +29,7 @@ import {
   type FrameworkAuthStatus,
   type HostCatalogFramework,
   type HostModelsResult,
+  type HostServerPort,
   type RunPhase,
 } from '../ports/host-server-port.js';
 import type {
@@ -38,8 +39,11 @@ import type {
   RuntimeEnginePort,
   TurnExecutionResult,
 } from '../ports/runtime-engine-port.js';
+import { BotCapabilityMcpBridge, TOOL_INSTRUCTIONS } from './bot-capability-mcp-bridge.js';
 
 export interface OarRuntimeAdapterOptions {
+  /** Omit for standalone scans and runtimes without a Host connection. */
+  server?: HostServerPort;
   /** Optional list of ESM package names or file paths exporting OAR Runtime instance(s). */
   extraRuntimes?: readonly string[];
   /** Optional base directory for resolving relative extraRuntime paths. */
@@ -60,6 +64,7 @@ interface CachedSession {
   reasoningEffort: string | null;
   persona: string | null;
   session: Session;
+  bridge?: BotCapabilityMcpBridge;
 }
 
 function isOarRuntime(value: unknown): value is Runtime {
@@ -248,6 +253,7 @@ export function subscribeRootTextDeltas(
  * Directly integrates @botiverse/oar@0.158.0+ and optional extraRuntimes via createRuntimeRegistry.
  */
 export class OarRuntimeAdapter implements RuntimeEnginePort {
+  readonly #server?: HostServerPort;
   readonly #extraSpecifiers: readonly string[];
   readonly #baseDir: string;
   readonly #probeTimeoutMs: number;
@@ -259,8 +265,11 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
 
   readonly #installations = new Map<string, AvailableInstallation>();
   readonly #sessions = new Map<string, CachedSession>();
+  // A server starts before runtime.session() can return its cacheable handle.
+  #openingBridges = new Set<BotCapabilityMcpBridge>();
 
   constructor(options: OarRuntimeAdapterOptions = {}) {
+    this.#server = options.server;
     this.#extraSpecifiers = options.extraRuntimes ?? [];
     this.#baseDir = options.baseDir ?? process.cwd();
     this.#probeTimeoutMs = options.probeTimeoutMs ?? 40_000;
@@ -472,6 +481,7 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
       };
     }
 
+    const opening = this.#openingBridges;
     const registry = await this.#getRegistry();
     const runtime = registry.get(cmd.frameworkId);
     if (!runtime) {
@@ -502,10 +512,10 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
       (cached.contextGeneration !== cmd.contextGeneration ||
         cached.memberEpoch !== targetMemberEpoch ||
         cached.frameworkId !== cmd.frameworkId ||
-        cached.cwd !== cmd.cwd)
+        cached.cwd !== cmd.cwd ||
+        (cmd.nativeSessionId && cmd.nativeSessionId !== cached.nativeSessionId))
     ) {
-      this.#sessions.delete(cacheKey);
-      await cached.session.dispose().catch(() => {});
+      await this.#evictCachedSession(cacheKey, cached.session);
       cached = undefined;
     }
 
@@ -515,7 +525,7 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
     const resumeTarget = cmd.nativeSessionId ?? cached?.nativeSessionId ?? null;
 
     let session: Session | null = null;
-    if (cached && (!cmd.nativeSessionId || cached.nativeSessionId === cmd.nativeSessionId)) {
+    if (cached) {
       const personaChanged = cached.persona !== targetPersona;
       const modelClearedToDefault = targetModel === null && cached.modelId !== null;
       const optionsChanged =
@@ -524,8 +534,7 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
       if (personaChanged || modelClearedToDefault) {
         // Persona update or clearing modelId back to default cannot be done via session.configure():
         // dispose cached handle and resume with the updated options.
-        this.#sessions.delete(cacheKey);
-        await cached.session.dispose().catch(() => {});
+        await this.#evictCachedSession(cacheKey, cached.session);
         cached = undefined;
       } else if (!optionsChanged) {
         session = cached.session;
@@ -569,25 +578,45 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
         }
       } else {
         // Runtimes without configure() (e.g. OpenCode, Cursor): dispose handle and resume with new options.
-        this.#sessions.delete(cacheKey);
-        await cached.session.dispose().catch(() => {});
+        await this.#evictCachedSession(cacheKey, cached.session);
         cached = undefined;
       }
     }
 
     if (!session) {
-      const openOptions = this.#buildSessionOptions(
-        runtime,
-        installation,
-        { ...cmd, nativeSessionId: resumeTarget },
-        shellEnv,
-      );
+      const caps = installedSessionCapabilities(runtime, installation);
+      const refused = caps.refusedSessionOptions;
+      let bridge: BotCapabilityMcpBridge | undefined;
       try {
+        if (
+          this.#server &&
+          refused?.mcpServers === undefined &&
+          refused?.mcpServerCredentials === undefined &&
+          caps.mcpTransports?.includes('http') === true
+        ) {
+          bridge = await BotCapabilityMcpBridge.start(this.#server);
+          opening.add(bridge);
+        }
+        if (opening !== this.#openingBridges) {
+          await bridge?.close();
+          return { status: 'CANCELLED' };
+        }
+        const openOptions = this.#buildSessionOptions(
+          { ...cmd, nativeSessionId: resumeTarget }, shellEnv, refused, bridge,
+        );
         session = await runtime.session(installation, openOptions);
       } catch (error) {
+        if (opening === this.#openingBridges) await bridge?.close();
         return this.#classifyOpenError(error);
+      } finally {
+        if (bridge) opening.delete(bridge);
       }
-      this.#sessions.set(cacheKey, {
+      if (opening !== this.#openingBridges) {
+        await session.dispose().catch(() => {});
+        return { status: 'CANCELLED', nativeSessionId: session.id };
+      }
+      cached = {
+        bridge,
         contextGeneration: cmd.contextGeneration,
         memberEpoch: targetMemberEpoch,
         frameworkId: cmd.frameworkId,
@@ -597,7 +626,8 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
         reasoningEffort: targetEffort,
         persona: targetPersona,
         session,
-      });
+      };
+      this.#sessions.set(cacheKey, cached);
     }
 
     if (options?.signal?.aborted) {
@@ -610,6 +640,9 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
     const startSeq = session.records().at(-1)?.seq ?? -1;
     options?.onPhaseSampler?.(() => resolvePhase(session, cmd.frameworkId));
 
+    // HostRuntime serializes turns for each (botId, roomKey).
+    const bridge = cached?.bridge;
+    if (bridge) bridge.slot.current = cmd;
     let unsubscribeEvents: (() => void) | null = null;
     try {
       if (cmd.onTextDelta) {
@@ -729,6 +762,7 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
         failureSummary: message,
       };
     } finally {
+      if (bridge) bridge.slot.current = null;
       if (unsubscribeEvents) {
         try {
           unsubscribeEvents();
@@ -741,34 +775,28 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
 
   async #evictCachedSession(cacheKey: string, session: Session): Promise<void> {
     const current = this.#sessions.get(cacheKey);
-    if (current?.session === session) {
-      this.#sessions.delete(cacheKey);
-    }
-    await session.dispose().catch(() => {});
+    if (current?.session !== session) return;
+    this.#sessions.delete(cacheKey);
+    await this.#disposeSession(current);
+  }
+
+  async #disposeSession({ session, bridge }: CachedSession): Promise<void> {
+    await Promise.allSettled([bridge?.close(), session.dispose()]);
   }
 
   #buildSessionOptions(
-    runtime: Runtime,
-    installation: AvailableInstallation,
     cmd: ExecuteTurnCommand,
     shellEnv: SessionOptions['env'] | undefined,
+    refused: Runtime['refusedSessionOptions'],
+    bridge?: BotCapabilityMcpBridge,
   ): SessionOptions {
-    const caps = installedSessionCapabilities(runtime, installation);
-    const refused = caps.refusedSessionOptions ?? runtime.refusedSessionOptions;
     const env =
       shellEnv && refused?.env === undefined ? shellEnv : undefined;
     const persona = normalizeOptionalOption(cmd.persona);
     const model = normalizeOptionalOption(cmd.modelId);
     const effort = normalizeOptionalOption(cmd.reasoningEffort);
 
-    let personaFields: Partial<SessionOptions> = {};
-    if (persona) {
-      if (refused?.appendSystemPrompt === undefined) {
-        personaFields = { appendSystemPrompt: persona };
-      } else if (refused?.systemPrompt === undefined) {
-        personaFields = { systemPrompt: persona };
-      }
-    }
+    const appendSystemPrompt = [persona, bridge && TOOL_INSTRUCTIONS].filter(Boolean).join('\n\n');
 
     // Default YOLO / no-approval mode: omit approvals and nativePermissions.
     return {
@@ -777,7 +805,8 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
       ...(env !== undefined ? { env } : {}),
-      ...personaFields,
+      ...(bridge ? { mcpServers: [bridge.served.server] } : {}),
+      ...(appendSystemPrompt && refused?.appendSystemPrompt === undefined ? { appendSystemPrompt } : {}),
     };
   }
 
@@ -810,6 +839,11 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
   async dispose(): Promise<void> {
     const sessions = [...this.#sessions.values()];
     this.#sessions.clear();
-    await Promise.allSettled(sessions.map((entry) => entry.session.dispose()));
+    const opening = this.#openingBridges;
+    this.#openingBridges = new Set();
+    await Promise.allSettled([
+      ...Array.from(opening, bridge => bridge.close()),
+      ...sessions.map(entry => this.#disposeSession(entry)),
+    ]);
   }
 }

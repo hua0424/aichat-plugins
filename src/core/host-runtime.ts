@@ -837,6 +837,7 @@ export class HostRuntime {
       const progressTimer = setInterval(emitProgressIfChanged, this.#progressIntervalMs);
       progressTimer.unref?.();
 
+      const limit = parseReplyInlineMaxBytes(deliveryContext.replyInlineMaxBytes);
       let execution: Awaited<ReturnType<RuntimeEnginePort['executeTurn']>>;
       try {
         execution = await this.#runtime.executeTurn(
@@ -844,6 +845,11 @@ export class HostRuntime {
             runId,
             botId: trigger.botId,
             roomKey,
+            roomId: trigger.roomId,
+            roomType: deliveryContext.roomType,
+            triggerUserId: trigger.triggerUserId,
+            triggerMessageId: trigger.message.messageId,
+            inlineMaxBytes: limit ?? this.#sessionInlineMaxBytes,
             contextGeneration,
             memberEpoch,
             frameworkId: trigger.frameworkId,
@@ -909,7 +915,6 @@ export class HostRuntime {
       }
 
       this.#store.recordTerminalResult(runId, terminalPayload);
-      const limit = parseReplyInlineMaxBytes(deliveryContext.replyInlineMaxBytes);
       if (terminalPayload.state === 'COMPLETED' && limit !== undefined) {
         this.#inlineMaxBytesByRun.set(runId, limit);
       }

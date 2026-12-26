@@ -1001,14 +1001,16 @@ test('#624 Test 3: downloadAttachment handles single-hop 302 with empty headers,
     await adapter.downloadAttachment('del_1', 'att_direct_200', directPath);
     assert.equal(readFileSync(directPath, 'utf8'), 'DIRECT_200_BODY');
 
-    // 7. First-hop Host 401 DOES clear #accessToken (next Host call re-logs in)
+    // 7. Host 401 refreshes immediately. If the single retry also fails, discard that token.
     await assert.rejects(
       () => adapter.downloadAttachment('del_1', 'att_host_401', join(home, 'host401.bin')),
       (err: unknown) => err instanceof AttachmentDownloadError && err.status === 401,
     );
-    await adapter.fetchDeliveryContext('del_1', 0);
-    assert.equal(sessionLoginCount, 2, 'First-hop Host 401 must clear #accessToken and trigger re-login');
+    assert.equal(sessionLoginCount, 2);
     assert.equal(lastHostAuthHeader, 'Bearer tok_host_2');
+    await adapter.fetchDeliveryContext('del_1', 0);
+    assert.equal(sessionLoginCount, 3);
+    assert.equal(lastHostAuthHeader, 'Bearer tok_host_3');
   } finally {
     await new Promise<void>((r) => hostServer.close(() => r()));
     await new Promise<void>((r) => ossServer.close(() => r()));

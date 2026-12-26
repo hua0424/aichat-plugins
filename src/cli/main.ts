@@ -32,10 +32,6 @@ async function runStart(): Promise<number> {
 
   const dbPath = join(config.aichatHome, 'host.sqlite');
   const store = new HostStateStore(dbPath);
-  const runtimeAdapter = new OarRuntimeAdapter({
-    extraRuntimes: config.extraRuntimes,
-    baseDir: config.aichatHome,
-  });
   const serverAdapter = new HttpWsServerAdapter({
     serverUrl: config.serverUrl,
     hostId: config.hostId,
@@ -48,6 +44,11 @@ async function runStart(): Promise<number> {
     },
   });
 
+  const runtimeAdapter = new OarRuntimeAdapter({
+    server: serverAdapter,
+    extraRuntimes: config.extraRuntimes,
+    baseDir: config.aichatHome,
+  });
   const hostRuntime = new HostRuntime({
     hostId: config.hostId,
     aichatHome: config.aichatHome,
