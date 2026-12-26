@@ -825,7 +825,7 @@ test('#624 Test 3: downloadAttachment handles single-hop 302 with empty headers,
           hostId: 'h_302',
           accessToken: `tok_host_${sessionLoginCount}`,
           expiresAt: new Date(Date.now() + 60_000).toISOString(),
-          capabilities: { maxTextBytes: 262_144 },
+          capabilities: { replyInlineMaxBytes: 65_536 },
         }),
       );
       return;
@@ -1085,7 +1085,7 @@ test('#624 Test 4: Per-attachment 60s timeout and 50 MiB byte guardrails enforce
           hostId: 'h_guard',
           accessToken: 'tok_guard',
           expiresAt: new Date(Date.now() + 60_000).toISOString(),
-          capabilities: { maxTextBytes: 262_144 },
+          capabilities: { replyInlineMaxBytes: 65_536 },
         }),
       );
       return;

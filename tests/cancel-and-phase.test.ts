@@ -957,7 +957,7 @@ test('#617 Test 4: 14-enum resolvePhase without inputJson, 2.5s phase reporting 
           hostId: 'h_ws_617',
           accessToken: 'tok_ws_617',
           expiresAt: new Date(Date.now() + 60_000).toISOString(),
-          capabilities: { maxTextBytes: 262_144 },
+          capabilities: { replyInlineMaxBytes: 65_536 },
         }),
       );
       return;
@@ -1222,7 +1222,7 @@ test('#617 MF-2: HttpWsServerAdapter.sendProgress() drops empty text with invali
           hostId: 'h_ws_mf2',
           accessToken: 'tok_ws_mf2',
           expiresAt: new Date(Date.now() + 60_000).toISOString(),
-          capabilities: { maxTextBytes: 262_144 },
+          capabilities: { replyInlineMaxBytes: 65_536 },
         }),
       );
       return;

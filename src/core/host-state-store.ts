@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   HistorySessionItem,
   HistoryTurnItem,
-  RunResultPayload,
+  StoredRunResult,
 } from '../ports/host-server-port.js';
 import { sanitizeFailureCode, sanitizeFailureSummary } from './host-runtime.js';
 
@@ -556,7 +556,7 @@ export class HostStateStore {
 
   recordTerminalResult(
     runId: string,
-    payload: RunResultPayload,
+    payload: StoredRunResult,
     options?: { outboxPending?: boolean },
   ): void {
     const finishedAt = new Date().toISOString();
@@ -630,17 +630,28 @@ export class HostStateStore {
   }
 
   listPendingOutbox(nowMs: number): DeliveryRunRecord[] {
+    return [...this.iteratePendingOutbox(nowMs)];
+  }
+
+  // Snapshot only IDs. Load each full reply just before delivery and recheck its
+  // eligibility because another flush may have finished it during an upload.
+  *iteratePendingOutbox(nowMs: number): Generator<DeliveryRunRecord> {
     const rows = this.#db
       .prepare(
-        `SELECT *
+        `SELECT run_id
            FROM deliveries_and_runs
           WHERE outbox_pending = 1
             AND run_id IS NOT NULL
             AND (next_retry_at IS NULL OR next_retry_at <= ?)
           ORDER BY created_at ASC`,
       )
-      .all(nowMs) as unknown as RawDeliveryRow[];
-    return rows.map(mapDelivery);
+      .all(nowMs) as Array<{ run_id: string }>;
+    for (const { run_id } of rows) {
+      const row = this.getDeliveryByRunId(run_id);
+      if (row?.outboxPending && (row.nextRetryAt === null || row.nextRetryAt <= nowMs)) {
+        yield row;
+      }
+    }
   }
 
   /**

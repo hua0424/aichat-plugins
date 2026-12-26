@@ -708,7 +708,7 @@ test('#607 Test 5: HttpWsServerAdapter emits exact /ws/host v:2 run.progress JSO
           hostId: 'h_ws_prog',
           accessToken: 'tok_ws_prog',
           expiresAt: new Date(Date.now() + 60_000).toISOString(),
-          capabilities: { maxTextBytes: 262_144 },
+          capabilities: { replyInlineMaxBytes: 4096 },
         }),
       );
       return;
@@ -755,14 +755,12 @@ test('#607 Test 5: HttpWsServerAdapter emits exact /ws/host v:2 run.progress JSO
   });
 
   try {
-    let connectedResolve!: () => void;
-    const connected = new Promise<void>((r) => {
-      connectedResolve = r;
+    const connected = new Promise<number>((resolve) => {
+      adapter.onConnected(info => resolve(info.replyInlineMaxBytes));
     });
-    adapter.onConnected(() => connectedResolve());
 
     await adapter.connect();
-    await connected;
+    assert.equal(await connected, 4096);
 
     await adapter.sendProgress({
       runId: 'run_01JPROG000000000000000001',

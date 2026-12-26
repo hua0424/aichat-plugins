@@ -24,7 +24,7 @@ Canonical architecture & wire contract live in `huaaichat/aichatoverview`:
 - **Core Module 2 — `HostStateStore`** (`src/core/host-state-store.ts`):
   - `node:sqlite` (`DatabaseSync`, WAL) with strictly 3 tables: `host_meta`, `bot_sessions` (PK `(bot_id, room_key, context_generation)`), and `deliveries_and_runs` (also serving `history.query` via `prompt_text`).
 - **Core Module 3 — `HostRuntime`** (`src/core/host-runtime.ts`):
-  - Multi-Bot concurrency, per-`(botId, roomKey)` FIFO serialization, 60s idempotent `delivery.ack` handover, heartbeats, 256 KiB inline UTF-8 validation, HTTP-only terminal outbox, restart recovery (`UNKNOWN_AFTER_RESTART`), `run.query`, and `history.query`.
+  - Multi-Bot concurrency, per-`(botId, roomKey)` FIFO serialization, 60s idempotent `delivery.ack` handover, heartbeats, full-text SQLite persistence and UTF-8 inline/Markdown routing, HTTP-only terminal outbox, restart recovery (`UNKNOWN_AFTER_RESTART`), `run.query`, and `history.query`.
 - **CLI** (`src/cli/config.ts`, `src/cli/main.ts`):
   - `$AICHAT_HOME/host.json` + `AICHAT_HOME` / `AICHAT_SERVER_URL` / `AICHAT_HOST_ID` / `AICHAT_HOST_SECRET` env overrides; strictly 2 commands: `start` and `doctor`.
 
@@ -35,7 +35,7 @@ Canonical architecture & wire contract live in `huaaichat/aichatoverview`:
    - Initial async `host.catalog.report` after `ws.ready` omits `requestId`; replies to `host.scan.request` echo `requestId`.
    - `run.snapshot` is read-only status refresh; terminal results are submitted **only** via HTTP `POST /api/v2/host/runs/{runId}/result`.
    - `catalogVersion` and `contextGeneration` are handled as strings.
-   - HTTP `401` and `403` during Host disable/session revocation are `RETRYABLE` — never drop local `outbox_pending = 1` entries so they flush once the Host is re-enabled and re-authenticated.
+   - HTTP result submission `401` and `403` during Host disable/session revocation are `RETRYABLE` — never drop local `outbox_pending = 1` entries so they flush once the Host is re-enabled and re-authenticated. Permanent upload errors (including `403`) clear the pending flag and preserve the full local reply.
 3. **Data safety**: Framework switching increments `contextGeneration` to open a fresh `nativeSessionId` without deleting workspace files or `deliveries_and_runs` history. Deleting a Bot or Host never `rm -rf`s disk workspaces.
 
 ## Commands

@@ -2,8 +2,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import {
+  AttachmentUploadError,
+  DEFAULT_REPLY_INLINE_MAX_BYTES,
   isAttachmentUnavailableError,
   normalizeMessageContent,
+  parseReplyInlineMaxBytes,
   type BotTrigger,
   type ConnectedInfo,
   type DeliveryReceipt,
@@ -16,6 +19,7 @@ import {
   type RunResultPayload,
   type RunSnapshot,
   type ScanRequest,
+  type StoredRunResult,
   type Unsubscribe,
 } from '../ports/host-server-port.js';
 import type { RuntimeEnginePort } from '../ports/runtime-engine-port.js';
@@ -27,7 +31,6 @@ import {
 } from './prompt-context-renderer.js';
 import { ensureWorkspaceDirectory, resolveWorkspace } from './workspace-resolver.js';
 
-export const DEFAULT_MAX_TEXT_BYTES = 262_144;
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
 export const DEFAULT_PROGRESS_INTERVAL_MS = 2_500;
 export const MAX_PROGRESS_TEXT_BYTES = 16_384;
@@ -101,6 +104,24 @@ export function truncateProgressTextUtf8(
   return prefix + text.slice(startIndex);
 }
 
+/** Keep a complete UTF-8 prefix, counting the suffix only when truncation is needed. */
+export function truncatePrefixUtf8(text: string, maxBytes: number, suffix: string): string {
+  if (text.length <= maxBytes && Buffer.byteLength(text) <= maxBytes) {
+    return text;
+  }
+  let remaining = maxBytes - Buffer.byteLength(suffix);
+  if (remaining < 0) {
+    return '';
+  }
+  let end = 0;
+  for (const point of text) {
+    remaining -= Buffer.byteLength(point);
+    if (remaining < 0) break;
+    end += point.length;
+  }
+  return text.slice(0, end) + suffix;
+}
+
 export function sanitizeFailureCode(code: string | null | undefined): string {
   const trimmed = (code ?? '').trim();
   const base = trimmed.length > 0 ? trimmed : 'RUNTIME_FAILED';
@@ -142,7 +163,7 @@ interface ActiveEntry {
   cancelled: boolean;
 }
 
-function normalizeInlineText(text: string): string {
+function normalizeReplyText(text: string): string {
   return text.replace(/\r\n/g, '\n');
 }
 
@@ -234,7 +255,7 @@ function resolveSessionMemberEpoch(trigger: BotTrigger): number {
   return typeof epoch === 'number' && Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : 0;
 }
 
-function payloadFromRecord(record: DeliveryRunRecord): RunResultPayload | null {
+function payloadFromRecord(record: DeliveryRunRecord): StoredRunResult | null {
   switch (record.resultState) {
     case 'COMPLETED':
       return {
@@ -264,7 +285,7 @@ function payloadFromRecord(record: DeliveryRunRecord): RunResultPayload | null {
 /**
  * Core Module 3: HostRuntime.
  * Coordinates 1 Host -> N Bots concurrency, per-(botId, roomKey) FIFO serialization,
- * 60s idempotent delivery handover, heartbeats, 256 KiB inline validation,
+ * 60s idempotent delivery handover, heartbeats, full-text persistence,
  * HTTP single-channel outbox retries, and restart recovery.
  */
 export class HostRuntime {
@@ -285,7 +306,9 @@ export class HostRuntime {
   #started = false;
   #stopped = false;
   #connectionEpoch: string | null = null;
-  #maxTextBytes = DEFAULT_MAX_TEXT_BYTES;
+  #sessionInlineMaxBytes = DEFAULT_REPLY_INLINE_MAX_BYTES;
+  // Keep context authoritative for each live run across retries. Recovered runs use the new session.
+  readonly #inlineMaxBytesByRun = new Map<string, number>();
 
   readonly #ackingDeliveries = new Set<string>();
   readonly #queues = new Map<string, Promise<void>>();
@@ -407,7 +430,8 @@ export class HostRuntime {
 
   #handleConnected(info: ConnectedInfo): void {
     this.#connectionEpoch = info.connectionEpoch;
-    this.#maxTextBytes = Math.min(DEFAULT_MAX_TEXT_BYTES, Math.max(1, info.maxTextBytes));
+    this.#sessionInlineMaxBytes =
+      parseReplyInlineMaxBytes(info.replyInlineMaxBytes) ?? DEFAULT_REPLY_INLINE_MAX_BYTES;
     this.#log('info', `Connected to server (epoch=${info.connectionEpoch})`);
 
     // Async non-blocking catalog report after ws.ready — MUST omit requestId.
@@ -854,7 +878,7 @@ export class HostRuntime {
         return;
       }
 
-      const terminalPayload: RunResultPayload = entry.cancelled
+      const terminalPayload: StoredRunResult = entry.cancelled
         ? { state: 'CANCELLED' }
         : this.#buildTerminalPayload(execution);
       const shouldAdvanceWatermark =
@@ -885,7 +909,10 @@ export class HostRuntime {
       }
 
       this.#store.recordTerminalResult(runId, terminalPayload);
-      await this.flushOutbox();
+      const limit = parseReplyInlineMaxBytes(deliveryContext.replyInlineMaxBytes);
+      if (terminalPayload.state === 'COMPLETED' && limit !== undefined) {
+        this.#inlineMaxBytesByRun.set(runId, limit);
+      }
     } catch (error) {
       if (this.#stopped && !entry.cancelled) {
         return;
@@ -901,33 +928,25 @@ export class HostRuntime {
           error instanceof Error ? error.message : String(error),
         ),
       });
-      await this.flushOutbox();
     } finally {
       this.#activeEntries.delete(trigger.deliveryId);
       if (attachmentTempDir) {
         rmSync(attachmentTempDir, { recursive: true, force: true });
       }
     }
+    // Delivery errors must never overwrite the durable execution result with RUNTIME_FAILED.
+    await this.flushOutbox();
   }
 
   #buildTerminalPayload(
     execution: Awaited<ReturnType<RuntimeEnginePort['executeTurn']>>,
-  ): RunResultPayload {
+  ): StoredRunResult {
     if (execution.status === 'COMPLETED') {
-      const normalized = normalizeInlineText(execution.text);
-      const byteLength = Buffer.byteLength(normalized, 'utf8');
-      if (byteLength > this.#maxTextBytes) {
-        return {
-          state: 'FAILED',
-          failureCode: sanitizeFailureCode('REPLY_TOO_LARGE'),
-          failureSummary: sanitizeFailureSummary('回复超过 256 KiB 上限，请缩小输出范围'),
-        };
-      }
       return {
         state: 'COMPLETED',
         result: {
           kind: 'TEXT',
-          body: { text: normalized },
+          body: { text: normalizeReplyText(execution.text) },
         },
       };
     }
@@ -967,31 +986,73 @@ export class HostRuntime {
     }
   }
 
+  async #uploadFullReply(
+    row: DeliveryRunRecord,
+    runId: string,
+    text: string,
+    inlineMaxBytes: number,
+  ): Promise<RunResultPayload> {
+    const shortRunId = runId.slice(-8).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const attachmentId = await this.#server.uploadRoomAttachment({
+      botId: row.botId,
+      roomId: row.roomId,
+      fileName: `reply-${shortRunId}.md`,
+      contentType: 'text/markdown; charset=utf-8',
+      data: Buffer.from(text, 'utf8'),
+    });
+    const preview = truncatePrefixUtf8(text, Math.min(2048, inlineMaxBytes), '…');
+    // The ellipsis by itself must not make a whitespace-only prefix visible.
+    return {
+      state: 'COMPLETED',
+      result: {
+        kind: 'MIXED',
+        body: {
+          ...(preview.slice(0, -1).trim() ? { text: preview } : {}),
+          attachments: [{ attachmentId, role: 'FULL_TEXT' }],
+        },
+      },
+    };
+  }
+
+  #finishOutbox(runId: string): void {
+    this.#store.markOutboxDelivered(runId);
+    this.#inlineMaxBytesByRun.delete(runId);
+  }
+
   async flushOutbox(): Promise<void> {
     if (this.#stopped || !this.#connectionEpoch) {
       return;
     }
-    const epoch = this.#connectionEpoch;
-    const pending = this.#store.listPendingOutbox(Date.now());
+    const pending = this.#store.iteratePendingOutbox(Date.now());
     for (const row of pending) {
+      if (this.#stopped) return;
       if (!row.runId || this.#inFlightOutbox.has(row.runId)) {
         continue;
       }
-      const payload = payloadFromRecord(row);
-      if (!payload) {
+      const stored = payloadFromRecord(row);
+      if (!stored) {
         continue;
       }
       const runId = row.runId;
       this.#inFlightOutbox.add(runId);
       try {
+        let payload: RunResultPayload = stored;
+        if (stored.state === 'COMPLETED') {
+          const text = stored.result.body.text;
+          const limit = this.#inlineMaxBytesByRun.get(runId) ?? this.#sessionInlineMaxBytes;
+          if (Buffer.byteLength(text) > limit) {
+            payload = await this.#uploadFullReply(row, runId, text, limit);
+          }
+        }
+        if (this.#stopped || !this.#connectionEpoch) return;
         const outcome = await this.#server.submitRunResult({
           runId,
           botId: row.botId,
-          connectionEpoch: epoch,
+          connectionEpoch: this.#connectionEpoch,
           ...payload,
         });
         if (outcome.kind === 'TERMINAL') {
-          this.#store.markOutboxDelivered(runId);
+          this.#finishOutbox(runId);
         } else {
           // RETRYABLE (including 401/403 when Host is disabled, 503 cache unavailable, network errors):
           // NEVER drop outbox_pending; schedule backoff retry so it succeeds once re-enabled/re-authed.
@@ -1001,7 +1062,16 @@ export class HostRuntime {
           this.#store.scheduleOutboxRetry(runId, nextCount, Date.now() + delayMs);
         }
       } catch (error) {
-        this.#log('warn', `HTTP result submission error for ${runId}, keeping in outbox`, error);
+        // Never log a presigned URL, error body, credentials, or the reply itself.
+        const stage = error instanceof AttachmentUploadError
+          ? `${error.stage} HTTP ${error.status}`
+          : 'transport error';
+        if (error instanceof AttachmentUploadError && error.permanent) {
+          this.#log('error', `Permanent upload rejection for ${runId} (${stage}), kept local reply`);
+          this.#finishOutbox(runId);
+          continue;
+        }
+        this.#log('warn', `Delivery failed for ${runId} (${stage}), keeping in outbox`);
         const nextCount = row.retryCount + 1;
         const delayMs = Math.min(30_000, 500 * 2 ** Math.min(row.retryCount, 6));
         this.#store.scheduleOutboxRetry(runId, nextCount, Date.now() + delayMs);
@@ -1035,9 +1105,6 @@ export class HostRuntime {
         row.state === 'NOT_FOUND'
           ? 'UNKNOWN_AFTER_RESTART'
           : row.state,
-      ...(row.state === 'COMPLETED' && row.resultText !== null
-        ? { result: { kind: 'TEXT', body: { text: row.resultText } } }
-        : {}),
       ...(row.state === 'FAILED'
         ? {
             failureCode: sanitizeFailureCode(row.failureCode),
@@ -1066,7 +1133,12 @@ export class HostRuntime {
     await this.#server.respondHistory(
       {
         botId: req.botId,
-        items: page.items,
+        items: page.items.map((item) => ({
+          ...item,
+          resultText: item.resultText === null
+            ? null
+            : truncatePrefixUtf8(item.resultText, 8192, '… [已截断]'),
+        })),
         nextCursor: page.nextCursor,
       },
       req.requestId,

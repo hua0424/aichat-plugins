@@ -21,6 +21,7 @@ import {
   type SubmitRunResultCommand,
   type SubmitRunResultOutcome,
   type Unsubscribe,
+  type UploadRoomAttachmentCommand,
 } from '../../src/ports/host-server-port.js';
 
 export interface RecordedCatalogReport {
@@ -49,7 +50,7 @@ export interface RecordedHistoryResponse {
  */
 export class InMemoryServerAdapter implements HostServerPort {
   readonly hostId: string;
-  readonly maxTextBytes: number;
+  readonly replyInlineMaxBytes: number;
 
   connected = false;
   connectionEpoch = 'ep_1';
@@ -65,6 +66,7 @@ export class InMemoryServerAdapter implements HostServerPort {
   readonly runSnapshots: RecordedRunSnapshot[] = [];
   readonly historyResponses: RecordedHistoryResponse[] = [];
   readonly contextRequests: Array<{ deliveryId: string; afterSeq: number }> = [];
+  readonly attachmentUploads: UploadRoomAttachmentCommand[] = [];
   readonly attachmentDownloads: Array<{ deliveryId: string; attachmentId: string }> = [];
 
   /** Per-deliveryId scripted ack behaviors (shifted one by one per attempt). */
@@ -98,9 +100,9 @@ export class InMemoryServerAdapter implements HostServerPort {
   readonly #historyQueryListeners = new Set<(req: HistoryQueryRequest) => void>();
   readonly #fatalListeners = new Set<(info: FatalDisconnectInfo) => void>();
 
-  constructor(hostId = 'h_test_01', maxTextBytes = 262_144) {
+  constructor(hostId = 'h_test_01', replyInlineMaxBytes = 65_536) {
     this.hostId = hostId;
-    this.maxTextBytes = maxTextBytes;
+    this.replyInlineMaxBytes = replyInlineMaxBytes;
   }
 
   scriptDeliveryAck(
@@ -149,7 +151,7 @@ export class InMemoryServerAdapter implements HostServerPort {
     const info: ConnectedInfo = {
       hostId: this.hostId,
       connectionEpoch: this.connectionEpoch,
-      maxTextBytes: this.maxTextBytes,
+      replyInlineMaxBytes: this.replyInlineMaxBytes,
     };
     for (const listener of this.#connectedListeners) {
       listener(info);
@@ -295,6 +297,11 @@ export class InMemoryServerAdapter implements HostServerPort {
       contextMessages: [],
       quotedMessage: null,
     };
+  }
+
+  async uploadRoomAttachment(cmd: UploadRoomAttachmentCommand): Promise<string> {
+    this.attachmentUploads.push(cmd);
+    return `att_${this.attachmentUploads.length}`;
   }
 
   async downloadAttachment(
