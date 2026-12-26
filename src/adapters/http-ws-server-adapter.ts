@@ -11,8 +11,11 @@ import {
 } from '../core/host-runtime.js';
 import {
   AttachmentDownloadError,
+  AttachmentUploadError,
+  DEFAULT_REPLY_INLINE_MAX_BYTES,
   MAX_MESSAGE_ATTACHMENTS,
   RUN_PHASE_WHITELIST,
+  parseReplyInlineMaxBytes,
   type BotTrigger,
   type ConnectedInfo,
   type DeliveryContextResponse,
@@ -37,6 +40,7 @@ import {
   type TriggerAttachment,
   type TriggerScope,
   type Unsubscribe,
+  type UploadRoomAttachmentCommand,
 } from '../ports/host-server-port.js';
 import { ContextClient } from './context-client.js';
 
@@ -320,7 +324,7 @@ export class HttpWsServerAdapter implements HostServerPort {
   readonly #contextClient: ContextClient;
 
   #accessToken: string | null = null;
-  #maxTextBytes = 262_144;
+  #replyInlineMaxBytes = DEFAULT_REPLY_INLINE_MAX_BYTES;
   #ws: WebSocket | null = null;
   #connectionEpoch: string | null = null;
   #pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -431,7 +435,7 @@ export class HttpWsServerAdapter implements HostServerPort {
       hostId?: string;
       accessToken?: string;
       expiresAt?: string;
-      capabilities?: { maxTextBytes?: number };
+      capabilities?: { replyInlineMaxBytes?: number };
     };
 
     const accessToken = asNonEmptyString(data.accessToken);
@@ -440,10 +444,8 @@ export class HttpWsServerAdapter implements HostServerPort {
     }
 
     this.#accessToken = accessToken;
-    const reportedMax = data.capabilities?.maxTextBytes;
-    if (typeof reportedMax === 'number' && Number.isSafeInteger(reportedMax) && reportedMax > 0) {
-      this.#maxTextBytes = Math.min(262_144, reportedMax);
-    }
+    this.#replyInlineMaxBytes =
+      parseReplyInlineMaxBytes(data.capabilities?.replyInlineMaxBytes) ?? DEFAULT_REPLY_INLINE_MAX_BYTES;
   }
 
   async #fetchWsTicket(): Promise<string> {
@@ -644,7 +646,7 @@ export class HttpWsServerAdapter implements HostServerPort {
           const info: ConnectedInfo = {
             hostId: this.#hostId,
             connectionEpoch: epoch,
-            maxTextBytes: this.#maxTextBytes,
+            replyInlineMaxBytes: this.#replyInlineMaxBytes,
           };
           for (const listener of this.#connectedListeners) {
             listener(info);
@@ -991,6 +993,78 @@ export class HttpWsServerAdapter implements HostServerPort {
     afterSeq: number,
   ): Promise<DeliveryContextResponse> {
     return this.#contextClient.fetchDeliveryContext(deliveryId, afterSeq);
+  }
+
+  async uploadRoomAttachment(cmd: UploadRoomAttachmentCommand): Promise<string> {
+    const { botId, roomId, fileName, contentType, data } = cmd;
+    const url =
+      `${this.#serverUrl}/api/v2/host/bots/${encodeURIComponent(botId)}` +
+      `/rooms/${encodeURIComponent(roomId)}/attachments/presign`;
+    const presign = async (): Promise<Response> => {
+      const token = await this.#ensureAccessToken();
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ fileName, contentType, byteSize: data.byteLength }),
+        redirect: 'manual',
+        signal: AbortSignal.any([
+          this.#shutdownController.signal,
+          AbortSignal.timeout(this.#httpTimeoutMs),
+        ]),
+      });
+      if (response.status === 401 && this.#accessToken === token) {
+        this.#accessToken = null;
+      }
+      return response;
+    };
+
+    let response = await presign();
+    if (response.status === 401) {
+      await response.body?.cancel().catch(() => {});
+      response = await presign();
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new AttachmentUploadError('presign', response.status);
+    }
+
+    // The shared room presign DTO has no method field. Storage always uses PUT.
+    const ticket = (await response.json()) as {
+      attachmentId?: string;
+      uploadUrl?: string;
+      uploadHeaders?: Record<string, string>;
+    };
+    const attachmentId = asNonEmptyString(ticket.attachmentId);
+    const uploadUrl = asNonEmptyString(ticket.uploadUrl);
+    if (!attachmentId || !uploadUrl) {
+      throw new Error('Invalid attachment presign response');
+    }
+
+    // The storage request has an independent credential boundary. Never follow
+    // redirects or feed storage failures back into the Host token lifecycle.
+    const headers = new Headers(ticket.uploadHeaders);
+    headers.delete('Authorization');
+    headers.delete('Cookie');
+    if (!headers.has('Content-Type')) headers.set('Content-Type', contentType);
+    const put = await fetch(uploadUrl, {
+      method: 'PUT',
+      headers,
+      body: data,
+      credentials: 'omit',
+      redirect: 'manual',
+      signal: AbortSignal.any([
+        this.#shutdownController.signal,
+        AbortSignal.timeout(60_000),
+      ]),
+    });
+    await put.body?.cancel().catch(() => {});
+    if (!put.ok) {
+      throw new AttachmentUploadError('PUT', put.status);
+    }
+    return attachmentId;
   }
 
   async downloadAttachment(

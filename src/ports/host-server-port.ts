@@ -145,7 +145,16 @@ export function normalizeMessageContent(msg: MessageBodyUnion): NormalizedMessag
   };
 }
 
+export const DEFAULT_REPLY_INLINE_MAX_BYTES = 65_536;
+
+export function parseReplyInlineMaxBytes(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 256 && value <= 262_144
+    ? value
+    : undefined;
+}
+
 export interface DeliveryContextResponse {
+  replyInlineMaxBytes?: number;
   deliveryId: string;
   roomId: string;
   roomType: RoomType;
@@ -160,6 +169,25 @@ export interface DeliveryContextResponse {
   promptTemplate: string;
   contextMessages: ContextMessage[];
   quotedMessage: ContextMessage | null;
+}
+
+export interface UploadRoomAttachmentCommand {
+  botId: string;
+  roomId: string;
+  fileName: string;
+  contentType: string;
+  data: Uint8Array<ArrayBuffer>;
+}
+
+export class AttachmentUploadError extends Error {
+  constructor(readonly stage: 'presign' | 'PUT', readonly status: number) {
+    super(`Attachment ${stage} failed (HTTP ${status})`);
+    this.name = 'AttachmentUploadError';
+  }
+
+  get permanent(): boolean {
+    return this.status >= 400 && this.status < 500 && ![401, 408, 425, 429].includes(this.status);
+  }
 }
 
 export type AttachmentDownloadErrorCode =
@@ -253,7 +281,8 @@ export interface RunCancel {
   runId?: string;
 }
 
-export type RunResultPayload =
+/** The durable result always contains the complete text. Only the HTTP command can carry a reference. */
+export type StoredRunResult =
   | {
       state: 'COMPLETED';
       result: {
@@ -269,6 +298,17 @@ export type RunResultPayload =
   | { state: 'NO_REPLY' }
   | { state: 'CANCELLED' }
   | { state: 'UNKNOWN_AFTER_RESTART' };
+
+export type RunResultPayload = StoredRunResult | {
+  state: 'COMPLETED';
+  result: {
+    kind: 'MIXED';
+    body: {
+      text?: string;
+      attachments: Array<{ attachmentId: string; role?: 'FULL_TEXT' }>;
+    };
+  };
+};
 
 export type SubmitRunResultCommand = RunResultPayload & {
   runId: string;
@@ -307,10 +347,6 @@ export interface RunSnapshot {
     | 'NO_REPLY'
     | 'CANCELLED'
     | 'UNKNOWN_AFTER_RESTART';
-  result?: {
-    kind: 'TEXT';
-    body: { text: string };
-  };
   failureCode?: string;
   failureSummary?: string | null;
 }
@@ -367,7 +403,7 @@ export interface HistoryResponse {
 export interface ConnectedInfo {
   hostId: string;
   connectionEpoch: string;
-  maxTextBytes: number;
+  replyInlineMaxBytes: number;
 }
 
 export interface ScanRequest {
@@ -423,6 +459,8 @@ export interface HostServerPort {
   respondRunQuery(snapshot: RunSnapshot, requestId: string): Promise<void>;
   respondHistory(response: HistoryResponse, requestId: string): Promise<void>;
   fetchDeliveryContext(deliveryId: string, afterSeq: number): Promise<DeliveryContextResponse>;
+  /** Presign for this bot and room, then PUT to storage and return the staged attachment ID. */
+  uploadRoomAttachment(cmd: UploadRoomAttachmentCommand): Promise<string>;
   downloadAttachment(deliveryId: string, attachmentId: string, destPath: string): Promise<void>;
 
   onConnected(handler: (info: ConnectedInfo) => void): Unsubscribe;

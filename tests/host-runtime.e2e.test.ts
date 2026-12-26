@@ -741,7 +741,7 @@ test('Fix #1: FAILED fields truncate by Unicode code points and normalize blank 
             hostId: 'h_http_fix1',
             accessToken: 'tok_fix1',
             expiresAt: new Date(Date.now() + 60_000).toISOString(),
-            capabilities: { maxTextBytes: 262_144 },
+            capabilities: { replyInlineMaxBytes: 65_536 },
           }),
         );
         return;

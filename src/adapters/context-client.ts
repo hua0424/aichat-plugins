@@ -1,5 +1,6 @@
 import {
   MAX_MESSAGE_ATTACHMENTS,
+  parseReplyInlineMaxBytes,
   type ContextAttachment,
   type ContextMessage,
   type DeliveryContextResponse,
@@ -257,7 +258,9 @@ export function parseDeliveryContextResponse(raw: unknown): DeliveryContextRespo
       ? null
       : parseContextMessage(obj.quotedMessage);
 
+  const replyInlineMaxBytes = parseReplyInlineMaxBytes(obj.replyInlineMaxBytes);
   return {
+    ...(replyInlineMaxBytes !== undefined ? { replyInlineMaxBytes } : {}),
     deliveryId,
     roomId,
     roomType,

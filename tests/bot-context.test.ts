@@ -1170,7 +1170,7 @@ test('#615 Test 7: HttpWsServerAdapter wire test for /context single-shot fetch 
           hostId: 'h_wire_615',
           accessToken: 'tok_615',
           expiresAt: new Date(Date.now() + 60_000).toISOString(),
-          capabilities: { maxTextBytes: 262_144 },
+          capabilities: { replyInlineMaxBytes: 65_536 },
         }),
       );
       return;
