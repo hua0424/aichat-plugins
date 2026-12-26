@@ -23,6 +23,7 @@ import {
   type RuntimeRegistry,
   type Session,
   type SessionOptions,
+  type ToolOutputPart,
 } from '@botiverse/oar';
 import {
   RUN_PHASE_WHITELIST,
@@ -195,6 +196,61 @@ export function resolvePhase(
     return RUN_PHASE_WHITELIST.has(kind) ? (kind as RunPhase) : undefined;
   }
   return undefined;
+}
+
+// Some runtimes include the MCP server name in the tool name.
+const SEND_MESSAGE_TOOLS = new Set([
+  'aichat_send_message',
+  'aichat_aichat_send_message',
+  'mcp__aichat__aichat_send_message',
+]);
+
+function sentToRoom(part: ToolOutputPart, roomId: string): boolean {
+  if (part.type === 'image') return false;
+  try {
+    const receipt: unknown = part.type === 'text' ? JSON.parse(part.text) : part.value;
+    return typeof receipt === 'object' && receipt !== null && 'roomId' in receipt && receipt.roomId === roomId;
+  } catch {
+    // A missing or unreadable result cannot confirm delivery.
+    return false;
+  }
+}
+
+// promptAndWait joins text across tools. Keep separate boundaries because a query
+// after a send must not erase a normal confirmation written between the two.
+function completedText(session: Session, startSeq: number, roomId: string, text: string): string {
+  const records = session.records();
+  let i = records.length;
+  while (i > 0 && records[i - 1].seq > startSeq) i--;
+
+  const calls = new Map<string, string>();
+  let toolTail: string | undefined;
+  let sendTail: string | undefined;
+  for (; i < records.length; i++) {
+    const record = records[i];
+    if (record.kind !== 'frame' || record.sessionId !== session.id || record.agentPath.length > 0) continue;
+    for (const event of record.body.events) {
+      if (event.kind === 'text_delta') {
+        if (toolTail !== undefined) toolTail += event.text;
+        if (sendTail !== undefined) sendTail += event.text;
+      } else if (event.kind === 'tool_call_started') {
+        toolTail = '';
+        calls.set(event.callId, event.toolName ?? event.tool);
+      } else if (event.kind === 'tool_call_ended') {
+        const tool = calls.get(event.callId);
+        if (tool === undefined) continue;
+        calls.delete(event.callId);
+        toolTail = '';
+        if (SEND_MESSAGE_TOOLS.has(tool) && event.result === 'ok' &&
+            event.content?.some(part => sentToRoom(part, roomId))) {
+          sendTail = '';
+        }
+      }
+    }
+  }
+  const afterSend = sendTail?.trim();
+  if (toolTail?.trim() === 'NO_REPLY' || afterSend === '' || afterSend === 'NO_REPLY') return '';
+  return text;
 }
 
 function hasSessionExitedOrReleased(
@@ -672,7 +728,7 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
           return {
             status: 'COMPLETED',
             nativeSessionId: session.id,
-            text: run.text,
+            text: completedText(session, startSeq, cmd.roomId, run.text),
           };
         }
         if (run.outcome.kind === 'aborted') {
