@@ -27,6 +27,14 @@ import { HostStateStore } from '../src/core/host-state-store.js';
 import type { BotTrigger, TriggerScope } from '../src/ports/host-server-port.js';
 import { InMemoryServerAdapter } from './fakes/in-memory-server-adapter.js';
 
+const directContext = {
+  roomId: 'rm_direct',
+  roomType: 'DIRECT',
+  triggerUserId: 'u_owner',
+  triggerMessageId: 'msg_direct',
+  inlineMaxBytes: 65_536,
+} as const;
+
 function makeTempHome(prefix: string): string {
   return mkdtempSync(join(tmpdir(), `aichat-progress-${prefix}-`));
 }
@@ -201,6 +209,7 @@ test('#607 Test 1: OAR observer filters historical cursor, foreign sessionId, an
     // Turn 1: seeds historical records in the session stream
     const turn1Deltas: string[] = [];
     const r1 = await adapter.executeTurn({
+      ...directContext,
       runId: 'run_filter_1',
       botId: 'bot_filter',
       roomKey: 'direct:master',
@@ -217,6 +226,7 @@ test('#607 Test 1: OAR observer filters historical cursor, foreign sessionId, an
     // Turn 2: reuses the exact same Session; must advance cursor past Turn 1 and filter all noise
     const turn2Deltas: string[] = [];
     const r2 = await adapter.executeTurn({
+      ...directContext,
       runId: 'run_filter_2',
       botId: 'bot_filter',
       roomKey: 'direct:master',

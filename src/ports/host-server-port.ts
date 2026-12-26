@@ -171,6 +171,21 @@ export interface DeliveryContextResponse {
   quotedMessage: ContextMessage | null;
 }
 
+interface BotPage {
+  cursor?: string;
+  limit?: number;
+}
+
+/** Closed set of reads. The model cannot supply a Host URL, bot identity or HTTP method. */
+export type BotCapabilityQuery =
+  | { kind: 'profile' }
+  | ({ kind: 'search'; q: string } & BotPage)
+  | { kind: 'batch'; userIds: string[] }
+  | ({ kind: 'contacts' | 'rooms' } & BotPage)
+  | ({ kind: 'members'; roomId: string } & BotPage)
+  | { kind: 'messages'; roomId: string; beforeSeq?: string; afterSeq?: string; limit?: number }
+  | { kind: 'message'; roomId: string; messageId: string };
+
 export interface UploadRoomAttachmentCommand {
   botId: string;
   roomId: string;
@@ -459,6 +474,19 @@ export interface HostServerPort {
   respondRunQuery(snapshot: RunSnapshot, requestId: string): Promise<void>;
   respondHistory(response: HistoryResponse, requestId: string): Promise<void>;
   fetchDeliveryContext(deliveryId: string, afterSeq: number): Promise<DeliveryContextResponse>;
+  /** Preserve the server projection, including string IDs, opaque cursors and nullable fields. */
+  readBotCapability(
+    botId: string,
+    query: BotCapabilityQuery,
+    signal: AbortSignal,
+  ): Promise<Record<string, unknown>>;
+  downloadRoomAttachment(
+    botId: string,
+    roomId: string,
+    attachmentId: string,
+    destPath: string,
+    signal: AbortSignal,
+  ): Promise<void>;
   /** Presign for this bot and room, then PUT to storage and return the staged attachment ID. */
   uploadRoomAttachment(cmd: UploadRoomAttachmentCommand): Promise<string>;
   downloadAttachment(deliveryId: string, attachmentId: string, destPath: string): Promise<void>;

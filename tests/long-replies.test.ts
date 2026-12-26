@@ -105,12 +105,16 @@ async function startHost(t: TestContext, sessionLimit = 65_536, home = makeHome(
 }
 
 test('#625 context overrides session per turn, including the UTF-8 boundary and whitespace preview', async (t) => {
-  const { server, reply } = await startHost(t, 512);
+  const { server, runtime, reply } = await startHost(t, 512);
   const exact = '🙂'.repeat(64);
   await reply('run_exact', exact, 256);
   await reply('run_oversize', exact + 'x', 256);
   await reply('run_larger', '字'.repeat(300), 1024);
   await reply('run_blank', ' \n'.repeat(1024) + '正文');
+  assert.deepEqual(runtime.calls.map(({ cmd }) => cmd.inlineMaxBytes), [256, 256, 1024, 512]);
+  const { roomId, roomType, triggerUserId, triggerMessageId } = runtime.calls[0].cmd;
+  assert.deepEqual([roomId, roomType, triggerUserId, triggerMessageId],
+    ['room_test', 'DIRECT', 'owner', 'msg_run_exact']);
   assert.equal(server.attachmentUploads.length, 2);
   assert.deepEqual(server.httpResultSubmissions.map(cmd => cmd.state === 'COMPLETED' && cmd.result), [
     { kind: 'TEXT', body: { text: exact } },

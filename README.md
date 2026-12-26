@@ -16,6 +16,7 @@ aichat-plugins/
 │   │   ├── host-server-port.ts
 │   │   └── runtime-engine-port.ts
 │   ├── adapters/                   # 生产适配器（每接缝 1 个）
+│   │   ├── bot-capability-mcp-bridge.ts  # 每个会话的只读工具与活跃轮次上下文
 │   │   ├── http-ws-server-adapter.ts
 │   │   └── oar-runtime-adapter.ts
 │   ├── core/                       # 3 个内部核心深度模块
@@ -58,6 +59,15 @@ aichat-plugins/
 
 `extraRuntimes` 可配置第三方标准 `@botiverse/oar` `Runtime` ESM 包名或模块路径，启动时通过 `createRuntimeRegistry([...defaultRuntimes.list(), ...loadedExtraRuntimes])` 自动注册。
 
+## Bot 只读工具
+
+`start` 为支持 HTTP MCP 且接受服务器配置和凭证的 OAR 运行时自动启用七个工具。其他运行时保留被动回复。每个 Bot 和房间工作区复用独立的本机 MCP 服务，仅在执行对话时接受调用。
+
+- 用 `aichat_get_context` 查看自身资料与当前触发信息。
+- 用 `aichat_search_users`、`aichat_list_friends`、`aichat_list_rooms`、`aichat_get_room_members` 查询可见用户和房间。
+- 用 `aichat_get_messages` 翻页或按消息 ID 查询。ID、序号和游标均为字符串。
+- 将历史消息的 `attachmentId` 和可选的 `fileName` 传给 `aichat_download_attachment`。每次下载都由服务端重新鉴权，成功后直接写入当前工作区的 `.aichat-downloads/`，同名文件会被覆盖。文件保留在本地，请按需清理。
+
 ## CLI 命令
 
 仅保留 2 条命令（无交互式 `init` 向导）：
@@ -86,6 +96,6 @@ pnpm install --frozen-lockfile
 pnpm build
 pnpm lint
 
-# 3. 运行 4 条核心主路径端到端测试
+# 3. 运行全量测试（含本机 MCP 和 HTTP 回环测试）
 pnpm test:run
 ```

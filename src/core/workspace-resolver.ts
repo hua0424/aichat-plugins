@@ -1,5 +1,5 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { lstatSync, mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type { TriggerScope } from '../ports/host-server-port.js';
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -60,4 +60,13 @@ export function resolveWorkspace(
 
 export function ensureWorkspaceDirectory(cwd: string): void {
   mkdirSync(cwd, { recursive: true });
+}
+
+/** Direct overwrites must not follow directory/file symlinks or modify a hard-linked file. */
+export function assertSafeDownloadPath(path: string): void {
+  if (!lstatSync(dirname(path)).isDirectory()) throw new Error('Unsafe attachment path');
+  const existing = lstatSync(path, { throwIfNoEntry: false });
+  if (existing && (!existing.isFile() || existing.nlink !== 1)) {
+    throw new Error('Unsafe attachment path');
+  }
 }

@@ -1,6 +1,7 @@
 import type {
   HostCatalogFramework,
   HostModelsResult,
+  RoomType,
   RunPhase,
 } from './host-server-port.js';
 
@@ -20,6 +21,11 @@ export interface ExecuteTurnCommand {
   runId: string;
   botId: string;
   roomKey: string;
+  roomId: string;
+  roomType: RoomType;
+  triggerUserId: string;
+  triggerMessageId: string;
+  inlineMaxBytes: number;
   contextGeneration: string;
   memberEpoch?: number;
   frameworkId: string;

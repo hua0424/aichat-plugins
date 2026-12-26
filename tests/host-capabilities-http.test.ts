@@ -1,0 +1,240 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import {
+  DEFAULT_ATTACHMENT_DOWNLOAD_TIMEOUT_MS, DEFAULT_ATTACHMENT_MAX_BYTES, HttpWsServerAdapter,
+} from '../src/adapters/http-ws-server-adapter.js';
+import type { BotCapabilityQuery } from '../src/ports/host-server-port.js';
+
+const prefix = '/api/v2/host/bots/bot_1';
+const signal = new AbortController().signal;
+
+async function localHost(
+  t: TestContext,
+  handle: (req: IncomingMessage, res: ServerResponse) => void,
+  options: { attachmentMaxBytes?: number; attachmentDownloadTimeoutMs?: number } = {},
+) {
+  const dir = mkdtempSync(join(tmpdir(), 'aichat-host-read-'));
+  let logins = 0;
+  const service = createServer((req, res) => {
+    if (req.url === '/api/v2/host/session') {
+      res.end(JSON.stringify({ hostId: 'host', accessToken: `token_${++logins}` }));
+      return;
+    }
+    handle(req, res);
+  });
+  await new Promise<void>(resolve => service.listen(0, '127.0.0.1', resolve));
+  const addr = service.address();
+  assert.ok(addr && typeof addr === 'object');
+  const adapter = new HttpWsServerAdapter({
+    hostId: 'host', hostSecret: 'secret', serverUrl: `http://127.0.0.1:${addr.port}`, ...options,
+  });
+  t.after(async () => {
+    await adapter.disconnect();
+    service.closeAllConnections();
+    await new Promise<void>(resolve => service.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const file = join(dir, 'attachment');
+  return {
+    adapter, dir, file, logins: () => logins,
+    read: (query: BotCapabilityQuery) => adapter.readBotCapability('bot_1', query, signal),
+    download: (id: string, abort = signal) => adapter.downloadRoomAttachment('bot_1', 'room_1', id, file, abort),
+  };
+}
+
+function error(res: ServerResponse, status: number, code: string) {
+  res.writeHead(status).end(JSON.stringify({ requestId: 'r', error: { code, message: 'detail' } }));
+}
+
+test('#627 Host wire preserves envelopes, nullable fields, opaque cursors and string IDs/seq', async t => {
+  const user = {
+    id: '9007199254740993', username: 'user', displayName: 'U', avatarUrl: null,
+    description: '介绍', accountType: 'BOT',
+  };
+  const cursor = '09007199254740993+/=';
+  const stamp = '2026-12-26T12:00:00.000Z';
+  const state = { roomId: 'room_1', memberEpoch: '2', membershipVersion: '3', roomLastSeq: user.id };
+  const group = { roomType: 'GROUP', name: '讨论', avatarUrl: null, ownerId: 'u', allMuted: true };
+  const message = {
+    messageId: 'msg_1', seq: user.id, senderId: user.id, senderType: 'BOT', kind: 'TEXT',
+    body: { text: 'hello' }, mentions: ['01'], inReplyTo: null, committedAt: stamp,
+  };
+  const page = { ...state, messages: [message], hasMore: true, nextBeforeSeq: user.id, nextAfterSeq: null };
+  const cases: [BotCapabilityQuery, string, object][] = [
+    [{ kind: 'profile' }, '/profile', { user, ownerId: 'owner', sharePolicy: 'PRIVATE', enabled: true }],
+    [{ kind: 'search', q: '李 +&', limit: 20 }, '/users/search?q=%E6%9D%8E+%2B%26&limit=20',
+      { items: [user], nextCursor: cursor }],
+    [{ kind: 'batch', userIds: [user.id, user.id, 'hidden'] }, '/users/batch', { users: { [user.id]: user } }],
+    [{ kind: 'batch', userIds: [] }, '/users/batch', { users: {} }],
+    [{ kind: 'contacts', cursor, limit: 50 }, '/contacts?cursor=09007199254740993%2B%2F%3D&limit=50',
+      { items: [{ user, remark: null, enabled: true }], nextCursor: null }],
+    [{ kind: 'rooms' }, '/rooms', {
+      items: [{ ...state, ...group, peerUserId: null, updatedAt: stamp, myRole: 'ADMIN',
+        mySpeakMutedUntil: null, previewMessage: message }], nextCursor: null,
+    }],
+    [{ kind: 'members', roomId: state.roomId, limit: 100 }, '/rooms/room_1/members?limit=100', {
+      roomId: state.roomId, ...group, membershipVersion: '3', nextCursor: null,
+      items: [{ userId: user.id, role: 'MEMBER', memberEpoch: '1', nicknameInRoom: null,
+        speakMutedUntil: null, user, enabled: false }],
+    }],
+    [{ kind: 'messages', roomId: state.roomId }, '/rooms/room_1/messages', page],
+    [{ kind: 'messages', roomId: state.roomId, beforeSeq: user.id, limit: 50 },
+      '/rooms/room_1/messages?beforeSeq=9007199254740993&limit=50',
+      { ...page, messages: [], hasMore: false, nextBeforeSeq: null }],
+    [{ kind: 'messages', roomId: state.roomId, afterSeq: '0' },
+      '/rooms/room_1/messages?afterSeq=0', { ...page, hasMore: false, nextBeforeSeq: null }],
+    [{ kind: 'message', roomId: state.roomId, messageId: 'msg_1' },
+      '/rooms/room_1/messages/msg_1', { message }],
+  ];
+  const requests: unknown[] = [];
+  const { read, logins } = await localHost(t, async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const response = cases[requests.length][2];
+    requests.push([req.method, req.url, req.headers.authorization, body && JSON.parse(body)]);
+    res.end(JSON.stringify(response));
+  });
+  for (const [query, path, projection] of cases) {
+    assert.deepEqual(await read(query), projection);
+    assert.deepEqual(requests.at(-1), [
+      query.kind === 'batch' ? 'POST' : 'GET', prefix + path, 'Bearer token_1',
+      query.kind === 'batch' ? { userIds: query.userIds } : '',
+    ]);
+  }
+  assert.equal(logins(), 1);
+});
+
+test('#627 concurrent JSON, delivery and room 401s share one refresh, including late stale responses', { timeout: 8000 }, async t => {
+  const waiting: ServerResponse[] = [];
+  const requests: string[] = [];
+  let stale: ServerResponse | undefined;
+  const { read, download, file, adapter, dir, logins } = await localHost(t, (req, res) => {
+    requests.push(req.headers.authorization!);
+    if (req.headers.authorization === 'Bearer token_1') {
+      waiting.push(res);
+      if (waiting.length === 3) {
+        stale = waiting.pop();
+        for (const response of waiting) error(response, 401, 'AUTH_EXPIRED');
+      }
+      return;
+    }
+    if (stale) {
+      error(stale, 401, 'AUTH_EXPIRED');
+      stale = undefined;
+    }
+    res.end(req.url?.endsWith('/profile') ? '{"enabled":true}' : 'bytes');
+  });
+  const delivery = join(dir, 'delivery');
+  const [profile] = await Promise.all([
+    read({ kind: 'profile' }), download('att_1'), adapter.downloadAttachment('del', 'att', delivery),
+  ]);
+  assert.deepEqual(profile, { enabled: true });
+  assert.equal(readFileSync(file, 'utf8'), 'bytes');
+  assert.equal(readFileSync(delivery, 'utf8'), 'bytes');
+  assert.equal(logins(), 2);
+  assert.deepEqual(requests, [...Array(3).fill('Bearer token_1'), ...Array(3).fill('Bearer token_2')]);
+});
+
+test('#627 Host error codes reach tools, only 401 retries and stops after one attempt', async t => {
+  let attempts = 0;
+  let status = 401;
+  let code = 'AUTH_EXPIRED';
+  const { read, logins, download } = await localHost(t, (_, res) => {
+    attempts++;
+    error(res, status, code);
+  });
+  await assert.rejects(read({ kind: 'profile' }), /401, AUTH_EXPIRED/);
+  assert.equal(attempts, 2);
+  assert.equal(logins(), 2);
+  for ([status, code] of [
+    [400, 'INVALID_ARGUMENT'], [404, 'BOT_NOT_FOUND'], [404, 'ROOM_FORBIDDEN'],
+    [404, 'MESSAGE_NOT_FOUND'], [503, 'MESSAGE_CACHE_UNAVAILABLE'],
+  ] as const) {
+    await assert.rejects(read({ kind: 'message', roomId: 'room_1', messageId: 'msg' }),
+      new RegExp(`${status}, ${code}`));
+  }
+  assert.equal(attempts, 7);
+  status = 404;
+  code = 'BOT_NOT_FOUND';
+  await assert.rejects(download('att'), /404, BOT_NOT_FOUND/);
+  code = 'ATTACHMENT_NOT_FOUND';
+  await assert.rejects(download('att'), { status, code });
+  status = 410;
+  code = 'ATTACHMENT_EXPIRED';
+  await assert.rejects(download('att'), { status, code, message: /410, ATTACHMENT_EXPIRED/ });
+});
+
+test('#627 room download reauthorizes, strips credentials on 302, rejects extra hops and oversized objects', async t => {
+  const host: unknown[] = [];
+  const storage: IncomingMessage['headers'][] = [];
+  const { logins, download, file } = await localHost(t, (req, res) => {
+    if (req.url?.startsWith('/storage/')) {
+      storage.push(req.headers);
+      switch (req.url) {
+        case '/storage/denied': return res.writeHead(403).end();
+        case '/storage/expired': return res.writeHead(401).end();
+        case '/storage/redirect': return res.writeHead(302, { Location: '/storage/ok' }).end();
+        case '/storage/large':
+          return res.writeHead(200, { 'Content-Length': 50 * 1024 * 1024 + 1 }).flushHeaders();
+        default: return res.end('new bytes');
+      }
+    }
+    host.push([req.url, req.headers.authorization]);
+    const id = req.url?.split('/').at(-2);
+    res.writeHead(302, { Location: '/storage/' + id }).end();
+  });
+  assert.equal(DEFAULT_ATTACHMENT_MAX_BYTES, 50 * 1024 * 1024);
+  assert.equal(DEFAULT_ATTACHMENT_DOWNLOAD_TIMEOUT_MS, 60_000);
+  await assert.rejects(download('denied'), { status: 403 });
+  await assert.rejects(download('expired'), { status: 401 });
+  await assert.rejects(download('redirect'), /single-hop/);
+  await assert.rejects(download('large'), /52428800/);
+  assert.ok(!existsSync(file));
+  await download('ok');
+  await download('ok');
+  assert.equal(readFileSync(file, 'utf8'), 'new bytes');
+  assert.equal(logins(), 1);
+  const ids = ['denied', 'expired', 'redirect', 'large', 'ok', 'ok'];
+  assert.deepEqual(host, ids.map(id => [
+    `${prefix}/rooms/room_1/attachments/${id}/content?disposition=attachment`, 'Bearer token_1',
+  ]));
+  assert.equal(storage.length, ids.length);
+  for (const headers of storage) {
+    assert.equal(headers.authorization, undefined);
+    assert.equal(headers.cookie, undefined);
+    assert.equal(headers['content-type'], undefined);
+  }
+});
+
+test('#627 room downloads enforce streamed size, timeout, and MCP cancellation', async t => {
+  const { download, file, adapter } = await localHost(t, (req, res) => {
+    if (req.url?.startsWith('/storage')) {
+      res.write('123');
+      if (req.url === '/storage/large') res.end('456');
+      return;
+    }
+    res.writeHead(302, { Location: '/storage/' + req.url?.split('/').at(-2) }).end();
+  }, { attachmentMaxBytes: 5, attachmentDownloadTimeoutMs: 250 });
+  await assert.rejects(download('large'), /maximum allowed size/);
+  assert.ok(!existsSync(file));
+  await assert.rejects(download('slow'), /abort|timeout/i);
+  assert.ok(!existsSync(file));
+  const cancelled = AbortSignal.abort();
+  await assert.rejects(download('cancelled', cancelled), { name: 'AbortError' });
+  await assert.rejects(adapter.readBotCapability('bot_1', { kind: 'profile' }, cancelled), { name: 'AbortError' });
+});
+
+test('#627 download rechecks the destination after Host authentication', async t => {
+  const { file, dir, download } = await localHost(t, (_, res) => {
+    symlinkSync(join(dir, 'other'), file);
+    res.end('replacement');
+  });
+  const other = join(dir, 'other');
+  writeFileSync(other, 'original');
+  await assert.rejects(download('att'), /Unsafe attachment path/);
+  assert.equal(readFileSync(other, 'utf8'), 'original');
+});

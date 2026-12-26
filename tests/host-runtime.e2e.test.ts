@@ -22,6 +22,14 @@ import type { BotTrigger, TriggerScope } from '../src/ports/host-server-port.js'
 import { FakeRuntimeAdapter } from './fakes/fake-runtime-adapter.js';
 import { InMemoryServerAdapter } from './fakes/in-memory-server-adapter.js';
 
+const directContext = {
+  roomId: 'rm_direct',
+  roomType: 'DIRECT',
+  triggerUserId: 'u_owner',
+  triggerMessageId: 'msg_direct',
+  inlineMaxBytes: 65_536,
+} as const;
+
 function makeTrigger(overrides: Partial<BotTrigger> & {
   deliveryId: string;
   botId: string;
@@ -155,6 +163,7 @@ test('Core Path 1: 0-Bot Host online, async tri-state catalog report and on-dema
       registry: createRuntimeRegistry([scripted]),
     });
     const turnRes = await oarAdapter.executeTurn({
+      ...directContext,
       runId: 'run_oar_direct',
       botId: 'bot_oar',
       roomKey: 'direct:master',
@@ -820,6 +829,7 @@ test('Fixes #2/#3/#4: OarRuntimeAdapter evicts dead sessions, reloads on persona
     });
 
     const firstTurn = await exitAdapter.executeTurn({
+      ...directContext,
       runId: 'r_exit_1',
       botId: 'bot_e',
       roomKey: 'direct:master',
@@ -833,6 +843,7 @@ test('Fixes #2/#3/#4: OarRuntimeAdapter evicts dead sessions, reloads on persona
 
     // Next turn MUST open a fresh session and succeed (dead handle was evicted)
     const secondTurn = await exitAdapter.executeTurn({
+      ...directContext,
       runId: 'r_exit_2',
       botId: 'bot_e',
       roomKey: 'direct:master',
@@ -915,6 +926,7 @@ test('Fixes #2/#3/#4: OarRuntimeAdapter evicts dead sessions, reloads on persona
 
     // Turn 1: initial open with model + effort + persona A
     const t1 = await spyAdapter.executeTurn({
+      ...directContext,
       runId: 'r_spy_1',
       botId: 'bot_s',
       roomKey: 'direct:master',
@@ -933,6 +945,7 @@ test('Fixes #2/#3/#4: OarRuntimeAdapter evicts dead sessions, reloads on persona
 
     // Turn 2: same persona (with surrounding whitespace) + changed model -> in-place configure()
     const t2 = await spyAdapter.executeTurn({
+      ...directContext,
       runId: 'r_spy_2',
       botId: 'bot_s',
       roomKey: 'direct:master',
@@ -952,6 +965,7 @@ test('Fixes #2/#3/#4: OarRuntimeAdapter evicts dead sessions, reloads on persona
 
     // Fix #3: persona changed -> dispose old handle & resume with new persona (NOT configure)
     const t3 = await spyAdapter.executeTurn({
+      ...directContext,
       runId: 'r_spy_3',
       botId: 'bot_s',
       roomKey: 'direct:master',
@@ -972,6 +986,7 @@ test('Fixes #2/#3/#4: OarRuntimeAdapter evicts dead sessions, reloads on persona
 
     // Fix #4: modelId cleared back to null -> dispose & resume with omitted model (NOT configure)
     const t4 = await spyAdapter.executeTurn({
+      ...directContext,
       runId: 'r_spy_4',
       botId: 'bot_s',
       roomKey: 'direct:master',
@@ -992,6 +1007,7 @@ test('Fixes #2/#3/#4: OarRuntimeAdapter evicts dead sessions, reloads on persona
 
     // Fix #3b: persona cleared to "" (normalized to null) -> dispose & resume with no persona
     const t5 = await spyAdapter.executeTurn({
+      ...directContext,
       runId: 'r_spy_5',
       botId: 'bot_s',
       roomKey: 'direct:master',
@@ -1011,6 +1027,7 @@ test('Fixes #2/#3/#4: OarRuntimeAdapter evicts dead sessions, reloads on persona
     // Fix #2b: rejected(disposed) evicts dead handle and swallows secondary dispose error -> next turn recovers
     rejectNextPromptAsDisposed = true;
     const t6 = await spyAdapter.executeTurn({
+      ...directContext,
       runId: 'r_spy_6',
       botId: 'bot_s',
       roomKey: 'direct:master',
@@ -1027,6 +1044,7 @@ test('Fixes #2/#3/#4: OarRuntimeAdapter evicts dead sessions, reloads on persona
     assert.equal(disposeCalls, 4);
 
     const t7 = await spyAdapter.executeTurn({
+      ...directContext,
       runId: 'r_spy_7',
       botId: 'bot_s',
       roomKey: 'direct:master',
