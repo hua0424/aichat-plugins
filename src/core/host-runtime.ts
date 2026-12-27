@@ -30,8 +30,15 @@ import {
   type DownloadedTriggerAttachment,
   type ResolvedQuotedAttachment,
 } from './prompt-context-renderer.js';
+import { RunScheduler, type RunSchedulerOptions } from './run-scheduler.js';
 import { ensureWorkspaceDirectory, resolveWorkspace } from './workspace-resolver.js';
 
+export const DEFAULT_TURN_TIMEOUT_MS = 900_000;
+const TURN_TIMEOUT_RESULT: StoredRunResult = {
+  state: 'FAILED',
+  failureCode: 'RUN_TIMEOUT',
+  failureSummary: '单轮执行超过最大时长限制，已自动中止',
+};
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
 export const DEFAULT_PROGRESS_INTERVAL_MS = 2_500;
 export const MAX_PROGRESS_TEXT_BYTES = 16_384;
@@ -125,7 +132,8 @@ export function sanitizeFailureSummary(summary: string | null | undefined): stri
   return clipped.length > 0 ? clipped : null;
 }
 
-export interface HostRuntimeOptions {
+export interface HostRuntimeOptions extends RunSchedulerOptions {
+  turnTimeoutMs?: number;
   hostId: string;
   aichatHome: string;
   server: HostServerPort;
@@ -296,12 +304,15 @@ export class HostRuntime {
   readonly #inlineMaxBytesByRun = new Map<string, number>();
 
   readonly #ackingDeliveries = new Set<string>();
-  readonly #queues = new Map<string, Promise<void>>();
+  readonly #scheduler: RunScheduler;
+  readonly #turnTimeoutMs: number;
   readonly #activeEntries = new Map<string, ActiveEntry>();
   readonly #inFlightOutbox = new Set<string>();
   readonly #backgroundTasks = new Set<Promise<void>>();
 
   constructor(options: HostRuntimeOptions) {
+    this.#scheduler = new RunScheduler(options);
+    this.#turnTimeoutMs = options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
     this.#hostId = options.hostId;
     this.#aichatHome = options.aichatHome;
     this.#server = options.server;
@@ -379,9 +390,8 @@ export class HostRuntime {
   }
 
   async waitForIdle(): Promise<void> {
-    while (this.#backgroundTasks.size > 0 || this.#queues.size > 0) {
-      const pending = [...this.#backgroundTasks, ...this.#queues.values()];
-      await Promise.allSettled(pending);
+    while (this.#backgroundTasks.size > 0) {
+      await Promise.allSettled(this.#backgroundTasks);
     }
   }
 
@@ -554,19 +564,31 @@ export class HostRuntime {
       controller: new AbortController(),
       cancelled: false,
     };
-    this.#activeEntries.set(trigger.deliveryId, entry);
-    void this.#server
-      .sendHeartbeat({
-        runId,
-        botId: trigger.botId,
-        progressSeq: entry.progressSeq,
-        state: 'QUEUED',
-      })
-      .catch(() => {});
+    // Keep the tracked trigger pending through queueing and execution for stop/waitForIdle.
+    await new Promise<void>((resolve, reject) => {
+      const queueKey = `${trigger.botId}\0${workspace.roomKey}`;
+      const accepted = this.#scheduler.tryEnqueue(queueKey, () =>
+        this.#executeRun(trigger, runId, workspace.roomKey, workspace.cwd, entry).then(resolve, reject),
+      );
+      if (!accepted) {
+        this.#store.recordTerminalResult(runId, {
+          state: 'FAILED',
+          failureCode: 'HOST_QUEUE_FULL',
+          failureSummary: '宿主当前房间排队已满，请稍后重试',
+        });
+        resolve(this.flushOutbox());
+        return;
+      }
 
-    // 4. Enqueue into per-(botId, roomKey) FIFO queue (different keys run concurrently).
-    this.#enqueueRoomTask(trigger.botId, workspace.roomKey, async () => {
-      await this.#executeRun(trigger, runId, workspace.roomKey, workspace.cwd, entry);
+      this.#activeEntries.set(trigger.deliveryId, entry);
+      void this.#server
+        .sendHeartbeat({
+          runId,
+          botId: trigger.botId,
+          progressSeq: entry.progressSeq,
+          state: 'QUEUED',
+        })
+        .catch(() => {});
     });
   }
 
@@ -594,24 +616,6 @@ export class HostRuntime {
     return null;
   }
 
-  #enqueueRoomTask(botId: string, roomKey: string, task: () => Promise<void>): void {
-    const queueKey = `${botId}\0${roomKey}`;
-    const prev = this.#queues.get(queueKey) ?? Promise.resolve();
-    const next = prev
-      .catch(() => {})
-      .then(task)
-      .catch((error) => {
-        this.#log('error', `Queued run failed for ${botId}/${roomKey}`, error);
-      })
-      .finally(() => {
-        if (this.#queues.get(queueKey) === next) {
-          this.#queues.delete(queueKey);
-        }
-      });
-    this.#queues.set(queueKey, next);
-    this.#track(next);
-  }
-
   async #executeRun(
     trigger: BotTrigger,
     runId: string,
@@ -620,6 +624,7 @@ export class HostRuntime {
     entry: ActiveEntry,
   ): Promise<void> {
     let attachmentTempDir: string | null = null;
+    let timedOut = false;
     try {
       // Short-circuit #1 (before fetchDeliveryContext): skip QUEUED run cancelled before FIFO head.
       if (entry.cancelled) {
@@ -781,7 +786,7 @@ export class HostRuntime {
       let getPhase: (() => RunPhase | undefined) | null = null;
 
       const emitProgressIfChanged = (): void => {
-        if (progressStopped || this.#stopped || !this.#connectionEpoch || entry.cancelled) {
+        if (progressStopped || this.#stopped || !this.#connectionEpoch || entry.cancelled || timedOut) {
           return;
         }
         const snapshot =
@@ -823,6 +828,11 @@ export class HostRuntime {
       progressTimer.unref?.();
 
       const limit = parseReplyInlineMaxBytes(deliveryContext.replyInlineMaxBytes);
+      const timeoutController = new AbortController();
+      const timeout = setTimeout(() => {
+        timedOut = true;
+        timeoutController.abort();
+      }, this.#turnTimeoutMs);
       let execution: Awaited<ReturnType<RuntimeEnginePort['executeTurn']>>;
       try {
         execution = await this.#runtime.executeTurn(
@@ -853,13 +863,14 @@ export class HostRuntime {
             },
           },
           {
-            signal: entry.controller.signal,
+            signal: AbortSignal.any([entry.controller.signal, timeoutController.signal]),
             onPhaseSampler: (sampler) => {
               getPhase = sampler;
             },
           },
         );
       } finally {
+        clearTimeout(timeout);
         progressStopped = true;
         getPhase = null;
         clearInterval(progressTimer);
@@ -871,7 +882,7 @@ export class HostRuntime {
 
       const terminalPayload: StoredRunResult = entry.cancelled
         ? { state: 'CANCELLED' }
-        : this.#buildTerminalPayload(execution);
+        : timedOut ? TURN_TIMEOUT_RESULT : this.#buildTerminalPayload(execution);
       const shouldAdvanceWatermark =
         terminalPayload.state === 'COMPLETED' || terminalPayload.state === 'NO_REPLY';
       const sessionIdToPersist =
@@ -911,7 +922,7 @@ export class HostRuntime {
         this.#store.recordTerminalResult(runId, { state: 'CANCELLED' }, { outboxPending: false });
         return;
       }
-      this.#store.recordTerminalResult(runId, {
+      this.#store.recordTerminalResult(runId, timedOut ? TURN_TIMEOUT_RESULT : {
         state: 'FAILED',
         failureCode: sanitizeFailureCode('RUNTIME_FAILED'),
         failureSummary: sanitizeFailureSummary(

@@ -268,6 +268,7 @@ export function parseDeliveryContextResponse(raw: unknown): DeliveryContextRespo
     botId,
     botDisplayName: obj.botDisplayName,
     triggerSenderId,
+    triggerSenderType: parseSenderType(obj.triggerSenderType) ?? undefined,
     triggerSenderDisplayName: obj.triggerSenderDisplayName,
     triggerMessageSeq,
     effectiveAfterSeq,

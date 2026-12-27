@@ -154,14 +154,17 @@ function formatQuotedMessage(
 }
 
 function formatCurrentMessage(
+  context: DeliveryContextResponse,
   triggerMessage: TriggerMessage,
   currentAttachments: readonly DownloadedTriggerAttachment[],
   images: TurnAttachmentInput[],
 ): string {
   const parts = normalizeMessageContent(triggerMessage);
-  if (parts.attachments.length === 0) {
-    return parts.text ?? '';
+  const lines: string[] = [];
+  if (context.triggerSenderType === 'BOT') {
+    lines.push(`[发送者为另一位 Bot: ${context.triggerSenderDisplayName} (${context.triggerSenderId})]`);
   }
+  if (parts.text !== null) lines.push(parts.text);
 
   const attLines = parts.attachments.map((att, index) => {
     const label = attachmentLabel(att);
@@ -187,10 +190,7 @@ function formatCurrentMessage(
     return `[文件: ${label}, 本地路径: ${resolved.path}]`;
   });
 
-  if (parts.text !== null) {
-    return `${parts.text}\n${attLines.join('\n')}`;
-  }
-  return attLines.join('\n');
+  return [...lines, ...attLines].join('\n');
 }
 
 function extractPlaceholders(text: string): PlaceholderKey[] {
@@ -292,7 +292,7 @@ export function renderPromptContext(input: RenderPromptContextInput): RenderedPr
       )}`
     : '';
 
-  const currentSection = formatCurrentMessage(triggerMessage, currentAttachments, images);
+  const currentSection = formatCurrentMessage(context, triggerMessage, currentAttachments, images);
 
   const values: Record<PlaceholderKey, string> = {
     roomName: context.roomName ?? '',

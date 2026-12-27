@@ -49,7 +49,10 @@ const sendErrors = new Map([
   ['403 ROOM_MUTED', '群内已开启全员禁言，无法发送消息'],
   ['403 MEMBER_MUTED', '当前 Bot 已被禁言，无法发送消息'],
   ['403 USER_BLOCKED', '双方存在拉黑关系，无法私聊'],
-  ['403 BOT_PRIVATE', '当前 Bot 仅允许与主人私聊'],
+  ['403 BOT_PRIVATE', '私有 Bot 仅允许主人私聊或同一主人的 Bot 在群内协作'],
+  ['403 BOT_MUTED', '目标 Bot 已被禁言，请移除该 Bot 的 @ 后再发送'],
+  ['403 BOT_DUPLICATE_MENTION_IN_TURN', '本轮已 @ 过该 Bot，请勿重复 @，可直接普通回复'],
+  ['403 BOT_CHAIN_LIMIT_EXCEEDED', 'Bot 协作已达上限，请停止调用其他 Bot，直接普通回复'],
   ['403 BOT_NOT_FRIEND', '对方不是当前 Bot 的好友，无法私聊'],
   ['403 BOT_POLICY_DENIED', '当前 Bot 的使用策略禁止发送此消息'],
   ['404 ROOM_FORBIDDEN', '房间或对方不可用，或当前 Bot 无访问权限'],
@@ -57,7 +60,7 @@ const sendErrors = new Map([
 
 export async function sendMessage(
   server: HostServerPort,
-  turn: Pick<ExecuteTurnCommand, 'botId' | 'cwd' | 'roomId' | 'roomType' | 'inlineMaxBytes'>,
+  turn: Pick<ExecuteTurnCommand, 'runId' | 'botId' | 'cwd' | 'roomId' | 'roomType' | 'inlineMaxBytes'>,
   input: SendInput,
   signal: AbortSignal,
 ) {
@@ -65,6 +68,7 @@ export async function sendMessage(
   const { peerUserId, files, text, mentions, inReplyTo } = input;
   if (peerUserId && input.roomId) throw new Error('INVALID_ARGUMENT: roomId 与 peerUserId 互斥');
   if (peerUserId === botId) throw new Error('INVALID_ARGUMENT: 不能与自己私聊');
+  if (mentions?.includes(botId)) throw new Error('INVALID_ARGUMENT: 不可 @ 自己');
   const target = input.roomId ?? turn.roomId;
   if (mentions?.length && (peerUserId || (target === turn.roomId && turn.roomType === 'DIRECT'))) {
     throw new Error('INVALID_ARGUMENT: mentions 仅适用于群聊');
@@ -92,13 +96,13 @@ export async function sendMessage(
       inline = full.text;
       attachments.push(...full.attachments);
     }
-    const { messageId, seq } = await server.sendBotMessage(botId, roomId, {
+    return await server.sendBotMessage(botId, roomId, {
+      sourceRunId: turn.runId,
       ...(inline && { text: inline }),
       ...(attachments.length && { attachments }),
       ...(mentions?.length && { mentions }),
       ...(inReplyTo && { inReplyTo }),
     }, signal);
-    return { messageId, seq, roomId };
   } catch (error) {
     if (error instanceof HostHttpError) {
       const key = `${error.status} ${error.code}`;

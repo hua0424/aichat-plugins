@@ -1,15 +1,23 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { DEFAULT_TURN_TIMEOUT_MS } from '../core/host-runtime.js';
+import { DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_ROOM_QUEUE_DEPTH } from '../core/run-scheduler.js';
 
-export interface HostConfigFile {
+interface RunLimits {
+  maxConcurrentRuns: number;
+  maxRoomQueueDepth: number;
+  turnTimeoutMs: number;
+}
+
+export interface HostConfigFile extends Partial<RunLimits> {
   serverUrl?: string;
   hostId?: string;
   hostSecret?: string;
   extraRuntimes?: string[];
 }
 
-export interface HostConfig {
+export interface HostConfig extends RunLimits {
   aichatHome: string;
   configPath: string;
   serverUrl: string;
@@ -95,6 +103,15 @@ export function loadHostConfig(env: NodeJS.ProcessEnv = process.env): HostConfig
     extraRuntimes.push(...fileData.extraRuntimes.map((item) => item.trim()));
   }
 
+  function limit(key: keyof RunLimits, envKey: string, fallback: number, min = 1, max = Number.MAX_SAFE_INTEGER) {
+    const raw = env[envKey]?.trim();
+    const value = raw ? Number(raw) : fileData[key] === undefined ? fallback : fileData[key];
+    if (!Number.isSafeInteger(value) || value < min || value > max) {
+      throw new Error(`Invalid ${raw ? envKey : key}: expected an integer between ${min} and ${max}`);
+    }
+    return value;
+  }
+
   return {
     aichatHome,
     configPath,
@@ -102,5 +119,9 @@ export function loadHostConfig(env: NodeJS.ProcessEnv = process.env): HostConfig
     hostId,
     hostSecret,
     extraRuntimes,
+    maxConcurrentRuns: limit('maxConcurrentRuns', 'AICHAT_MAX_CONCURRENT_RUNS', DEFAULT_MAX_CONCURRENT_RUNS),
+    maxRoomQueueDepth: limit('maxRoomQueueDepth', 'AICHAT_MAX_ROOM_QUEUE_DEPTH', DEFAULT_MAX_ROOM_QUEUE_DEPTH),
+    // Larger delays overflow Node timers and would abort a turn almost immediately.
+    turnTimeoutMs: limit('turnTimeoutMs', 'AICHAT_TURN_TIMEOUT_MS', DEFAULT_TURN_TIMEOUT_MS, 5_000, 2_147_483_647),
   };
 }

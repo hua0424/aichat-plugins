@@ -164,6 +164,7 @@ export interface DeliveryContextResponse {
   botId: string;
   botDisplayName: string;
   triggerSenderId: string;
+  triggerSenderType?: SenderType;
   triggerSenderDisplayName: string;
   triggerMessageSeq: string;
   effectiveAfterSeq: string;
@@ -193,7 +194,16 @@ export interface BotMessageAttachment {
   role?: 'FULL_TEXT';
 }
 
+export const TRIGGERED_BOT_STATES = ['PENDING_HANDOVER', 'OFFLINE', 'ROUTE_UNCERTAIN', 'FAILED'] as const;
+
+export interface TriggeredBot {
+  botId: string;
+  state: typeof TRIGGERED_BOT_STATES[number];
+  failureCode?: string;
+}
+
 export interface BotMessage {
+  sourceRunId?: string;
   text?: string;
   attachments?: BotMessageAttachment[];
   mentions?: string[];
@@ -503,7 +513,7 @@ export interface HostServerPort {
   openDirectRoom(botId: string, peerUserId: string, signal: AbortSignal): Promise<string>;
   sendBotMessage(
     botId: string, roomId: string, body: BotMessage, signal: AbortSignal,
-  ): Promise<{ messageId: string; seq: string; roomId: string }>;
+  ): Promise<{ messageId: string; seq: string; roomId: string; triggeredBots: TriggeredBot[] }>;
   downloadRoomAttachment(
     botId: string,
     roomId: string,

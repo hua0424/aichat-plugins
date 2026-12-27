@@ -3,7 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import {
   createRuntimeRegistry,
   defineRuntime,
@@ -1066,3 +1067,154 @@ test('Fixes #2/#3/#4: OarRuntimeAdapter evicts dead sessions, reloads on persona
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('#629 run limits prefer environment over host.json, apply defaults and reject invalid values', t => {
+  const home = makeTempHome('limits');
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const env = {
+    AICHAT_HOME: home, AICHAT_SERVER_URL: 'http://localhost', AICHAT_HOST_ID: 'h', AICHAT_HOST_SECRET: 'secret',
+  };
+  const limits = (overrides: NodeJS.ProcessEnv = {}) => {
+    const config = loadHostConfig({ ...env, ...overrides });
+    return [config.maxConcurrentRuns, config.maxRoomQueueDepth, config.turnTimeoutMs];
+  };
+  assert.deepEqual(limits(), [4, 10, 900_000]);
+  const path = join(home, 'host.json');
+  writeFileSync(path, JSON.stringify({ maxConcurrentRuns: 2, maxRoomQueueDepth: 3, turnTimeoutMs: 8_000 }));
+  assert.deepEqual(limits(), [2, 3, 8_000]);
+  assert.deepEqual(limits({
+    AICHAT_MAX_CONCURRENT_RUNS: '1', AICHAT_MAX_ROOM_QUEUE_DEPTH: '1', AICHAT_TURN_TIMEOUT_MS: '5000',
+  }), [1, 1, 5_000]);
+  for (const [name, value] of Object.entries({
+    AICHAT_MAX_CONCURRENT_RUNS: '0', AICHAT_MAX_ROOM_QUEUE_DEPTH: '1.5', AICHAT_TURN_TIMEOUT_MS: '4999',
+  })) {
+    assert.throws(() => limits({ [name]: value }), new RegExp(name));
+  }
+  writeFileSync(path, JSON.stringify({ turnTimeoutMs: 2 ** 31 }));
+  assert.throws(() => limits(), /turnTimeoutMs/);
+  assert.deepEqual(limits({ AICHAT_TURN_TIMEOUT_MS: '6000' }), [4, 10, 6_000]);
+});
+
+async function guardedHost(t: TestContext) {
+  const home = makeTempHome('guards');
+  const store = new HostStateStore(join(home, 'host.sqlite'));
+  const server = new InMemoryServerAdapter();
+  const runtime = new FakeRuntimeAdapter();
+  const host = new HostRuntime({
+    hostId: server.hostId, aichatHome: home, server, runtime, store,
+    maxConcurrentRuns: 1, maxRoomQueueDepth: 1, turnTimeoutMs: 5_000,
+  });
+  t.after(async () => {
+    await host.stop();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const emit = (deliveryId: string, seq: string, botId = 'bot') => {
+    const trigger = makeTrigger({ deliveryId, botId, scope: { kind: 'group', groupId: 'room' } });
+    trigger.message.seq = seq;
+    server.emitTrigger(trigger);
+  };
+  const watermark = () => store.getSession('bot', 'group:room:main', '1', 0)?.lastAbsorbedSeq;
+  await host.start();
+  runtime.executeTurn = async () => ({ status: 'COMPLETED', text: 'warm', nativeSessionId: 'session' });
+  emit('warm', '7');
+  await host.waitForIdle();
+  assert.equal(watermark(), 7);
+  server.httpResultSubmissions.length = 0;
+  server.contextRequests.length = 0;
+  return { store, server, host, runtime, emit, watermark };
+}
+
+test('#629 queue full fails after ack, queued run.cancel yields the slot without fetching context', async t => {
+  const { store, server, host, runtime, emit, watermark } = await guardedHost(t);
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  runtime.executeTurn = async () => {
+    await pending;
+    return { status: 'NO_REPLY', nativeSessionId: 'session' };
+  };
+  try {
+    emit('running', '8');
+    await setImmediate();
+    server.scriptHttpResultOutcomes([{ kind: 'TERMINAL', conflict: true, status: 409 }]);
+    emit('full', '9');
+    emit('cancelled', '10', 'second');
+    emit('next', '11', 'third');
+    await setImmediate();
+    const full = store.getDelivery('full')!;
+    assert.ok(full.runId);
+    assert.equal(full.state, 'FAILED');
+    assert.equal(full.outboxPending, false);
+    assert.deepEqual(server.httpResultSubmissions, [{
+      runId: full.runId, botId: 'bot', connectionEpoch: server.connectionEpoch,
+      state: 'FAILED', failureCode: 'HOST_QUEUE_FULL', failureSummary: '宿主当前房间排队已满，请稍后重试',
+    }]);
+    assert.equal(watermark(), 7);
+    assert.equal(host.activeEntryCount, 3);
+    assert.equal(store.getDelivery('cancelled')?.state, 'QUEUED');
+    assert.deepEqual(server.contextRequests.map(r => r.deliveryId), ['running']);
+    server.emitRunCancel({ deliveryId: 'cancelled' });
+  } finally {
+    release();
+  }
+  await setImmediate();
+  assert.equal(store.getDelivery('cancelled')?.state, 'CANCELLED');
+  assert.equal(store.getDelivery('cancelled')?.outboxPending, false);
+  assert.equal(store.getDelivery('next')?.state, 'NO_REPLY');
+  assert.deepEqual(server.contextRequests.map(r => r.deliveryId), ['running', 'next']);
+  assert.equal(host.activeEntryCount, 0);
+  assert.equal(watermark(), 8);
+});
+
+for (const outcome of ['aborted', 'throws', 'late completion', 'run.cancel']) {
+  test(`#629 timeout only during executeTurn preserves watermark and lets cancellation win (${outcome})`, async t => {
+    const { store, server, host, runtime, emit, watermark } = await guardedHost(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const fetchContext = server.fetchDeliveryContext.bind(server);
+    server.fetchDeliveryContext = async (...args) => {
+      t.mock.timers.tick(6_000);
+      return fetchContext(...args);
+    };
+    let signal: AbortSignal | undefined;
+    runtime.executeTurn = async (_, options) => {
+      signal = options!.signal!;
+      await new Promise<void>(resolve => signal!.addEventListener('abort', () => resolve(), { once: true }));
+      if (outcome === 'throws') throw new Error('aborted');
+      if (outcome === 'late completion') return { status: 'COMPLETED', text: 'late', nativeSessionId: 'session' };
+      return { status: 'CANCELLED', nativeSessionId: 'session' };
+    };
+    server.scriptHttpResultOutcomes([{ kind: 'RETRYABLE', status: 503 }]);
+    emit('slow', '8');
+    await setImmediate();
+    t.mock.timers.tick(4_999);
+    assert.equal(signal?.aborted, false);
+    t.mock.timers.tick(1);
+    assert.equal(signal?.aborted, true);
+    if (outcome === 'run.cancel') server.emitRunCancel({ deliveryId: 'slow' });
+    await host.waitForIdle();
+    const row = store.getDelivery('slow')!;
+    assert.equal(watermark(), 7);
+    assert.equal(host.activeEntryCount, 0);
+    if (outcome === 'run.cancel') {
+      assert.equal(row.state, 'CANCELLED');
+      assert.equal(row.outboxPending, false);
+      assert.deepEqual(server.httpResultSubmissions, []);
+    } else {
+      assert.equal(row.state, 'FAILED');
+      assert.equal(row.outboxPending, true);
+      assert.deepEqual(server.httpResultSubmissions, [{
+        runId: row.runId, botId: 'bot', connectionEpoch: server.connectionEpoch,
+        state: 'FAILED', failureCode: 'RUN_TIMEOUT', failureSummary: '单轮执行超过最大时长限制，已自动中止',
+      }]);
+    }
+    runtime.executeTurn = async (_, options) => {
+      signal = options!.signal!;
+      return { status: 'NO_REPLY' };
+    };
+    emit('reused', '9');
+    await host.waitForIdle();
+    t.mock.timers.tick(5_000);
+    assert.equal(signal?.aborted, false);
+    assert.equal(watermark(), 9);
+  });
+}

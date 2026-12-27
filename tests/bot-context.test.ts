@@ -17,6 +17,7 @@ import {
   HttpWsServerAdapter,
   parseTrigger,
 } from '../src/adapters/http-ws-server-adapter.js';
+import { parseDeliveryContextResponse } from '../src/adapters/context-client.js';
 import { OarRuntimeAdapter } from '../src/adapters/oar-runtime-adapter.js';
 import { HostRuntime } from '../src/core/host-runtime.js';
 import { HostStateStore } from '../src/core/host-state-store.js';
@@ -1308,5 +1309,23 @@ test('#615 Test 7: HttpWsServerAdapter wire test for /context single-shot fetch 
   } finally {
     await new Promise<void>((r) => httpServer.close(() => r()));
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('#629 only the context BOT sender adds a single identity line before the current message', () => {
+  const { message } = makeTrigger({
+    botId: 'bot_alpha', deliveryId: 'del_1', scope: { kind: 'group', groupId: 'group_1' },
+    triggerUserId: 'root_human', text: '请协作',
+  });
+  for (const triggerSenderType of ['BOT', 'HUMAN', undefined] as const) {
+    const context = parseDeliveryContextResponse(makeGroupContext({
+      deliveryId: 'del_1', triggerSenderType, triggerSenderId: 'bot_beta',
+      triggerSenderDisplayName: '群昵称', promptTemplate: '{{currentMessage}}',
+    }));
+    assert.equal(context.triggerSenderType, triggerSenderType);
+    const { prompt } = renderPromptContext({
+      botId: context.botId, context, triggerMessage: message, quotedAttachments: [], currentAttachments: [],
+    });
+    assert.equal(prompt, triggerSenderType === 'BOT' ? '[发送者为另一位 Bot: 群昵称 (bot_beta)]\n请协作' : '请协作');
   }
 });
