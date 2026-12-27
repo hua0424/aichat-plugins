@@ -242,7 +242,7 @@ test('#627 download rechecks the destination after Host authentication', async t
 test('#628 send_message Host wire opens direct rooms and posts flat messages with string seq', async t => {
   const requests: unknown[] = [];
   const roomId = 'r_1';
-  const receipt = { roomId, messageId: 'm_1', seq: '9007199254740993' };
+  const receipt = { roomId, messageId: 'm_1', seq: '9007199254740993', triggeredBots: [] };
   const { adapter } = await localHost(t, async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
@@ -270,6 +270,41 @@ test('#628 send_message Host wire opens direct rooms and posts flat messages wit
   for (const body of bodies) {
     assert.deepEqual(await adapter.sendBotMessage('bot_1', roomId, body, signal), receipt);
     assert.deepEqual(requests.at(-1), ['POST', prefix + '/rooms/r_1/messages', 'Bearer token_1', body]);
+  }
+});
+
+test('#629 Host wire posts sourceRunId at top level and preserves the four triggeredBots states', async t => {
+  const receipt = {
+    roomId: 'group', messageId: 'm_1', seq: '9007199254740993',
+    triggeredBots: [
+      { botId: '9007199254740995', state: 'PENDING_HANDOVER' },
+      { botId: 'bot_3', state: 'OFFLINE' },
+      { botId: 'bot_4', state: 'ROUTE_UNCERTAIN' },
+      { botId: 'bot_5', state: 'FAILED', failureCode: 'FRAMEWORK_NOT_CONFIGURED' },
+    ],
+  };
+  let posted: unknown;
+  const { adapter } = await localHost(t, async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    posted = JSON.parse(body);
+    res.writeHead(201).end(JSON.stringify(receipt));
+  });
+  const message = { sourceRunId: 'run_1', text: 'hi', mentions: receipt.triggeredBots.map(bot => bot.botId) };
+  assert.deepEqual(await adapter.sendBotMessage('bot_1', 'group', message, signal), receipt);
+  assert.deepEqual(posted, message);
+});
+
+test('#629 accepts legacy receipts and rejects invalid Bot snapshots', async t => {
+  const receipt = { roomId: 'room', messageId: 'msg', seq: '1' };
+  let triggeredBots: unknown;
+  const { adapter } = await localHost(t, (_, res) => {
+    res.writeHead(201).end(JSON.stringify({ ...receipt, triggeredBots }));
+  });
+  const send = () => adapter.sendBotMessage('bot', 'room', { text: 'test', sourceRunId: 'run' }, signal);
+  assert.deepEqual(await send(), { ...receipt, triggeredBots: [] });
+  for (triggeredBots of [null, [{ botId: 123, state: 'OFFLINE' }], [{ botId: 'bot', state: 'FAILED', failureCode: 1 }]]) {
+    await assert.rejects(send(), /Invalid triggered/);
   }
 });
 

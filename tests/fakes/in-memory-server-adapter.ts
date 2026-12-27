@@ -22,6 +22,7 @@ import {
   type ScanRequest,
   type SubmitRunResultCommand,
   type SubmitRunResultOutcome,
+  type TriggeredBot,
   type Unsubscribe,
   type UploadRoomAttachmentCommand,
 } from '../../src/ports/host-server-port.js';
@@ -69,6 +70,7 @@ export class InMemoryServerAdapter implements HostServerPort {
   readonly historyResponses: RecordedHistoryResponse[] = [];
   readonly contextRequests: Array<{ deliveryId: string; afterSeq: number }> = [];
   readonly directRooms: Array<{ botId: string; peerUserId: string; signal: AbortSignal }> = [];
+  triggeredBots: TriggeredBot[] = [];
   readonly botMessages: Array<{ botId: string; roomId: string; body: BotMessage; signal: AbortSignal }> = [];
   readonly attachmentUploads: UploadRoomAttachmentCommand[] = [];
   readonly attachmentDownloads: Array<{ deliveryId: string; attachmentId: string }> = [];
@@ -325,7 +327,7 @@ export class InMemoryServerAdapter implements HostServerPort {
     signal.throwIfAborted();
     this.botMessages.push({ botId, roomId, body, signal });
     const seq = String(this.botMessages.length);
-    return { messageId: `msg_${seq}`, seq, roomId };
+    return { messageId: `msg_${seq}`, seq, roomId, triggeredBots: this.triggeredBots };
   }
 
   async uploadRoomAttachment(cmd: UploadRoomAttachmentCommand): Promise<string> {

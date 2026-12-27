@@ -17,6 +17,7 @@ import {
   HostHttpError,
   MAX_MESSAGE_ATTACHMENTS,
   RUN_PHASE_WHITELIST,
+  TRIGGERED_BOT_STATES,
   parseReplyInlineMaxBytes,
   type BotCapabilityQuery,
   type BotMessage,
@@ -43,6 +44,7 @@ import {
   type SubmitRunResultOutcome,
   type TriggerAttachment,
   type TriggerScope,
+  type TriggeredBot,
   type Unsubscribe,
   type UploadRoomAttachmentCommand,
 } from '../ports/host-server-port.js';
@@ -1113,7 +1115,19 @@ export class HttpWsServerAdapter implements HostServerPort {
     if (response.roomId !== roomId || !messageId || !seq || !/^\d+$/.test(seq)) {
       throw new Error('Invalid sent message response');
     }
-    return { messageId, seq, roomId };
+    // A #628 server omits the snapshot during a rolling upgrade.
+    const bots = response.triggeredBots === undefined ? [] : response.triggeredBots;
+    if (!Array.isArray(bots)) throw new Error('Invalid triggeredBots response');
+    const triggeredBots = bots.map((item): TriggeredBot => {
+      const { botId, state, failureCode } = item ?? {};
+      if (!asNonEmptyString(botId) ||
+          !TRIGGERED_BOT_STATES.includes(state) ||
+          (failureCode !== undefined && typeof failureCode !== 'string')) {
+        throw new Error('Invalid triggered Bot response');
+      }
+      return { botId, state, ...(failureCode !== undefined && { failureCode }) };
+    });
+    return { messageId, seq, roomId, triggeredBots };
   }
 
   async uploadRoomAttachment(cmd: UploadRoomAttachmentCommand): Promise<string> {

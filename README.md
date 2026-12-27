@@ -19,8 +19,9 @@ aichat-plugins/
 │   │   ├── bot-capability-mcp-bridge.ts  # 每个会话的 MCP 工具与活跃轮次上下文
 │   │   ├── http-ws-server-adapter.ts
 │   │   └── oar-runtime-adapter.ts
-│   ├── core/                       # 3 个内部核心深度模块
+│   ├── core/                       # 内部核心模块
 │   │   ├── host-runtime.ts         # 1 Host -> N Bots 调度、交接防重、心跳与 HTTP Outbox
+│   │   ├── run-scheduler.ts        # 按 Bot 和房间串行执行，限制全局并发与队列深度
 │   │   ├── send-message.ts         # 主动发送消息与本地文件
 │   │   ├── full-text.ts            # 超长正文的 Markdown 附件与预览
 │   │   ├── host-state-store.ts     # node:sqlite 3 表事务存储
@@ -48,7 +49,10 @@ aichat-plugins/
   "serverUrl": "https://aichat.example.com",
   "hostId": "h_01J...",
   "hostSecret": "hs_...",
-  "extraRuntimes": []
+  "extraRuntimes": [],
+  "maxConcurrentRuns": 4,
+  "maxRoomQueueDepth": 10,
+  "turnTimeoutMs": 900000
 }
 ```
 
@@ -58,6 +62,16 @@ aichat-plugins/
 - `AICHAT_SERVER_URL`
 - `AICHAT_HOST_ID`
 - `AICHAT_HOST_SECRET`
+
+以下可选配置取整数，环境变量优先于 `host.json`。
+
+| 配置 | 环境变量 | 默认值 | 范围与作用 |
+| --- | --- | --- | --- |
+| `maxConcurrentRuns` | `AICHAT_MAX_CONCURRENT_RUNS` | 4 | 至少 1，限制本机 Host 同时运行的任务数 |
+| `maxRoomQueueDepth` | `AICHAT_MAX_ROOM_QUEUE_DEPTH` | 10 | 至少 1，按 Bot 和房间独立计数，包含正在执行的任务 |
+| `turnTimeoutMs` | `AICHAT_TURN_TIMEOUT_MS` | 900000 | 5000 至 2147483647 毫秒，仅计入 `executeTurn()`，不含排队和上下文准备 |
+
+队列已满时 Host 直接上报 `HOST_QUEUE_FULL`。单轮超时会中止执行并上报 `RUN_TIMEOUT`。两者均不推进会话水位。
 
 `extraRuntimes` 可配置第三方标准 `@botiverse/oar` `Runtime` ESM 包名或模块路径，启动时通过 `createRuntimeRegistry([...defaultRuntimes.list(), ...loadedExtraRuntimes])` 自动注册。
 
@@ -69,10 +83,10 @@ aichat-plugins/
 - 用 `aichat_search_users`、`aichat_list_friends`、`aichat_list_rooms`、`aichat_get_room_members` 查询可见用户和房间。
 - 用 `aichat_get_messages` 翻页或按消息 ID 查询。ID、序号和游标均为字符串。
 - 将历史消息的 `attachmentId` 和可选的 `fileName` 传给 `aichat_download_attachment`。每次下载都由服务端重新鉴权，成功后直接写入当前工作区的 `.aichat-downloads/`，同名文件会被覆盖。文件保留在本地，请按需清理。
-- 用 `aichat_send_message` 发送正文或文件。默认发往当前房间，也可指定 `roomId` 或好友 `peerUserId`，两者互斥。用 `inReplyTo` 引用消息，群聊可用 `mentions` 指定账号 ID。群内 @ 其他 Bot 仅展示，不触发执行。
+- 用 `aichat_send_message` 发送正文或文件。默认发往当前房间，也可指定 `roomId` 或好友 `peerUserId`，两者互斥。用 `inReplyTo` 引用消息，群聊可用 `mentions` 指定账号 ID。仅当需要其他 Bot 协作时，在群内显式传入目标 Bot ID。每轮对同一 Bot 最多 @ 一次，不可 @ 自己。返回的 `triggeredBots` 是入队时的状态快照，无目标时为空数组。
 - `files` 接受当前工作区内的相对或绝对路径，每条最多 5 个普通文件，每个 1 B 至 50 MiB。超过内联阈值的正文会转为 Markdown 全文附件。已有 5 个附件时，正文按 UTF-8 计最多可内联 262144 字节。
 
-普通文本回复直接输出最终回答即可。若已通过工具完成回复，最终文本留空或仅输出 `NO_REPLY`，Host 会静音完结本轮并推进会话水位。
+普通回复不会自动 @ 发起方，也不会触发任何 Bot。若已通过工具完成回复，最终文本留空或仅输出 `NO_REPLY`，Host 会静音完结本轮并推进会话水位。
 
 ## CLI 命令
 

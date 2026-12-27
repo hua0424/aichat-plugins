@@ -22,6 +22,9 @@ function printUsage(): void {
       '  AICHAT_SERVER_URL     HuLa-Server base URL',
       '  AICHAT_HOST_ID        Host ID (h_...)',
       '  AICHAT_HOST_SECRET    Host secret',
+      '  AICHAT_MAX_CONCURRENT_RUNS   Global run limit (default: 4)',
+      '  AICHAT_MAX_ROOM_QUEUE_DEPTH  Per-Bot room depth including running turn (default: 10)',
+      '  AICHAT_TURN_TIMEOUT_MS       Turn timeout in ms (default: 900000)',
     ].join('\n'),
   );
 }
@@ -54,6 +57,9 @@ async function runStart(): Promise<number> {
     aichatHome: config.aichatHome,
     server: serverAdapter,
     runtime: runtimeAdapter,
+    maxConcurrentRuns: config.maxConcurrentRuns,
+    maxRoomQueueDepth: config.maxRoomQueueDepth,
+    turnTimeoutMs: config.turnTimeoutMs,
     store,
     onLog: (level, message, detail) => {
       const line = `[aichat-host] [${level}] ${message}`;

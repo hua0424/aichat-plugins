@@ -47,7 +47,7 @@ async function rpc(server: Endpoint, method: string, params = {}, signal?: Abort
   });
   assert.equal(response.status, 200);
   const { result } = await response.json() as {
-    result: { instructions: string; tools: { name: string }[]; content: { text: string }[]; isError?: boolean };
+    result: { instructions: string; tools: { name: string; description: string }[]; content: { text: string }[]; isError?: boolean };
   };
   return result;
 }
@@ -395,12 +395,12 @@ test('#628 send_message sends ordered workspace files, mentions and a quote in t
   const result = await call(entry, 'send_message', {
     text: '作品', files: ['alias.png', file], mentions: ['u_1', 'bot_2'], inReplyTo: 'msg_q',
   });
-  assert.deepEqual(result, { messageId: 'msg_1', seq: '1', roomId: 'rm_1' });
+  assert.deepEqual(result, { messageId: 'msg_1', seq: '1', roomId: 'rm_1', triggeredBots: [] });
   assert.deepEqual(server.directRooms, []);
   const [{ botId, roomId, body, signal }] = server.botMessages;
   assert.deepEqual([botId, roomId], ['bot_1', 'rm_1']);
   assert.deepEqual(body, {
-    text: '作品', attachments: [{ attachmentId: 'att_1' }, { attachmentId: 'att_2' }],
+    sourceRunId: cmd.runId, text: '作品', attachments: [{ attachmentId: 'att_1' }, { attachmentId: 'att_2' }],
     mentions: ['u_1', 'bot_2'], inReplyTo: 'msg_q',
   });
   assert.ok(signal instanceof AbortSignal);
@@ -409,6 +409,27 @@ test('#628 send_message sends ordered workspace files, mentions and a quote in t
     return [upload.fileName, upload.contentType, Buffer.from(upload.data).toString()];
   }), [['alias.png', 'image/png', 'image'], ['notes.txt', 'application/octet-stream', 'notes']]);
   assert.match(TOOL_INSTRUCTIONS, /aichat_send_message.*NO_REPLY/);
+});
+
+test('#629 send_message binds the active run, blocks self mentions before upload and returns the Bot snapshot', async t => {
+  const { cmd, server, entry } = await activeBridge(t);
+  const description = (await rpc(entry, 'tools/list')).tools.find(tool => tool.name === 'aichat_send_message')!.description;
+  for (const guide of [TOOL_INSTRUCTIONS, description]) {
+    assert.match(guide, /不会自动 @ 发起方.*不会触发任何 Bot.*群内显式传 mentions.*最多 @ 一次.*不可 @ 自己.*NO_REPLY/);
+  }
+  writeFileSync(join(cmd.cwd, 'notes.txt'), 'notes');
+  await assert.rejects(call(entry, 'send_message', { files: ['notes.txt'], mentions: ['u_1', cmd.botId] }), /不可 @ 自己/);
+  await assert.rejects(call(entry, 'send_message', { text: 'x', sourceRunId: 'forged' }), /INVALID_ARGUMENT/);
+  assert.deepEqual([server.attachmentUploads, server.botMessages], [[], []]);
+
+  server.triggeredBots = [
+    { botId: 'bot_2', state: 'PENDING_HANDOVER' },
+    { botId: 'bot_3', state: 'FAILED', failureCode: 'FRAMEWORK_NOT_CONFIGURED' },
+  ];
+  const args = { text: '请协作', mentions: ['bot_2', 'bot_3'] };
+  const result = await call(entry, 'send_message', args);
+  assert.deepEqual(server.botMessages[0].body, { ...args, sourceRunId: cmd.runId });
+  assert.deepEqual(result, { messageId: 'msg_1', seq: '1', roomId: cmd.roomId, triggeredBots: server.triggeredBots });
 });
 
 test('#628 send_message checks all fields and paths before opening a room or uploading', async t => {
@@ -462,7 +483,7 @@ test('#628 send_message enforces the five-file UTF-8 boundary and shares Markdow
   assert.equal(sent.body.attachments?.length, 5);
   assert.ok(server.attachmentUploads.every(a => a.roomId === 'other'));
   const result = await call(entry, 'send_message', { peerUserId: 'u', files: files.slice(1), text });
-  assert.deepEqual(result, { messageId: 'msg_2', seq: '2', roomId: 'direct_u' });
+  assert.deepEqual(result, { messageId: 'msg_2', seq: '2', roomId: 'direct_u', triggeredBots: [] });
   const { body, signal } = server.botMessages[1];
   assert.deepEqual(server.directRooms, [{ botId: 'bot_1', peerUserId: 'u', signal }]);
   assert.ok(server.attachmentUploads.slice(5).every(a => a.roomId === 'direct_u' && a.signal === signal));
@@ -474,14 +495,16 @@ test('#628 send_message enforces the five-file UTF-8 boundary and shares Markdow
   assert.equal(full.contentType, 'text/markdown; charset=utf-8');
   assert.deepEqual(full.data, Buffer.from(text));
   await call(entry, 'send_message', { files: ['file'] });
-  assert.deepEqual(server.botMessages[2].body, { attachments: [{ attachmentId: 'att_11' }] });
+  assert.deepEqual(server.botMessages[2].body, { sourceRunId: cmd.runId, attachments: [{ attachmentId: 'att_11' }] });
   await call(entry, 'send_message', { text: 'x'.repeat(cmd.inlineMaxBytes), mentions: [] });
-  assert.deepEqual(server.botMessages[3].body, { text: 'x'.repeat(cmd.inlineMaxBytes) });
+  assert.deepEqual(server.botMessages[3].body, { sourceRunId: cmd.runId, text: 'x'.repeat(cmd.inlineMaxBytes) });
 });
 
 test('#628 send_message translates structured Host errors from room lookup and sending', async t => {
   const { server, entry } = await activeBridge(t);
   for (const [code, reason] of [
+    ['BOT_MUTED', '目标 Bot 已被禁言'], ['BOT_DUPLICATE_MENTION_IN_TURN', '勿重复'],
+    ['BOT_CHAIN_LIMIT_EXCEEDED', '直接普通回复'],
     ['ROOM_MUTED', '全员禁言'], ['MEMBER_MUTED', '已被禁言'], ['USER_BLOCKED', '拉黑'],
     ['BOT_PRIVATE', '主人'], ['BOT_NOT_FRIEND', '好友'], ['ROOM_FORBIDDEN', '无访问权限'],
   ]) {
