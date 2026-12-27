@@ -1122,10 +1122,10 @@ export class HttpWsServerAdapter implements HostServerPort {
       const { botId, state, failureCode } = item ?? {};
       if (!asNonEmptyString(botId) ||
           !TRIGGERED_BOT_STATES.includes(state) ||
-          (failureCode !== undefined && typeof failureCode !== 'string')) {
+          (failureCode != null && typeof failureCode !== 'string')) {
         throw new Error('Invalid triggered Bot response');
       }
-      return { botId, state, ...(failureCode !== undefined && { failureCode }) };
+      return { botId, state, ...(failureCode && { failureCode }) };
     });
     return { messageId, seq, roomId, triggeredBots };
   }

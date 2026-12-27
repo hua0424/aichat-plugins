@@ -303,6 +303,10 @@ test('#629 accepts legacy receipts and rejects invalid Bot snapshots', async t =
   });
   const send = () => adapter.sendBotMessage('bot', 'room', { text: 'test', sourceRunId: 'run' }, signal);
   assert.deepEqual(await send(), { ...receipt, triggeredBots: [] });
+  for (const failureCode of [null, '']) {
+    triggeredBots = [{ botId: 'bot_2', state: 'PENDING_HANDOVER', failureCode }];
+    assert.deepEqual(await send(), { ...receipt, triggeredBots: [{ botId: 'bot_2', state: 'PENDING_HANDOVER' }] });
+  }
   for (triggeredBots of [null, [{ botId: 123, state: 'OFFLINE' }], [{ botId: 'bot', state: 'FAILED', failureCode: 1 }]]) {
     await assert.rejects(send(), /Invalid triggered/);
   }
