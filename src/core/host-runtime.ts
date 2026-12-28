@@ -1,10 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { extname, join } from 'node:path';
 import {
-  AttachmentUploadError,
   DEFAULT_REPLY_INLINE_MAX_BYTES,
-  isAttachmentUnavailableError,
   normalizeMessageContent,
   parseReplyInlineMaxBytes,
   type BotTrigger,
@@ -14,26 +9,24 @@ import {
   type HostServerPort,
   type HistoryQueryRequest,
   type ModelsRequest,
-  type RunPhase,
   type RunQueryRequest,
-  type RunResultPayload,
   type RunSnapshot,
   type ScanRequest,
   type StoredRunResult,
   type Unsubscribe,
 } from '../ports/host-server-port.js';
-import type { RuntimeEnginePort } from '../ports/runtime-engine-port.js';
-import { uploadFullText } from './full-text.js';
-import { ProgressWindow } from './progress-window.js';
+import type {
+  ExecuteTurnCommand,
+  RuntimeEnginePort,
+  TurnExecutionResult,
+} from '../ports/runtime-engine-port.js';
+import { OutboxPump } from './outbox-pump.js';
+import { ProgressReporter } from './progress-window.js';
+import { prepareTurnInput } from './turn-input-loader.js';
 import { sanitizeFailureCode, sanitizeFailureSummary } from './text-limits.js';
 export * from './text-limits.js';
 export { truncatePrefixUtf8 } from './full-text.js';
-import { HostStateStore, type DeliveryRunRecord } from './host-state-store.js';
-import {
-  renderPromptContext,
-  type DownloadedTriggerAttachment,
-  type ResolvedQuotedAttachment,
-} from './prompt-context-renderer.js';
+import { HostStateStore } from './host-state-store.js';
 import { RunScheduler, type RunSchedulerOptions } from './run-scheduler.js';
 import { ensureWorkspaceDirectory, resolveWorkspace } from './workspace-resolver.js';
 
@@ -90,57 +83,6 @@ function extractPromptText(trigger: BotTrigger): string {
   return normalized.text ?? attSummary;
 }
 
-function attachmentExtension(contentType: string, baseName?: string | null): string {
-  if (baseName) {
-    const ext = extname(baseName);
-    if (ext && /^\.[A-Za-z0-9]{1,11}$/.test(ext)) {
-      return ext;
-    }
-  }
-  switch (contentType.toLowerCase()) {
-    case 'image/png':
-      return '.png';
-    case 'image/jpeg':
-      return '.jpg';
-    case 'image/gif':
-      return '.gif';
-    case 'image/webp':
-      return '.webp';
-    case 'application/pdf':
-      return '.pdf';
-    case 'text/plain':
-      return '.txt';
-    case 'application/json':
-      return '.json';
-    default:
-      return '.bin';
-  }
-}
-
-function safeAttachmentFileName(
-  prefix: 'quoted' | 'current',
-  index: number,
-  attachmentId: string,
-  contentType: string,
-  fileName?: string | null,
-): string {
-  const safeId = (attachmentId.replace(/[^A-Za-z0-9_-]/g, '_') || 'att').slice(0, 64);
-  const rawBaseName = fileName ? fileName.split(/[\\/]/).pop() ?? '' : '';
-  const ext = attachmentExtension(contentType, rawBaseName);
-  const rawStem =
-    rawBaseName && ext && rawBaseName.endsWith(ext)
-      ? rawBaseName.slice(0, -ext.length)
-      : rawBaseName;
-  const safeStem = rawStem
-    .replace(/[^A-Za-z0-9_-]/g, '_')
-    .replace(/^[_.-]+|[_.-]+$/g, '')
-    .slice(0, 48);
-  const seq = String(index + 1);
-  return safeStem
-    ? `${prefix}-${seq}-${safeId}-${safeStem}${ext}`
-    : `${prefix}-${seq}-${safeId}${ext}`;
-}
-
 function parseSeqNumber(seq: string): number {
   if (/^\d+$/.test(seq)) {
     const parsed = Number.parseInt(seq, 10);
@@ -164,33 +106,6 @@ function resolveSessionMemberEpoch(trigger: BotTrigger): number {
   return typeof epoch === 'number' && Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : 0;
 }
 
-function payloadFromRecord(record: DeliveryRunRecord): StoredRunResult | null {
-  switch (record.resultState) {
-    case 'COMPLETED':
-      return {
-        state: 'COMPLETED',
-        result: {
-          kind: 'TEXT',
-          body: { text: record.resultText ?? '' },
-        },
-      };
-    case 'FAILED':
-      return {
-        state: 'FAILED',
-        failureCode: sanitizeFailureCode(record.failureCode),
-        failureSummary: sanitizeFailureSummary(record.failureSummary),
-      };
-    case 'NO_REPLY':
-      return { state: 'NO_REPLY' };
-    case 'CANCELLED':
-      return { state: 'CANCELLED' };
-    case 'UNKNOWN_AFTER_RESTART':
-      return { state: 'UNKNOWN_AFTER_RESTART' };
-    default:
-      return null;
-  }
-}
-
 /**
  * Core Module 3: HostRuntime.
  * Coordinates 1 Host -> N Bots concurrency, per-(botId, roomKey) FIFO serialization,
@@ -210,18 +125,14 @@ export class HostRuntime {
 
   #unsubscribers: Unsubscribe[] = [];
   #heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-  #outboxTimer: ReturnType<typeof setTimeout> | null = null;
-  #outboxPump: Promise<void> | null = null;
-  #outboxDirty = false;
   #started = false;
   #stopped = false;
   #connectionEpoch: string | null = null;
   #sessionInlineMaxBytes = DEFAULT_REPLY_INLINE_MAX_BYTES;
-  // Keep context authoritative for each live run across retries. Recovered runs use the new session.
-  readonly #inlineMaxBytesByRun = new Map<string, number>();
 
   readonly #ackingDeliveries = new Set<string>();
   readonly #scheduler: RunScheduler;
+  readonly #outbox: OutboxPump;
   readonly #turnTimeoutMs: number;
   readonly #activeEntries = new Map<string, ActiveEntry>();
   readonly #backgroundTasks = new Set<Promise<void>>();
@@ -241,6 +152,7 @@ export class HostRuntime {
     );
     this.#ackRetryDelayMs = options.ackRetryDelayMs ?? DEFAULT_ACK_RETRY_DELAY_MS;
     this.#log = options.onLog ?? (() => {});
+    this.#outbox = new OutboxPump(this.#store, this.#server, this.#log);
   }
 
   async start(): Promise<void> {
@@ -285,10 +197,13 @@ export class HostRuntime {
       clearInterval(this.#heartbeatTimer);
       this.#heartbeatTimer = null;
     }
-    if (this.#outboxTimer) {
-      clearTimeout(this.#outboxTimer);
-      this.#outboxTimer = null;
+
+    this.#outbox.stop();
+    // Stop input downloads without turning shutdown into a user cancellation.
+    for (const entry of this.#activeEntries.values()) {
+      if (entry.state === 'QUEUED') entry.controller.abort();
     }
+
     for (const unsub of this.#unsubscribers) {
       unsub();
     }
@@ -296,13 +211,16 @@ export class HostRuntime {
 
     await this.#runtime.dispose().catch(() => {});
     await this.#server.disconnect().catch(() => {});
-    await Promise.allSettled([...this.#backgroundTasks]);
+    await this.waitForIdle();
   }
 
   async waitForIdle(): Promise<void> {
-    while (this.#backgroundTasks.size > 0) {
+    // Join tasks first so we also observe any pump they started. During an upload
+    // new tasks may have arrived, so recheck the set after the pump has drained.
+    do {
       await Promise.allSettled(this.#backgroundTasks);
-    }
+      await this.#outbox.waitForIdle();
+    } while (this.#backgroundTasks.size > 0);
   }
 
   /** Number of currently tracked QUEUED/RUNNING deliveries in the single-key in-flight map. */
@@ -334,6 +252,8 @@ export class HostRuntime {
   }
 
   #handleConnected(info: ConnectedInfo): void {
+    if (this.#stopped) return;
+
     this.#connectionEpoch = info.connectionEpoch;
     this.#sessionInlineMaxBytes =
       parseReplyInlineMaxBytes(info.replyInlineMaxBytes) ?? DEFAULT_REPLY_INLINE_MAX_BYTES;
@@ -342,8 +262,7 @@ export class HostRuntime {
     // Async non-blocking catalog report after ws.ready — MUST omit requestId.
     this.#track(this.#scanAndReportCatalog(undefined));
     // Reset backoff and flush any pending HTTP outbox entries immediately (e.g. after reconnect/re-enable).
-    this.#store.resetOutboxRetrySchedule();
-    this.#track(this.flushOutbox());
+    this.#track(this.#outbox.onConnected(info.connectionEpoch, this.#sessionInlineMaxBytes));
   }
 
   async #scanAndReportCatalog(requestId: string | undefined): Promise<void> {
@@ -533,14 +452,11 @@ export class HostRuntime {
     cwd: string,
     entry: ActiveEntry,
   ): Promise<void> {
-    let attachmentTempDir: string | null = null;
-    let timedOut = false;
+    let cleanup: (() => void) | undefined;
+    const timeout = new AbortController();
     try {
       // Short-circuit #1 (before fetchDeliveryContext): skip QUEUED run cancelled before FIFO head.
-      if (entry.cancelled) {
-        this.#store.recordTerminalResult(runId, { state: 'CANCELLED' }, { outboxPending: false });
-        return;
-      }
+      if (this.#finishIfCancelled(entry)) return;
       if (this.#stopped) {
         return;
       }
@@ -566,228 +482,45 @@ export class HostRuntime {
         memberEpoch,
       );
 
-      // Warm resumable session passes last_absorbed_seq; cold session passes 0.
-      const afterSeq = existingSession ? existingSession.lastAbsorbedSeq : 0;
-
-      // Single-shot context fetch at FIFO head; failures MUST fail this run (no silent degradation).
-      const deliveryContext = await this.#server.fetchDeliveryContext(
-        trigger.deliveryId,
-        afterSeq,
-        entry.controller.signal,
-      );
-
-      const ensureTempDir = (): string => {
-        if (!attachmentTempDir) {
-          attachmentTempDir = mkdtempSync(join(tmpdir(), 'aichat-input-'));
-        }
-        return attachmentTempDir;
-      };
-
-      // Pre-download optional quoted attachments (<= 5): per-attachment 410/404 degrades ONLY
-      // that attachment to an unavailable text notice; remaining healthy attachments proceed.
-      const quotedAttachments: ResolvedQuotedAttachment[] = [];
-      if (deliveryContext.quotedMessage) {
-        const quotedParts = normalizeMessageContent(deliveryContext.quotedMessage);
-        for (let i = 0; i < quotedParts.attachments.length; i += 1) {
-          if (entry.cancelled || this.#stopped) {
-            break;
-          }
-          const quotedMeta = quotedParts.attachments[i];
-          const destPath = join(
-            ensureTempDir(),
-            safeAttachmentFileName(
-              'quoted',
-              i,
-              quotedMeta.attachmentId,
-              quotedMeta.contentType,
-              quotedMeta.fileName,
-            ),
-          );
-          try {
-            await this.#server.downloadAttachment(
-              trigger.deliveryId,
-              quotedMeta.attachmentId,
-              destPath,
-              entry.controller.signal,
-            );
-            quotedAttachments.push({
-              status: 'downloaded',
-              kind: quotedMeta.kind,
-              path: destPath,
-              attachment: quotedMeta,
-            });
-          } catch (error) {
-            entry.controller.signal.throwIfAborted();
-            if (isAttachmentUnavailableError(error)) {
-              quotedAttachments.push({
-                status: 'unavailable',
-                kind: quotedMeta.kind,
-                attachment: quotedMeta,
-              });
-            } else {
-              throw error;
-            }
-          }
-        }
-      }
-
-      // Pre-download current trigger attachments (<= 5): ANY failure on ANY attachment fails this run.
-      const currentAttachments: DownloadedTriggerAttachment[] = [];
-      const triggerParts = normalizeMessageContent(trigger.message);
-      for (let i = 0; i < triggerParts.attachments.length; i += 1) {
-        if (entry.cancelled || this.#stopped) {
-          break;
-        }
-        const currentMeta = triggerParts.attachments[i];
-        const destPath = join(
-          ensureTempDir(),
-          safeAttachmentFileName(
-            'current',
-            i,
-            currentMeta.attachmentId,
-            currentMeta.contentType,
-            currentMeta.fileName,
-          ),
-        );
-        await this.#server.downloadAttachment(
-          trigger.deliveryId,
-          currentMeta.attachmentId,
-          destPath,
-          entry.controller.signal,
-        );
-        currentAttachments.push({
-          kind: currentMeta.kind,
-          path: destPath,
-          attachment: currentMeta,
-        });
-      }
+      const input = await prepareTurnInput({
+        server: this.#server,
+        trigger,
+        afterSeq: existingSession?.lastAbsorbedSeq ?? 0,
+        signal: entry.controller.signal,
+        logger: this.#log,
+      });
+      cleanup = input.cleanup;
+      const { deliveryContext, rendered } = input;
 
       // Short-circuit #2 (before executeTurn): skip run cancelled during context fetch / attachment download.
-      if (entry.cancelled) {
-        this.#store.recordTerminalResult(runId, { state: 'CANCELLED' }, { outboxPending: false });
-        return;
-      }
+      if (this.#finishIfCancelled(entry)) return;
       if (this.#stopped) {
         return;
       }
 
-      // Render prompt purely in memory — deliveries_and_runs.prompt_text remains untouched raw input.
-      const rendered = renderPromptContext({
-        botId: trigger.botId,
-        triggerMessage: trigger.message,
-        context: deliveryContext,
-        quotedAttachments,
-        currentAttachments,
-      });
-
-      this.#store.markRunRunning(runId);
-      entry.state = 'RUNNING';
-      entry.progressSeq += 1;
-      void this.#server
-        .sendHeartbeat({
-          runId,
-          botId: trigger.botId,
-          progressSeq: entry.progressSeq,
-          state: 'RUNNING',
-        })
-        .catch(() => {});
-
-      const progress = new ProgressWindow();
-      let lastSentText = '';
-      let lastSentPhase: RunPhase | undefined = undefined;
-      let chunkSeq = 0;
-      let progressStopped = false;
-      let getPhase: (() => RunPhase | undefined) | null = null;
-
-      const emitProgressIfChanged = (): void => {
-        if (progressStopped || this.#stopped || !this.#connectionEpoch || entry.cancelled || timedOut) {
-          return;
-        }
-        const snapshot = progress.snapshot();
-        let phase: RunPhase | undefined;
-        if (getPhase) {
-          try {
-            phase = getPhase();
-          } catch {
-            phase = undefined;
-          }
-        }
-        if (snapshot.length === 0 && phase === undefined) {
-          return;
-        }
-        if (snapshot === lastSentText && phase === lastSentPhase) {
-          return;
-        }
-        lastSentText = snapshot;
-        lastSentPhase = phase;
-        chunkSeq += 1;
-        try {
-          void Promise.resolve(
-            this.#server.sendProgress({
-              runId,
-              chunkSeq,
-              text: snapshot,
-              ...(phase !== undefined ? { phase } : {}),
-            }),
-          ).catch(() => {
-            // Best-effort only: silently ignore progress send errors; never write to SQLite outbox.
-          });
-        } catch {
-          // Silently ignore synchronous progress send errors.
-        }
-      };
-
-      const progressTimer = setInterval(emitProgressIfChanged, this.#progressIntervalMs);
-      progressTimer.unref?.();
-
+      this.#markRunning(entry);
       const limit = parseReplyInlineMaxBytes(deliveryContext.replyInlineMaxBytes);
-      const timeoutController = new AbortController();
-      const timeout = setTimeout(() => {
-        timedOut = true;
-        timeoutController.abort();
-      }, this.#turnTimeoutMs);
-      let execution: Awaited<ReturnType<RuntimeEnginePort['executeTurn']>>;
-      try {
-        execution = await this.#runtime.executeTurn(
-          {
-            runId,
-            botId: trigger.botId,
-            roomKey,
-            roomId: trigger.roomId,
-            roomType: deliveryContext.roomType,
-            triggerUserId: trigger.triggerUserId,
-            triggerMessageId: trigger.message.messageId,
-            inlineMaxBytes: limit ?? this.#sessionInlineMaxBytes,
-            contextGeneration,
-            memberEpoch,
-            frameworkId: trigger.frameworkId,
-            nativeSessionId: existingSession?.nativeSessionId ?? null,
-            modelId: trigger.modelId,
-            reasoningEffort: trigger.reasoningEffort,
-            persona: trigger.persona,
-            cwd,
-            prompt: rendered.prompt,
-            attachments: rendered.images,
-            onTextDelta: (delta) => {
-              if (progressStopped || delta.length === 0) {
-                return;
-              }
-              progress.append(delta);
-            },
-          },
-          {
-            signal: AbortSignal.any([entry.controller.signal, timeoutController.signal]),
-            onPhaseSampler: (sampler) => {
-              getPhase = sampler;
-            },
-          },
-        );
-      } finally {
-        clearTimeout(timeout);
-        progressStopped = true;
-        getPhase = null;
-        clearInterval(progressTimer);
-      }
+      const command: ExecuteTurnCommand = {
+        runId,
+        botId: trigger.botId,
+        roomKey,
+        roomId: trigger.roomId,
+        roomType: deliveryContext.roomType,
+        triggerUserId: trigger.triggerUserId,
+        triggerMessageId: trigger.message.messageId,
+        inlineMaxBytes: limit ?? this.#sessionInlineMaxBytes,
+        contextGeneration,
+        memberEpoch,
+        frameworkId: trigger.frameworkId,
+        nativeSessionId: existingSession?.nativeSessionId ?? null,
+        modelId: trigger.modelId,
+        reasoningEffort: trigger.reasoningEffort,
+        persona: trigger.persona,
+        cwd,
+        prompt: rendered.prompt,
+        attachments: rendered.images,
+      };
+      const execution = await this.#executeTurn(command, entry, timeout);
 
       if (this.#stopped && !entry.cancelled) {
         return;
@@ -795,65 +528,130 @@ export class HostRuntime {
 
       const terminalPayload: StoredRunResult = entry.cancelled
         ? { state: 'CANCELLED' }
-        : timedOut ? TURN_TIMEOUT_RESULT : this.#buildTerminalPayload(execution);
-      const shouldAdvanceWatermark =
-        terminalPayload.state === 'COMPLETED' || terminalPayload.state === 'NO_REPLY';
-      const sessionIdToPersist =
-        execution.nativeSessionId ?? existingSession?.nativeSessionId ?? null;
+        : timeout.signal.aborted
+          ? TURN_TIMEOUT_RESULT
+          : this.#buildTerminalPayload(execution);
+      this.#saveSession(command, execution, terminalPayload, trigger.message.seq);
 
-      if (sessionIdToPersist) {
-        this.#store.upsertSession({
-          botId: trigger.botId,
-          roomKey,
-          contextGeneration,
-          memberEpoch,
-          frameworkId: trigger.frameworkId,
-          nativeSessionId: sessionIdToPersist,
-          cwd,
-          lastModelId: trigger.modelId,
-          lastReasoningEffort: trigger.reasoningEffort,
-          ...(shouldAdvanceWatermark
-            ? { lastAbsorbedSeq: parseSeqNumber(trigger.message.seq) }
-            : {}),
-        });
-      }
-
-      if (entry.cancelled) {
-        this.#store.recordTerminalResult(runId, { state: 'CANCELLED' }, { outboxPending: false });
-        return;
-      }
+      if (this.#finishIfCancelled(entry)) return;
 
       this.#store.recordTerminalResult(runId, terminalPayload);
       if (terminalPayload.state === 'COMPLETED' && limit !== undefined) {
-        this.#inlineMaxBytesByRun.set(runId, limit);
+        this.#outbox.rememberInlineMaxBytes(runId, limit);
       }
     } catch (error) {
       if (this.#stopped && !entry.cancelled) {
         return;
       }
-      if (entry.cancelled) {
-        this.#store.recordTerminalResult(runId, { state: 'CANCELLED' }, { outboxPending: false });
-        return;
-      }
-      this.#store.recordTerminalResult(runId, timedOut ? TURN_TIMEOUT_RESULT : {
-        state: 'FAILED',
-        failureCode: sanitizeFailureCode('RUNTIME_FAILED'),
-        failureSummary: sanitizeFailureSummary(
-          error instanceof Error ? error.message : String(error),
-        ),
-      });
+      if (this.#finishIfCancelled(entry)) return;
+
+      const failure: StoredRunResult = timeout.signal.aborted
+        ? TURN_TIMEOUT_RESULT
+        : {
+            state: 'FAILED',
+            failureCode: sanitizeFailureCode('RUNTIME_FAILED'),
+            failureSummary: sanitizeFailureSummary(
+              error instanceof Error ? error.message : String(error),
+            ),
+          };
+      this.#store.recordTerminalResult(runId, failure);
     } finally {
       this.#activeEntries.delete(trigger.deliveryId);
-      if (attachmentTempDir) {
-        rmSync(attachmentTempDir, { recursive: true, force: true });
-      }
+      cleanup?.();
     }
     // Delivery errors must never overwrite the durable execution result with RUNTIME_FAILED.
     await this.flushOutbox();
   }
 
+  #finishIfCancelled(entry: ActiveEntry): boolean {
+    if (!entry.cancelled) return false;
+
+    // The server has already settled a user cancellation. Do not post it again.
+    this.#store.recordTerminalResult(
+      entry.runId,
+      { state: 'CANCELLED' },
+      { outboxPending: false },
+    );
+    return true;
+  }
+
+  #markRunning(entry: ActiveEntry): void {
+    this.#store.markRunRunning(entry.runId);
+    entry.state = 'RUNNING';
+    entry.progressSeq += 1;
+    void this.#server
+      .sendHeartbeat({
+        runId: entry.runId,
+        botId: entry.botId,
+        progressSeq: entry.progressSeq,
+        state: 'RUNNING',
+      })
+      .catch(() => {});
+  }
+
+  async #executeTurn(
+    command: ExecuteTurnCommand,
+    entry: ActiveEntry,
+    timeout: AbortController,
+  ): Promise<TurnExecutionResult> {
+    const signal = AbortSignal.any([entry.controller.signal, timeout.signal]);
+    const progress = new ProgressReporter(
+      (frame) => {
+        if (this.#stopped || !this.#connectionEpoch || signal.aborted) return;
+        return this.#server.sendProgress({ runId: command.runId, ...frame });
+      },
+      this.#progressIntervalMs,
+    );
+
+    const timer = setTimeout(() => timeout.abort(), this.#turnTimeoutMs);
+    try {
+      return await this.#runtime.executeTurn(
+        {
+          ...command,
+          onTextDelta: (delta) => progress.pushDelta(delta),
+        },
+        {
+          signal,
+          onPhaseSampler: (sampler) => progress.updatePhase(sampler),
+        },
+      );
+    } finally {
+      clearTimeout(timer);
+      progress.stop();
+    }
+  }
+
+  #saveSession(
+    command: ExecuteTurnCommand,
+    execution: TurnExecutionResult,
+    terminalPayload: StoredRunResult,
+    messageSeq: string,
+  ): void {
+    const nativeSessionId = execution.nativeSessionId ?? command.nativeSessionId;
+    if (!nativeSessionId) return;
+
+    // Keep the session identity used for this turn. Only an absorbed prompt may
+    // advance the watermark, even when a failed turn yielded a resumable session.
+    const shouldAdvanceWatermark =
+      terminalPayload.state === 'COMPLETED' || terminalPayload.state === 'NO_REPLY';
+    this.#store.upsertSession({
+      botId: command.botId,
+      roomKey: command.roomKey,
+      contextGeneration: command.contextGeneration,
+      memberEpoch: command.memberEpoch,
+      frameworkId: command.frameworkId,
+      nativeSessionId,
+      cwd: command.cwd,
+      lastModelId: command.modelId ?? null,
+      lastReasoningEffort: command.reasoningEffort ?? null,
+      ...(shouldAdvanceWatermark
+        ? { lastAbsorbedSeq: parseSeqNumber(messageSeq) }
+        : {}),
+    });
+  }
+
   #buildTerminalPayload(
-    execution: Awaited<ReturnType<RuntimeEnginePort['executeTurn']>>,
+    execution: TurnExecutionResult,
   ): StoredRunResult {
     if (execution.status === 'COMPLETED') {
       const trimmed = execution.text.trim();
@@ -902,110 +700,8 @@ export class HostRuntime {
     }
   }
 
-  #finishOutbox(runId: string): void {
-    this.#store.markOutboxDelivered(runId);
-    this.#inlineMaxBytesByRun.delete(runId);
-  }
-
   flushOutbox(): Promise<void> {
-    if (this.#stopped || !this.#connectionEpoch) return Promise.resolve();
-    if (this.#outboxPump) {
-      this.#outboxDirty = true;
-      return this.#outboxPump;
-    }
-    if (this.#outboxTimer) clearTimeout(this.#outboxTimer);
-    this.#outboxTimer = null;
-    // Publish the gate before invoking any transport code, including synchronous callbacks.
-    this.#outboxPump = Promise.resolve().then(async () => {
-      try {
-        do {
-          this.#outboxDirty = false;
-          await this.#deliverPending();
-        } while (this.#outboxDirty && !this.#stopped);
-      } finally {
-        this.#outboxPump = null;
-        this.#scheduleRetry();
-      }
-    });
-    return this.#outboxPump;
-  }
-
-  #scheduleRetry(): void {
-    if (this.#stopped || !this.#connectionEpoch) return;
-    const next = this.#store.getNextOutboxRetryAt();
-    if (next === null) return;
-    const delay = Math.min(2_147_483_647, Math.max(0, next - Date.now()));
-    this.#outboxTimer = setTimeout(() => {
-      this.#outboxTimer = null;
-      this.#track(this.flushOutbox());
-    }, delay);
-    this.#outboxTimer.unref?.();
-  }
-
-  async #deliverPending(): Promise<void> {
-    if (this.#stopped) return;
-    const pending = this.#store.iteratePendingOutbox(Date.now());
-    for (const row of pending) {
-      if (this.#stopped) return;
-      if (!row.runId) {
-        continue;
-      }
-      const stored = payloadFromRecord(row);
-      if (!stored) {
-        continue;
-      }
-      const runId = row.runId;
-      let epoch = this.#connectionEpoch;
-      try {
-        let payload: RunResultPayload = stored;
-        if (stored.state === 'COMPLETED') {
-          const text = stored.result.body.text;
-          const limit = this.#inlineMaxBytesByRun.get(runId) ?? this.#sessionInlineMaxBytes;
-          if (Buffer.byteLength(text) > limit) {
-            const shortRunId = runId.slice(-8).replace(/[^a-zA-Z0-9_-]/g, '_');
-            const body = await uploadFullText({
-              server: this.#server, botId: row.botId, roomId: row.roomId,
-              fileName: `reply-${shortRunId}.md`, text, inlineMaxBytes: limit,
-            });
-            payload = { state: 'COMPLETED', result: { kind: 'MIXED', body } };
-          }
-        }
-        if (this.#stopped || !this.#connectionEpoch) return;
-        epoch = this.#connectionEpoch;
-        const outcome = await this.#server.submitRunResult({
-          runId,
-          botId: row.botId,
-          connectionEpoch: epoch,
-          ...payload,
-        });
-        if (outcome.kind === 'TERMINAL') {
-          this.#finishOutbox(runId);
-        } else {
-          // RETRYABLE (including 401/403 when Host is disabled, 503 cache unavailable, network errors):
-          // NEVER drop outbox_pending; schedule backoff retry so it succeeds once re-enabled/re-authed.
-          if (epoch !== this.#connectionEpoch) continue;
-          const nextCount = row.retryCount + 1;
-          const delayMs =
-            outcome.retryAfterMs ?? Math.min(30_000, 500 * 2 ** Math.min(row.retryCount, 6));
-          this.#store.scheduleOutboxRetry(runId, nextCount, Date.now() + delayMs);
-        }
-      } catch (error) {
-        // Never log a presigned URL, error body, credentials, or the reply itself.
-        const stage = error instanceof AttachmentUploadError
-          ? `${error.stage} HTTP ${error.status}`
-          : 'transport error';
-        if (error instanceof AttachmentUploadError && error.permanent) {
-          this.#log('error', `Permanent upload rejection for ${runId} (${stage}), kept local reply`);
-          this.#finishOutbox(runId);
-          continue;
-        }
-        if (epoch !== this.#connectionEpoch) continue;
-        this.#log('warn', `Delivery failed for ${runId} (${stage}), keeping in outbox`);
-        const nextCount = row.retryCount + 1;
-        const delayMs = Math.min(30_000, 500 * 2 ** Math.min(row.retryCount, 6));
-        this.#store.scheduleOutboxRetry(runId, nextCount, Date.now() + delayMs);
-      }
-    }
+    return this.#outbox.flush();
   }
 
   async #handleRunQuery(req: RunQueryRequest): Promise<void> {

@@ -21,7 +21,7 @@ export function truncatePrefixUtf8(text: string, maxBytes: number, suffix: strin
 export async function uploadFullText({
   server, botId, roomId, fileName, text, inlineMaxBytes, signal,
 }: {
-  server: BotCapabilityPort;
+  server: Pick<BotCapabilityPort, 'uploadRoomAttachment'>;
   botId: string;
   roomId: string;
   fileName: string;

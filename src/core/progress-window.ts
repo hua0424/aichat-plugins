@@ -1,3 +1,4 @@
+import type { RunPhase, RunProgress } from '../ports/host-server-port.js';
 import { MAX_PROGRESS_TEXT_BYTES, PROGRESS_TRUNCATION_PREFIX } from './text-limits.js';
 
 const tailBudget = MAX_PROGRESS_TEXT_BYTES - Buffer.byteLength(PROGRESS_TRUNCATION_PREFIX);
@@ -44,5 +45,60 @@ export class ProgressWindow {
 
   snapshot(): string {
     return this.#snapshot;
+  }
+}
+
+/** Sample the current text tail and live OAR phase together, with no initial frame. */
+export class ProgressReporter {
+  readonly #window = new ProgressWindow();
+  readonly #timer: ReturnType<typeof setInterval>;
+  #phase: RunPhase | undefined | (() => RunPhase | undefined);
+  #lastSentText = '';
+  #lastSentPhase?: RunPhase;
+  #chunkSeq = 0;
+  #stopped = false;
+
+  constructor(
+    private readonly send: (frame: Omit<RunProgress, 'runId'>) => void | Promise<void>,
+    intervalMs: number,
+  ) {
+    this.#timer = setInterval(() => this.#sample(), intervalMs);
+    this.#timer.unref?.();
+  }
+
+  pushDelta(delta: string): void {
+    if (!this.#stopped) this.#window.append(delta);
+  }
+
+  updatePhase(phase: RunPhase | undefined | (() => RunPhase | undefined)): void {
+    if (!this.#stopped) this.#phase = phase;
+  }
+
+  stop(): void {
+    this.#stopped = true;
+    clearInterval(this.#timer);
+    this.#phase = undefined;
+  }
+
+  #sample(): void {
+    if (this.#stopped) return;
+    const text = this.#window.snapshot();
+    let phase: RunPhase | undefined;
+    try {
+      phase = typeof this.#phase === 'function' ? this.#phase() : this.#phase;
+    } catch {
+      // A missing live session must not suppress text progress.
+    }
+    if (this.#stopped || (!text && phase === undefined)) return;
+    if (text === this.#lastSentText && phase === this.#lastSentPhase) return;
+    this.#lastSentText = text;
+    this.#lastSentPhase = phase;
+    this.#chunkSeq += 1;
+    try {
+      const frame = { chunkSeq: this.#chunkSeq, text, ...(phase !== undefined ? { phase } : {}) };
+      void Promise.resolve(this.send(frame)).catch(() => {});
+    } catch {
+      // Progress is best effort. Never enqueue a failed frame in the terminal outbox.
+    }
   }
 }
