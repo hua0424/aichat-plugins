@@ -18,10 +18,13 @@ aichat-plugins/
 │   ├── adapters/                   # 生产适配器（每接缝 1 个）
 │   │   ├── bot-capability-mcp-bridge.ts  # 每个会话的 MCP 工具与活跃轮次上下文
 │   │   ├── http-ws-server-adapter.ts
+│   │   ├── wire.ts                 # 触发与上下文共享附件和 MIXED 解析
 │   │   └── oar-runtime-adapter.ts
 │   ├── core/                       # 内部核心模块
 │   │   ├── host-runtime.ts         # 1 Host -> N Bots 调度、交接防重、心跳与 HTTP Outbox
 │   │   ├── run-scheduler.ts        # 按 Bot 和房间串行执行，限制全局并发与队列深度
+│   │   ├── text-limits.ts          # 文本截断和错误信息清理
+│   │   ├── progress-window.ts      # 流式进度的 UTF-8 尾部滑窗
 │   │   ├── send-message.ts         # 主动发送消息与本地文件
 │   │   ├── full-text.ts            # 超长正文的 Markdown 附件与预览
 │   │   ├── host-state-store.ts     # node:sqlite 3 表事务存储
@@ -30,7 +33,7 @@ aichat-plugins/
 ├── tests/
 │   ├── fakes/
 │   │   ├── in-memory-server-adapter.ts
-│   │   └── fake-runtime-adapter.ts # 基于 @botiverse/oar/testing
+│   │   └── scripted-oar.ts         # 真实 OAR 适配器与 scriptedRuntime
 │   └── host-runtime.e2e.test.ts    # 4 条核心主路径端到端测试
 ├── .github/workflows/test.yml
 ├── package.json
@@ -52,7 +55,9 @@ aichat-plugins/
   "extraRuntimes": [],
   "maxConcurrentRuns": 4,
   "maxRoomQueueDepth": 10,
-  "turnTimeoutMs": 900000
+  "turnTimeoutMs": 900000,
+  "sessionIdleTtlMs": 900000,
+  "maxCachedSessions": 16
 }
 ```
 
@@ -70,6 +75,10 @@ aichat-plugins/
 | `maxConcurrentRuns` | `AICHAT_MAX_CONCURRENT_RUNS` | 4 | 至少 1，限制本机 Host 同时运行的任务数 |
 | `maxRoomQueueDepth` | `AICHAT_MAX_ROOM_QUEUE_DEPTH` | 10 | 至少 1，按 Bot 和房间独立计数，包含正在执行的任务 |
 | `turnTimeoutMs` | `AICHAT_TURN_TIMEOUT_MS` | 900000 | 5000 至 2147483647 毫秒，仅计入 `executeTurn()`，不含排队和上下文准备 |
+| `sessionIdleTtlMs` | `AICHAT_SESSION_IDLE_TTL_MS` | 900000 | 0 至 2147483647 毫秒，0 关闭空闲超时回收 |
+| `maxCachedSessions` | `AICHAT_MAX_CACHED_SESSIONS` | 16 | 正整数。超限时优先释放最久未用的空闲会话和 MCP 桥，在途会话可暂时超限 |
+
+回收只关闭内存中的 OAR 会话和 MCP 桥。SQLite 中的会话 ID、上下文水位和磁盘工作区保留，下轮自动恢复。
 
 队列已满时 Host 直接上报 `HOST_QUEUE_FULL`。单轮超时会中止执行并上报 `RUN_TIMEOUT`。两者均不推进会话水位。
 

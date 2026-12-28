@@ -47,7 +47,7 @@ async function rpc(server: Endpoint, method: string, params = {}, signal?: Abort
   });
   assert.equal(response.status, 200);
   const { result } = await response.json() as {
-    result: { instructions: string; tools: { name: string; description: string }[]; content: { text: string }[]; isError?: boolean };
+    result: { instructions: string; tools: { name: string; description: string; inputSchema: { additionalProperties: boolean } }[]; content: { text: string }[]; isError?: boolean };
   };
   return result;
 }
@@ -406,8 +406,9 @@ test('#628 send_message sends ordered workspace files, mentions and a quote in t
   assert.ok(signal instanceof AbortSignal);
   assert.deepEqual(server.attachmentUploads.map(upload => {
     assert.equal(upload.signal, signal);
-    return [upload.fileName, upload.contentType, Buffer.from(upload.data).toString()];
-  }), [['alias.png', 'image/png', 'image'], ['notes.txt', 'application/octet-stream', 'notes']]);
+    assert.equal(upload.data, undefined);
+    return [upload.fileName, upload.contentType, upload.byteSize, readFileSync(upload.filePath, 'utf8')];
+  }), [['alias.png', 'image/png', 5, 'image'], ['notes.txt', 'application/octet-stream', 5, 'notes']]);
   assert.match(TOOL_INSTRUCTIONS, /aichat_send_message.*NO_REPLY/);
 });
 
@@ -538,4 +539,18 @@ test('#628 send_message propagates MCP disconnect to the upload and stops before
   await cancelled.promise;
   assert.equal(signal.aborted, true);
   assert.deepEqual(server.botMessages, []);
+});
+
+test('#633 all eight advertised schemas and handlers reject unknown keys before any side effect', async t => {
+  const { entry, server } = await activeBridge(t);
+  const { tools } = await rpc(entry, 'tools/list');
+  assert.equal(tools.length, 8);
+  for (const { name, inputSchema } of tools) {
+    assert.equal(inputSchema.additionalProperties, false);
+    const args = name === 'aichat_search_users' ? { q: 'someone' }
+      : name === 'aichat_download_attachment' ? { attachmentId: 'file' }
+      : name === 'aichat_send_message' ? { text: 'hi' } : {};
+    await assert.rejects(call(entry, name.slice(7), { ...args, forged: true }), new RegExp('INVALID_ARGUMENT: ' + name));
+  }
+  assert.deepEqual([server.attachmentDownloads, server.botMessages], [[], []]);
 });

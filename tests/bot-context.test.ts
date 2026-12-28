@@ -17,7 +17,7 @@ import {
   HttpWsServerAdapter,
   parseTrigger,
 } from '../src/adapters/http-ws-server-adapter.js';
-import { parseDeliveryContextResponse } from '../src/adapters/context-client.js';
+import { parseDeliveryContextResponse } from '../src/adapters/wire.js';
 import { OarRuntimeAdapter } from '../src/adapters/oar-runtime-adapter.js';
 import { HostRuntime } from '../src/core/host-runtime.js';
 import { HostStateStore } from '../src/core/host-state-store.js';
@@ -30,7 +30,7 @@ import {
   type DeliveryContextResponse,
   type TriggerScope,
 } from '../src/ports/host-server-port.js';
-import { FakeRuntimeAdapter } from './fakes/fake-runtime-adapter.js';
+import { scriptedOar } from './fakes/scripted-oar.js';
 import { InMemoryServerAdapter } from './fakes/in-memory-server-adapter.js';
 
 const GROUP_TEMPLATE =
@@ -953,13 +953,14 @@ test('#615 Test 5: HostRuntime forwards dual images in order to OAR, cleans temp
 // trigger attachment failure fails run; /context failure fails run immediately
 // without calling OAR or advancing watermark.
 // ============================================================================
-test('#615 Test 6: Fault tolerance for quoted 410/404 degradation, trigger attachment failure, and /context failure', async () => {
+test('#615 Test 6: Fault tolerance for quoted 410/404 degradation, trigger attachment failure, and /context failure', async t => {
   const home = makeTempHome('faults');
   try {
     const store = new HostStateStore(join(home, 'host.sqlite'));
     const server = new InMemoryServerAdapter('h_fault');
-    const runtime = new FakeRuntimeAdapter();
+    const runtime = scriptedOar({ server });
 
+    t.after(() => runtime.dispose());
     const host = new HostRuntime({
       hostId: 'h_fault',
       aichatHome: home,
@@ -1151,7 +1152,7 @@ test('#615 Test 6: Fault tolerance for quoted 410/404 degradation, trigger attac
 });
 
 // ============================================================================
-// Test 7: Real HTTP wire test for ContextClient & HttpWsServerAdapter
+// Test 7: Real HTTP wire test for HttpWsServerAdapter
 // verifying GET /api/v2/host/deliveries/{delivery}/context?afterSeq=<n> and
 // structured 410/404 AttachmentDownloadError parsing.
 // ============================================================================

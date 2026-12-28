@@ -2,8 +2,8 @@ import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { serveMcpTools, type HostTool, type ServedMcpTools } from '@botiverse/oar';
 import { sendMessage } from '../core/send-message.js';
-import { assertSafeDownloadPath, assertWorkspaceSegment } from '../core/workspace-resolver.js';
-import { MAX_MESSAGE_ATTACHMENTS, type BotCapabilityQuery, type HostServerPort } from '../ports/host-server-port.js';
+import { assertSafeDownloadPath, assertWorkspaceSegment, WORKSPACE_SEGMENT_RE } from '../core/workspace-resolver.js';
+import { MAX_MESSAGE_ATTACHMENTS, type BotCapabilityQuery, type BotCapabilityPort } from '../ports/host-server-port.js';
 import type { ExecuteTurnCommand } from '../ports/runtime-engine-port.js';
 
 const collaborationInstructions =
@@ -24,88 +24,89 @@ interface ActiveTurnSlot {
   current: ActiveTurn | null;
 }
 
-type Input = Readonly<Record<string, unknown>>;
-type ToolDefinition = Pick<HostTool, 'name' | 'description' | 'inputSchema'> & {
-  run(server: HostServerPort, turn: ActiveTurn, input: Input, signal: AbortSignal): Promise<unknown>;
+type Input = Partial<{
+  q: string; cursor: string; limit: number; userIds: string[]; roomId: string;
+  messageId: string; beforeSeq: string; afterSeq: string; attachmentId: string;
+  fileName: string; peerUserId: string; text: string; files: string[]; mentions: string[]; inReplyTo: string;
+}>;
+type Field = { description?: string } & (
+  | { type: 'string'; minLength?: number; maxLength?: number; pattern?: string }
+  | { type: 'integer'; minimum: number; maximum: number }
+  | { type: 'array'; items: Field; maxItems?: number }
+);
+type ToolDefinition = Pick<HostTool, 'name' | 'description'> & {
+  fields: Partial<Record<keyof Input, Field>>;
+  required?: (keyof Input)[];
+  run(server: BotCapabilityPort, turn: ActiveTurn, input: Input, signal: AbortSignal): Promise<unknown>;
 };
 
-const text = { type: 'string', minLength: 1 };
-const roomId = { ...text, description: '默认当前房间' };
-const page = { cursor: text, limit: { type: 'integer', minimum: 1, maximum: 100 } };
-const sequence = { type: 'string', pattern: '^[0-9]+$' };
+const text = { type: 'string', minLength: 1 } as const;
+const id = { ...text, pattern: WORKSPACE_SEGMENT_RE.source };
+const roomId = { ...id, description: '默认当前房间' };
+const page = { cursor: text, limit: { type: 'integer', minimum: 1, maximum: 100 } } as const;
+const sequence = { type: 'string', pattern: '^[0-9]+$' } as const;
+const batchError = 'INVALID_ARGUMENT: supply either q with pagination or 0–100 userIds';
 
-function schema(properties: Input, required: string[] = []) {
-  return { type: 'object', properties, required, additionalProperties: false };
-}
-
-// OAR advertises JSON Schema but does not validate tool calls.
-function nonempty(value: unknown, key: string): string {
-  if (typeof value !== 'string' || !value.trim()) throw new Error(`INVALID_ARGUMENT: ${key}`);
-  return value;
-}
-
-function id(value: unknown, key: string): string {
-  return assertWorkspaceSegment(nonempty(value, key), key);
-}
-
-function room(turn: ActiveTurn, input: Input): string {
-  return input.roomId === undefined ? turn.roomId : id(input.roomId, 'roomId');
-}
-
-function limit(value: unknown, max = 100): number | undefined {
-  if (value === undefined) return;
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > max) {
-    throw new Error('INVALID_ARGUMENT: limit');
+// OAR advertises JSON Schema but does not validate calls. Interpret the same
+// flat property descriptors here, leaving cross-field constraints to each tool.
+function validate(field: Field, value: unknown, key: string): void {
+  if (field.type === 'array') {
+    if (!Array.isArray(value) || (field.maxItems !== undefined && value.length > field.maxItems)) {
+      if (key === 'userIds') throw new Error(batchError);
+      if (Array.isArray(value)) throw new Error('INVALID_ARGUMENT: 最多发送 5 个附件');
+      throw new Error('INVALID_ARGUMENT: aichat_send_message');
+    }
+    for (const item of value) validate(field.items, item, key);
+    return;
   }
-  return value;
+  if (field.type === 'integer') {
+    if (typeof value === 'number' && Number.isInteger(value) && value >= field.minimum && value <= field.maximum) return;
+  } else if (field.pattern === sequence.pattern) {
+    if (typeof value !== 'string' || !new RegExp(field.pattern).test(value)) throw new Error('INVALID_ARGUMENT: seq');
+    return;
+  } else if (typeof value === 'string' && value.trim() && (!field.maxLength || [...value].length <= field.maxLength)) {
+    if (field.pattern === id.pattern) assertWorkspaceSegment(value, key);
+    return;
+  }
+  throw new Error(`INVALID_ARGUMENT: ${key}`);
 }
 
-function listPage(input: Input) {
-  return {
-    cursor: input.cursor === undefined ? undefined : nonempty(input.cursor, 'cursor'),
-    limit: limit(input.limit),
-  };
-}
-
-function seq(value: unknown): string | undefined {
-  if (value === undefined) return;
-  if (typeof value !== 'string' || !/^\d+$/.test(value)) throw new Error('INVALID_ARGUMENT: seq');
-  return value;
+function listPage({ cursor, limit }: Input) {
+  return { cursor, limit };
 }
 
 function search(input: Input): BotCapabilityQuery {
   if (input.userIds === undefined) {
-    const q = nonempty(input.q, 'q');
-    if ([...q].length > 100) throw new Error('INVALID_ARGUMENT: q');
+    const q = input.q;
+    if (!q) throw new Error('INVALID_ARGUMENT: q');
     return { kind: 'search', q, ...listPage(input) };
   }
-  if (input.q !== undefined || input.cursor !== undefined || input.limit !== undefined ||
-      !Array.isArray(input.userIds) || input.userIds.length > 100) {
-    throw new Error('INVALID_ARGUMENT: supply either q with pagination or 0–100 userIds');
+  if (input.q !== undefined || input.cursor !== undefined || input.limit !== undefined) {
+    throw new Error(batchError);
   }
-  return { kind: 'batch', userIds: input.userIds.map(value => id(value, 'userIds')) };
+  return { kind: 'batch', userIds: input.userIds };
 }
 
 function history(turn: ActiveTurn, input: Input): BotCapabilityQuery {
-  const roomId = room(turn, input);
+  const roomId = input.roomId ?? turn.roomId;
   const { messageId, beforeSeq, afterSeq } = input;
   if (messageId !== undefined) {
     if (beforeSeq !== undefined || afterSeq !== undefined || input.limit !== undefined) {
       throw new Error('INVALID_ARGUMENT: messageId excludes pagination');
     }
-    return { kind: 'message', roomId, messageId: id(messageId, 'messageId') };
+    return { kind: 'message', roomId, messageId };
   }
   if (beforeSeq !== undefined && afterSeq !== undefined) {
     throw new Error('INVALID_ARGUMENT: beforeSeq and afterSeq are mutually exclusive');
   }
   return {
-    kind: 'messages', roomId, beforeSeq: seq(beforeSeq), afterSeq: seq(afterSeq),
-    limit: limit(input.limit, 50),
+    kind: 'messages', roomId, beforeSeq, afterSeq,
+    limit: input.limit,
   };
 }
 
-function downloadPath(cwd: string, attachmentId: string, fileName: unknown): string {
-  const name = fileName === undefined ? 'attachment' : nonempty(fileName, 'fileName');
+function downloadPath(cwd: string, attachmentId: string, fileName?: string): string {
+  const name = fileName ?? 'attachment';
   // Leave room for the 64-byte ID and separator even with four-byte characters.
   const clean = name.replace(/[^\p{L}\p{N}._-]+/gu, '_').replace(/\.{2,}/g, '_').replace(/_+/g, '_');
   const safeName = [...clean].slice(-45).join('').replace(/^\.+|\.+$/g, '') || 'attachment';
@@ -119,18 +120,18 @@ function downloadPath(cwd: string, attachmentId: string, fileName: unknown): str
 
 const sendFields = {
   roomId,
-  peerUserId: { ...text, description: '好友账号 ID，与 roomId 互斥' },
+  peerUserId: { ...id, description: '好友账号 ID，与 roomId 互斥' },
   text,
   files: { type: 'array', items: text, maxItems: MAX_MESSAGE_ATTACHMENTS, description: '当前工作区内的相对或绝对路径' },
-  mentions: { type: 'array', items: text, description: '群内要 @ 的账号 ID' },
-  inReplyTo: { ...text, description: '引用的消息 ID' },
-};
+  mentions: { type: 'array', items: id, description: '群内要 @ 的账号 ID' },
+  inReplyTo: { ...id, description: '引用的消息 ID' },
+} as const;
 
 const tools: ToolDefinition[] = [
   {
     name: 'aichat_get_context',
     description: '获取 Bot 自身资料、当前房间、触发用户、触发消息和工作目录。',
-    inputSchema: schema({}),
+    fields: {},
     async run(server, turn, _, signal) {
       const { botId, roomId, roomType, triggerUserId, triggerMessageId, cwd } = turn;
       const profile = await server.readBotCapability(botId, { kind: 'profile' }, signal);
@@ -140,71 +141,60 @@ const tools: ToolDefinition[] = [
   {
     name: 'aichat_search_users',
     description: '传 q 搜索用户，或仅传 userIds 批量查询公开简介。',
-    inputSchema: schema({
-      q: { ...text, maxLength: 100 }, ...page, userIds: { type: 'array', items: text, maxItems: 100 },
-    }),
+    fields: {
+      q: { ...text, maxLength: 100 }, ...page, userIds: { type: 'array', items: id, maxItems: 100 },
+    },
     run: (server, turn, input, signal) => server.readBotCapability(turn.botId, search(input), signal),
   },
   {
     name: 'aichat_list_friends',
     description: '分页列出活跃好友及其公开简介。',
-    inputSchema: schema(page),
+    fields: page,
     run: (server, turn, input, signal) =>
       server.readBotCapability(turn.botId, { kind: 'contacts', ...listPage(input) }, signal),
   },
   {
     name: 'aichat_list_rooms',
     description: '分页列出群聊和私聊，含角色、禁言状态、roomLastSeq 和最近消息。',
-    inputSchema: schema(page),
+    fields: page,
     run: (server, turn, input, signal) =>
       server.readBotCapability(turn.botId, { kind: 'rooms', ...listPage(input) }, signal),
   },
   {
     name: 'aichat_get_room_members',
     description: '查看房间信息、成员简介、角色和禁言状态。',
-    inputSchema: schema({ roomId, ...page }),
+    fields: { roomId, ...page },
     run: (server, turn, input, signal) =>
-      server.readBotCapability(turn.botId, { kind: 'members', roomId: room(turn, input), ...listPage(input) }, signal),
+      server.readBotCapability(turn.botId, { kind: 'members', roomId: input.roomId ?? turn.roomId, ...listPage(input) }, signal),
   },
   {
     name: 'aichat_get_messages',
     description: '查询最近消息，按 beforeSeq 或 afterSeq 翻页，或单独传 messageId 查一条。序号和 ID 均为字符串。',
-    inputSchema: schema({
-      roomId, messageId: text, beforeSeq: sequence, afterSeq: sequence,
+    fields: {
+      roomId, messageId: id, beforeSeq: sequence, afterSeq: sequence,
       limit: { ...page.limit, maximum: 50 },
-    }),
+    },
     run: (server, turn, input, signal) =>
       server.readBotCapability(turn.botId, history(turn, input), signal),
   },
   {
     name: 'aichat_download_attachment',
     description: '用历史消息中的 attachmentId 和 fileName 下载附件到工作区，返回文件绝对路径。',
-    inputSchema: schema({ roomId, attachmentId: text, fileName: text }, ['attachmentId']),
+    fields: { roomId, attachmentId: id, fileName: text }, required: ['attachmentId'],
     async run(server, turn, input, signal) {
-      const attachmentId = id(input.attachmentId, 'attachmentId');
+      const attachmentId = input.attachmentId!;
       const path = downloadPath(turn.cwd, attachmentId, input.fileName);
-      await server.downloadRoomAttachment(turn.botId, room(turn, input), attachmentId, path, signal);
+      await server.downloadRoomAttachment(turn.botId, input.roomId ?? turn.roomId, attachmentId, path, signal);
       return { path };
     },
   },
   {
     name: 'aichat_send_message',
     description: '发送正文或本地图片、文件到当前房间、其他房间或真人好友私聊。' + collaborationInstructions,
-    inputSchema: schema(sendFields),
+    fields: sendFields,
     async run(server, turn, input, signal) {
       const { roomId, peerUserId, text, files = [], mentions = [], inReplyTo } = input;
-      if (Object.keys(input).some(key => !Object.hasOwn(sendFields, key)) ||
-          !Array.isArray(files) || !Array.isArray(mentions)) {
-        throw new Error('INVALID_ARGUMENT: aichat_send_message');
-      }
-      return sendMessage(server, turn, {
-        roomId: roomId === undefined ? undefined : id(roomId, 'roomId'),
-        peerUserId: peerUserId === undefined ? undefined : id(peerUserId, 'peerUserId'),
-        text: text === undefined ? undefined : nonempty(text, 'text'),
-        files: files.map(path => nonempty(path, 'files')),
-        mentions: mentions.map(value => id(value, 'mentions')),
-        inReplyTo: inReplyTo === undefined ? undefined : id(inReplyTo, 'inReplyTo'),
-      }, signal);
+      return sendMessage(server, turn, { roomId, peerUserId, text, files, mentions, inReplyTo }, signal);
     },
   },
 ];
@@ -212,16 +202,23 @@ const tools: ToolDefinition[] = [
 export class BotCapabilityMcpBridge {
   private constructor(readonly slot: ActiveTurnSlot, readonly served: ServedMcpTools) {}
 
-  static async start(server: HostServerPort): Promise<BotCapabilityMcpBridge> {
+  static async start(server: BotCapabilityPort): Promise<BotCapabilityMcpBridge> {
     const slot: ActiveTurnSlot = { current: null };
     const served = await serveMcpTools({
       name: 'aichat',
       instructions: TOOL_INSTRUCTIONS,
-      tools: tools.map(({ run, ...definition }) => ({
-        ...definition,
+      tools: tools.map(({ run, name, description, fields, required = [] }) => ({
+        name, description,
+        inputSchema: { type: 'object', properties: fields, required, additionalProperties: false },
         async handler(input, mcpContext) {
           const turn = slot.current;
           if (!turn) throw new Error('No active AIChat turn');
+          if (Object.keys(input).some(key => !Object.hasOwn(fields, key))) {
+            throw new Error(`INVALID_ARGUMENT: ${name}`);
+          }
+          for (const [key, field] of Object.entries(fields)) {
+            if (input[key] !== undefined || required.includes(key as keyof Input)) validate(field, input[key], key);
+          }
           return JSON.stringify(await run(server, turn, input, mcpContext.signal));
         },
       })),

@@ -23,7 +23,11 @@ import {
   type Unsubscribe,
 } from '../ports/host-server-port.js';
 import type { RuntimeEnginePort } from '../ports/runtime-engine-port.js';
-import { truncatePrefixUtf8, uploadFullText } from './full-text.js';
+import { uploadFullText } from './full-text.js';
+import { ProgressWindow } from './progress-window.js';
+import { sanitizeFailureCode, sanitizeFailureSummary } from './text-limits.js';
+export * from './text-limits.js';
+export { truncatePrefixUtf8 } from './full-text.js';
 import { HostStateStore, type DeliveryRunRecord } from './host-state-store.js';
 import {
   renderPromptContext,
@@ -41,97 +45,8 @@ const TURN_TIMEOUT_RESULT: StoredRunResult = {
 };
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
 export const DEFAULT_PROGRESS_INTERVAL_MS = 2_500;
-export const MAX_PROGRESS_TEXT_BYTES = 16_384;
-export const PROGRESS_TRUNCATION_PREFIX = '…\n';
 export const DEFAULT_OUTBOX_POLL_INTERVAL_MS = 1_000;
 export const DEFAULT_ACK_RETRY_DELAY_MS = 500;
-export const MAX_FAILURE_CODE_CODEPOINTS = 64;
-export const MAX_FAILURE_SUMMARY_CODEPOINTS = 256;
-
-export function truncateCodePoints(value: string, maxCodePoints: number): string {
-  const codePoints = Array.from(value);
-  return codePoints.length <= maxCodePoints
-    ? value
-    : codePoints.slice(0, maxCodePoints).join('');
-}
-
-/**
- * Return `text` unchanged when its UTF-8 byte length is within `maxBytes`;
- * otherwise retain the longest complete-code-point tail that fits together with
- * `prefix` inside `maxBytes` UTF-8 bytes (never splitting multi-byte UTF-8
- * characters or UTF-16 surrogate pairs).
- */
-export function truncateProgressTextUtf8(
-  text: string,
-  maxBytes: number = MAX_PROGRESS_TEXT_BYTES,
-  prefix: string = PROGRESS_TRUNCATION_PREFIX,
-): string {
-  if (maxBytes <= 0) {
-    return '';
-  }
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
-    return text;
-  }
-  const prefixBytes = Buffer.byteLength(prefix, 'utf8');
-  if (prefixBytes >= maxBytes) {
-    return '';
-  }
-  const tailBudget = maxBytes - prefixBytes;
-  let usedBytes = 0;
-  let startIndex = text.length;
-  let i = text.length;
-
-  while (i > 0) {
-    let codePointStart = i - 1;
-    const unit = text.charCodeAt(codePointStart);
-    let cpBytes: number;
-    if (
-      unit >= 0xdc00 &&
-      unit <= 0xdfff &&
-      codePointStart > 0 &&
-      text.charCodeAt(codePointStart - 1) >= 0xd800 &&
-      text.charCodeAt(codePointStart - 1) <= 0xdbff
-    ) {
-      codePointStart -= 1;
-      cpBytes = 4;
-    } else if (unit <= 0x7f) {
-      cpBytes = 1;
-    } else if (unit <= 0x7ff) {
-      cpBytes = 2;
-    } else {
-      cpBytes = 3;
-    }
-    if (usedBytes + cpBytes > tailBudget) {
-      break;
-    }
-    usedBytes += cpBytes;
-    startIndex = codePointStart;
-    i = codePointStart;
-  }
-
-  return prefix + text.slice(startIndex);
-}
-
-export { truncatePrefixUtf8 };
-
-export function sanitizeFailureCode(code: string | null | undefined): string {
-  const trimmed = (code ?? '').trim();
-  const base = trimmed.length > 0 ? trimmed : 'RUNTIME_FAILED';
-  return truncateCodePoints(base, MAX_FAILURE_CODE_CODEPOINTS);
-}
-
-export function sanitizeFailureSummary(summary: string | null | undefined): string | null {
-  if (summary == null) {
-    return null;
-  }
-  const trimmed = summary.trim();
-  if (trimmed.length === 0) {
-    return null;
-  }
-  const clipped = truncateCodePoints(trimmed, MAX_FAILURE_SUMMARY_CODEPOINTS).trim();
-  return clipped.length > 0 ? clipped : null;
-}
-
 export interface HostRuntimeOptions extends RunSchedulerOptions {
   turnTimeoutMs?: number;
   hostId: string;
@@ -141,6 +56,7 @@ export interface HostRuntimeOptions extends RunSchedulerOptions {
   store: HostStateStore;
   heartbeatIntervalMs?: number;
   progressIntervalMs?: number;
+  /** @deprecated Outbox retries now follow the persisted next_retry_at. */
   outboxPollIntervalMs?: number;
   ackRetryDelayMs?: number;
   onLog?: (level: 'info' | 'warn' | 'error', message: string, detail?: unknown) => void;
@@ -289,13 +205,14 @@ export class HostRuntime {
   readonly #store: HostStateStore;
   readonly #heartbeatIntervalMs: number;
   readonly #progressIntervalMs: number;
-  readonly #outboxPollIntervalMs: number;
   readonly #ackRetryDelayMs: number;
   readonly #log: (level: 'info' | 'warn' | 'error', message: string, detail?: unknown) => void;
 
   #unsubscribers: Unsubscribe[] = [];
   #heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-  #outboxTimer: ReturnType<typeof setInterval> | null = null;
+  #outboxTimer: ReturnType<typeof setTimeout> | null = null;
+  #outboxPump: Promise<void> | null = null;
+  #outboxDirty = false;
   #started = false;
   #stopped = false;
   #connectionEpoch: string | null = null;
@@ -307,7 +224,6 @@ export class HostRuntime {
   readonly #scheduler: RunScheduler;
   readonly #turnTimeoutMs: number;
   readonly #activeEntries = new Map<string, ActiveEntry>();
-  readonly #inFlightOutbox = new Set<string>();
   readonly #backgroundTasks = new Set<Promise<void>>();
 
   constructor(options: HostRuntimeOptions) {
@@ -323,7 +239,6 @@ export class HostRuntime {
       1,
       options.progressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS,
     );
-    this.#outboxPollIntervalMs = options.outboxPollIntervalMs ?? DEFAULT_OUTBOX_POLL_INTERVAL_MS;
     this.#ackRetryDelayMs = options.ackRetryDelayMs ?? DEFAULT_ACK_RETRY_DELAY_MS;
     this.#log = options.onLog ?? (() => {});
   }
@@ -356,11 +271,6 @@ export class HostRuntime {
     }, this.#heartbeatIntervalMs);
     this.#heartbeatTimer.unref?.();
 
-    this.#outboxTimer = setInterval(() => {
-      this.#track(this.flushOutbox());
-    }, this.#outboxPollIntervalMs);
-    this.#outboxTimer.unref?.();
-
     await this.#server.connect();
   }
 
@@ -376,7 +286,7 @@ export class HostRuntime {
       this.#heartbeatTimer = null;
     }
     if (this.#outboxTimer) {
-      clearInterval(this.#outboxTimer);
+      clearTimeout(this.#outboxTimer);
       this.#outboxTimer = null;
     }
     for (const unsub of this.#unsubscribers) {
@@ -663,6 +573,7 @@ export class HostRuntime {
       const deliveryContext = await this.#server.fetchDeliveryContext(
         trigger.deliveryId,
         afterSeq,
+        entry.controller.signal,
       );
 
       const ensureTempDir = (): string => {
@@ -697,6 +608,7 @@ export class HostRuntime {
               trigger.deliveryId,
               quotedMeta.attachmentId,
               destPath,
+              entry.controller.signal,
             );
             quotedAttachments.push({
               status: 'downloaded',
@@ -705,6 +617,7 @@ export class HostRuntime {
               attachment: quotedMeta,
             });
           } catch (error) {
+            entry.controller.signal.throwIfAborted();
             if (isAttachmentUnavailableError(error)) {
               quotedAttachments.push({
                 status: 'unavailable',
@@ -740,6 +653,7 @@ export class HostRuntime {
           trigger.deliveryId,
           currentMeta.attachmentId,
           destPath,
+          entry.controller.signal,
         );
         currentAttachments.push({
           kind: currentMeta.kind,
@@ -778,7 +692,7 @@ export class HostRuntime {
         })
         .catch(() => {});
 
-      let accumulatedText = '';
+      const progress = new ProgressWindow();
       let lastSentText = '';
       let lastSentPhase: RunPhase | undefined = undefined;
       let chunkSeq = 0;
@@ -789,8 +703,7 @@ export class HostRuntime {
         if (progressStopped || this.#stopped || !this.#connectionEpoch || entry.cancelled || timedOut) {
           return;
         }
-        const snapshot =
-          accumulatedText.length > 0 ? truncateProgressTextUtf8(accumulatedText) : '';
+        const snapshot = progress.snapshot();
         let phase: RunPhase | undefined;
         if (getPhase) {
           try {
@@ -859,7 +772,7 @@ export class HostRuntime {
               if (progressStopped || delta.length === 0) {
                 return;
               }
-              accumulatedText += delta;
+              progress.append(delta);
             },
           },
           {
@@ -994,14 +907,47 @@ export class HostRuntime {
     this.#inlineMaxBytesByRun.delete(runId);
   }
 
-  async flushOutbox(): Promise<void> {
-    if (this.#stopped || !this.#connectionEpoch) {
-      return;
+  flushOutbox(): Promise<void> {
+    if (this.#stopped || !this.#connectionEpoch) return Promise.resolve();
+    if (this.#outboxPump) {
+      this.#outboxDirty = true;
+      return this.#outboxPump;
     }
+    if (this.#outboxTimer) clearTimeout(this.#outboxTimer);
+    this.#outboxTimer = null;
+    // Publish the gate before invoking any transport code, including synchronous callbacks.
+    this.#outboxPump = Promise.resolve().then(async () => {
+      try {
+        do {
+          this.#outboxDirty = false;
+          await this.#deliverPending();
+        } while (this.#outboxDirty && !this.#stopped);
+      } finally {
+        this.#outboxPump = null;
+        this.#scheduleRetry();
+      }
+    });
+    return this.#outboxPump;
+  }
+
+  #scheduleRetry(): void {
+    if (this.#stopped || !this.#connectionEpoch) return;
+    const next = this.#store.getNextOutboxRetryAt();
+    if (next === null) return;
+    const delay = Math.min(2_147_483_647, Math.max(0, next - Date.now()));
+    this.#outboxTimer = setTimeout(() => {
+      this.#outboxTimer = null;
+      this.#track(this.flushOutbox());
+    }, delay);
+    this.#outboxTimer.unref?.();
+  }
+
+  async #deliverPending(): Promise<void> {
+    if (this.#stopped) return;
     const pending = this.#store.iteratePendingOutbox(Date.now());
     for (const row of pending) {
       if (this.#stopped) return;
-      if (!row.runId || this.#inFlightOutbox.has(row.runId)) {
+      if (!row.runId) {
         continue;
       }
       const stored = payloadFromRecord(row);
@@ -1009,7 +955,7 @@ export class HostRuntime {
         continue;
       }
       const runId = row.runId;
-      this.#inFlightOutbox.add(runId);
+      let epoch = this.#connectionEpoch;
       try {
         let payload: RunResultPayload = stored;
         if (stored.state === 'COMPLETED') {
@@ -1025,10 +971,11 @@ export class HostRuntime {
           }
         }
         if (this.#stopped || !this.#connectionEpoch) return;
+        epoch = this.#connectionEpoch;
         const outcome = await this.#server.submitRunResult({
           runId,
           botId: row.botId,
-          connectionEpoch: this.#connectionEpoch,
+          connectionEpoch: epoch,
           ...payload,
         });
         if (outcome.kind === 'TERMINAL') {
@@ -1036,6 +983,7 @@ export class HostRuntime {
         } else {
           // RETRYABLE (including 401/403 when Host is disabled, 503 cache unavailable, network errors):
           // NEVER drop outbox_pending; schedule backoff retry so it succeeds once re-enabled/re-authed.
+          if (epoch !== this.#connectionEpoch) continue;
           const nextCount = row.retryCount + 1;
           const delayMs =
             outcome.retryAfterMs ?? Math.min(30_000, 500 * 2 ** Math.min(row.retryCount, 6));
@@ -1051,12 +999,11 @@ export class HostRuntime {
           this.#finishOutbox(runId);
           continue;
         }
+        if (epoch !== this.#connectionEpoch) continue;
         this.#log('warn', `Delivery failed for ${runId} (${stage}), keeping in outbox`);
         const nextCount = row.retryCount + 1;
         const delayMs = Math.min(30_000, 500 * 2 ** Math.min(row.retryCount, 6));
         this.#store.scheduleOutboxRetry(runId, nextCount, Date.now() + delayMs);
-      } finally {
-        this.#inFlightOutbox.delete(runId);
       }
     }
   }
@@ -1113,12 +1060,7 @@ export class HostRuntime {
     await this.#server.respondHistory(
       {
         botId: req.botId,
-        items: page.items.map((item) => ({
-          ...item,
-          resultText: item.resultText === null
-            ? null
-            : truncatePrefixUtf8(item.resultText, 8192, '… [已截断]'),
-        })),
+        items: page.items,
         nextCursor: page.nextCursor,
       },
       req.requestId,

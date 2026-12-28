@@ -30,7 +30,7 @@ import {
   type FrameworkAuthStatus,
   type HostCatalogFramework,
   type HostModelsResult,
-  type HostServerPort,
+  type BotCapabilityPort,
   type RunPhase,
 } from '../ports/host-server-port.js';
 import type {
@@ -42,9 +42,14 @@ import type {
 } from '../ports/runtime-engine-port.js';
 import { BotCapabilityMcpBridge, TOOL_INSTRUCTIONS } from './bot-capability-mcp-bridge.js';
 
+export const DEFAULT_SESSION_IDLE_TTL_MS = 900_000;
+export const DEFAULT_MAX_CACHED_SESSIONS = 16;
+
 export interface OarRuntimeAdapterOptions {
+  sessionIdleTtlMs?: number;
+  maxCachedSessions?: number;
   /** Omit for standalone scans and runtimes without a Host connection. */
-  server?: HostServerPort;
+  server?: BotCapabilityPort;
   /** Optional list of ESM package names or file paths exporting OAR Runtime instance(s). */
   extraRuntimes?: readonly string[];
   /** Optional base directory for resolving relative extraRuntime paths. */
@@ -56,6 +61,8 @@ export interface OarRuntimeAdapterOptions {
 }
 
 interface CachedSession {
+  inFlight: boolean;
+  lastUsedAt: number;
   contextGeneration: string;
   memberEpoch: number;
   frameworkId: string;
@@ -309,7 +316,7 @@ export function subscribeRootTextDeltas(
  * Directly integrates @botiverse/oar@0.158.0+ and optional extraRuntimes via createRuntimeRegistry.
  */
 export class OarRuntimeAdapter implements RuntimeEnginePort {
-  readonly #server?: HostServerPort;
+  readonly #server?: BotCapabilityPort;
   readonly #extraSpecifiers: readonly string[];
   readonly #baseDir: string;
   readonly #probeTimeoutMs: number;
@@ -320,11 +327,16 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
   #shellEnv: SessionOptions['env'] | undefined = undefined;
 
   readonly #installations = new Map<string, AvailableInstallation>();
+  readonly #sessionIdleTtlMs: number;
+  readonly #maxCachedSessions: number;
+  #idleTimer?: ReturnType<typeof setInterval>;
   readonly #sessions = new Map<string, CachedSession>();
   // A server starts before runtime.session() can return its cacheable handle.
   #openingBridges = new Set<BotCapabilityMcpBridge>();
 
   constructor(options: OarRuntimeAdapterOptions = {}) {
+    this.#sessionIdleTtlMs = options.sessionIdleTtlMs ?? DEFAULT_SESSION_IDLE_TTL_MS;
+    this.#maxCachedSessions = options.maxCachedSessions ?? DEFAULT_MAX_CACHED_SESSIONS;
     this.#server = options.server;
     this.#extraSpecifiers = options.extraRuntimes ?? [];
     this.#baseDir = options.baseDir ?? process.cwd();
@@ -538,6 +550,27 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
     }
 
     const opening = this.#openingBridges;
+    const cacheKey = `${cmd.botId}\0${cmd.roomKey}`;
+    try {
+      return await this.#runTurn(cmd, options, cacheKey, opening);
+    } finally {
+      const current = this.#sessions.get(cacheKey);
+      if (current?.inFlight && opening === this.#openingBridges) {
+        current.inFlight = false;
+        current.lastUsedAt = Date.now();
+        this.#sessions.delete(cacheKey);
+        this.#sessions.set(cacheKey, current);
+        await this.#trimSessions();
+      }
+    }
+  }
+
+  async #runTurn(
+    cmd: ExecuteTurnCommand,
+    options: ExecuteTurnOptions | undefined,
+    cacheKey: string,
+    opening: Set<BotCapabilityMcpBridge>,
+  ): Promise<TurnExecutionResult> {
     const registry = await this.#getRegistry();
     const runtime = registry.get(cmd.frameworkId);
     if (!runtime) {
@@ -558,9 +591,16 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
       };
     }
 
-    const cacheKey = `${cmd.botId}\0${cmd.roomKey}`;
-    const targetMemberEpoch = cmd.memberEpoch ?? 0;
+    if (opening !== this.#openingBridges) return { status: 'CANCELLED' };
+
+    // HostRuntime serializes each key. Pin before configure, even if it rejects.
     let cached = this.#sessions.get(cacheKey);
+    if (cached && this.#expired(cached, Date.now())) {
+      await this.#evictCachedSession(cacheKey, cached.session);
+      cached = undefined;
+    }
+    if (cached) cached.inFlight = true;
+    const targetMemberEpoch = cmd.memberEpoch ?? 0;
 
     // Dispose old session handle if contextGeneration, memberEpoch, frameworkId, or cwd changed.
     if (
@@ -672,6 +712,8 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
         return { status: 'CANCELLED', nativeSessionId: session.id };
       }
       cached = {
+        inFlight: true,
+        lastUsedAt: Date.now(),
         bridge,
         contextGeneration: cmd.contextGeneration,
         memberEpoch: targetMemberEpoch,
@@ -684,6 +726,11 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
         session,
       };
       this.#sessions.set(cacheKey, cached);
+      if (!this.#idleTimer && this.#sessionIdleTtlMs > 0) {
+        this.#idleTimer = setInterval(() => void this.#trimSessions(), Math.min(this.#sessionIdleTtlMs, 60_000));
+        this.#idleTimer.unref?.();
+      }
+      await this.#trimSessions();
     }
 
     if (options?.signal?.aborted) {
@@ -829,10 +876,33 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
     }
   }
 
+  #expired(entry: CachedSession, now: number): boolean {
+    return !entry.inFlight && this.#sessionIdleTtlMs > 0 && now - entry.lastUsedAt >= this.#sessionIdleTtlMs;
+  }
+
+  async #trimSessions(): Promise<void> {
+    const now = Date.now();
+    const evictions: Promise<void>[] = [];
+    // Map iteration follows last completion. Remove entries synchronously
+    // before awaiting cleanup so a concurrent turn cannot reclaim a victim.
+    for (const [key, entry] of this.#sessions) {
+      if (entry.inFlight) continue;
+      if (this.#sessions.size <= this.#maxCachedSessions && !this.#expired(entry, now)) break;
+      evictions.push(this.#evictCachedSession(key, entry.session));
+    }
+    await Promise.all(evictions);
+  }
+
+  #stopIdleTimer(): void {
+    clearInterval(this.#idleTimer);
+    this.#idleTimer = undefined;
+  }
+
   async #evictCachedSession(cacheKey: string, session: Session): Promise<void> {
     const current = this.#sessions.get(cacheKey);
     if (current?.session !== session) return;
     this.#sessions.delete(cacheKey);
+    if (!this.#sessions.size) this.#stopIdleTimer();
     await this.#disposeSession(current);
   }
 
@@ -895,6 +965,7 @@ export class OarRuntimeAdapter implements RuntimeEnginePort {
   async dispose(): Promise<void> {
     const sessions = [...this.#sessions.values()];
     this.#sessions.clear();
+    this.#stopIdleTimer();
     const opening = this.#openingBridges;
     this.#openingBridges = new Set();
     await Promise.allSettled([

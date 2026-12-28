@@ -1,4 +1,4 @@
-import { readFile, realpath, stat } from 'node:fs/promises';
+import { realpath, stat } from 'node:fs/promises';
 import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import {
   DEFAULT_ATTACHMENT_MAX_BYTES,
@@ -7,7 +7,7 @@ import {
   MAX_MESSAGE_TEXT_BYTES,
   type BotMessage,
   type BotMessageAttachment,
-  type HostServerPort,
+  type BotCapabilityPort,
 } from '../ports/host-server-port.js';
 import type { ExecuteTurnCommand } from '../ports/runtime-engine-port.js';
 import { uploadFullText } from './full-text.js';
@@ -40,7 +40,7 @@ async function validateFiles(cwd: string, files: string[]) {
     const fileName = basename(path);
     // Only declared images are sniffed by the server, which decides IMAGE vs FILE.
     const contentType = imageTypes.get(extname(fileName).toLowerCase()) ?? 'application/octet-stream';
-    checked.push({ file, fileName, contentType });
+    checked.push({ filePath: file, byteSize: info.size, fileName, contentType });
   }
   return checked;
 }
@@ -59,7 +59,7 @@ const sendErrors = new Map([
 ]);
 
 export async function sendMessage(
-  server: HostServerPort,
+  server: BotCapabilityPort,
   turn: Pick<ExecuteTurnCommand, 'runId' | 'botId' | 'cwd' | 'roomId' | 'roomType' | 'inlineMaxBytes'>,
   input: SendInput,
   signal: AbortSignal,
@@ -83,9 +83,8 @@ export async function sendMessage(
   try {
     const roomId = peerUserId ? await server.openDirectRoom(botId, peerUserId, signal) : target;
     const attachments: BotMessageAttachment[] = [];
-    for (const { file, fileName, contentType } of checked) {
-      const data = await readFile(file, { signal });
-      const attachmentId = await server.uploadRoomAttachment({ botId, roomId, fileName, contentType, data, signal });
+    for (const file of checked) {
+      const attachmentId = await server.uploadRoomAttachment({ botId, roomId, ...file, signal });
       attachments.push({ attachmentId });
     }
     let inline = text;

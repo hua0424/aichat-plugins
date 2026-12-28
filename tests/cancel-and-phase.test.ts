@@ -21,7 +21,9 @@ import { HostRuntime } from '../src/core/host-runtime.js';
 import { HostStateStore } from '../src/core/host-state-store.js';
 import {
   RUN_PHASES,
+  AttachmentDownloadError,
   type BotTrigger,
+  type HostServerPort,
   type RunCancel,
   type RunPhase,
   type TriggerScope,
@@ -1319,3 +1321,54 @@ test('#617 MF-2: HttpWsServerAdapter.sendProgress() drops empty text with invali
     await new Promise<void>((r) => httpServer.close(() => r()));
   }
 });
+
+for (const stage of ['context', 'quoted', 'current']) {
+  test(`#633 abort during ${stage} interrupts preparation and wins over attachment degradation`, { timeout: 5000 }, async t => {
+    const dir = makeTempHome('prepare');
+    const server = new InMemoryServerAdapter();
+    const runtime = new OarRuntimeAdapter({ registry: createRuntimeRegistry([]) });
+    const execute = t.mock.method(runtime, 'executeTurn');
+    const store = new HostStateStore(':memory:');
+    const host = new HostRuntime({ aichatHome: dir, hostId: server.hostId, runtime, store, server });
+    t.after(async () => {
+      await host.stop();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const trigger = makeTrigger({ deliveryId: stage, botId: 'bot' });
+    const file = {
+      ...trigger.message, kind: 'FILE' as const,
+      body: { attachmentId: 'a', fileName: 'file.txt', contentType: 'text/plain', byteSize: 3 },
+    };
+    trigger.message = file;
+    const port: HostServerPort = server;
+    const original = port.fetchDeliveryContext.bind(port);
+    let waiting: AbortSignal | undefined;
+    const block = (signal?: AbortSignal) => new Promise<never>((_, reject) => {
+      waiting = signal;
+      signal?.addEventListener('abort', () => reject(stage === 'quoted'
+        ? new AttachmentDownloadError(410, 'ATTACHMENT_EXPIRED') : signal.reason), { once: true });
+    });
+    port.fetchDeliveryContext = async (id, seq, signal) => {
+      if (stage === 'context') return block(signal);
+      const context = await original(id, seq);
+      if (stage === 'quoted') context.quotedMessage = {
+        ...file, senderType: 'HUMAN', senderDisplayName: 'User', inReplyTo: null,
+      };
+      return context;
+    };
+    const download = t.mock.method(server, 'downloadAttachment', async (_: string, __: string, ___: string, signal?: AbortSignal) => block(signal));
+    await host.start();
+    server.emitTrigger(trigger);
+    await waitForCondition(() => !!waiting);
+    server.emitRunCancel({ deliveryId: stage });
+    assert.equal(waiting?.aborted, true);
+    await host.waitForIdle();
+    assert.equal(store.getDelivery(stage)?.state, 'CANCELLED');
+    assert.equal(store.getDelivery(stage)?.outboxPending, false);
+    assert.equal(execute.mock.callCount(), 0);
+    assert.equal(download.mock.callCount(), stage === 'context' ? 0 : 1);
+    assert.equal(host.activeEntryCount, 0);
+    assert.equal(server.httpResultSubmissions.length, 0);
+  });
+}

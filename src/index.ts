@@ -5,7 +5,7 @@ export * from './core/host-state-store.js';
 export * from './core/prompt-context-renderer.js';
 export * from './core/host-runtime.js';
 export * from './core/run-scheduler.js';
-export * from './adapters/context-client.js';
+export { parseContextAttachment, parseDeliveryContextResponse } from './adapters/wire.js';
 export * from './adapters/http-ws-server-adapter.js';
 export * from './adapters/oar-runtime-adapter.js';
 export * from './cli/config.js';

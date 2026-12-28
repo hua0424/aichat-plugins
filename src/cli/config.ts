@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { DEFAULT_MAX_CACHED_SESSIONS, DEFAULT_SESSION_IDLE_TTL_MS } from '../adapters/oar-runtime-adapter.js';
 import { DEFAULT_TURN_TIMEOUT_MS } from '../core/host-runtime.js';
 import { DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_ROOM_QUEUE_DEPTH } from '../core/run-scheduler.js';
 
@@ -8,6 +9,8 @@ interface RunLimits {
   maxConcurrentRuns: number;
   maxRoomQueueDepth: number;
   turnTimeoutMs: number;
+  sessionIdleTtlMs: number;
+  maxCachedSessions: number;
 }
 
 export interface HostConfigFile extends Partial<RunLimits> {
@@ -121,6 +124,8 @@ export function loadHostConfig(env: NodeJS.ProcessEnv = process.env): HostConfig
     extraRuntimes,
     maxConcurrentRuns: limit('maxConcurrentRuns', 'AICHAT_MAX_CONCURRENT_RUNS', DEFAULT_MAX_CONCURRENT_RUNS),
     maxRoomQueueDepth: limit('maxRoomQueueDepth', 'AICHAT_MAX_ROOM_QUEUE_DEPTH', DEFAULT_MAX_ROOM_QUEUE_DEPTH),
+    maxCachedSessions: limit('maxCachedSessions', 'AICHAT_MAX_CACHED_SESSIONS', DEFAULT_MAX_CACHED_SESSIONS),
+    sessionIdleTtlMs: limit('sessionIdleTtlMs', 'AICHAT_SESSION_IDLE_TTL_MS', DEFAULT_SESSION_IDLE_TTL_MS, 0, 2_147_483_647),
     // Larger delays overflow Node timers and would abort a turn almost immediately.
     turnTimeoutMs: limit('turnTimeoutMs', 'AICHAT_TURN_TIMEOUT_MS', DEFAULT_TURN_TIMEOUT_MS, 5_000, 2_147_483_647),
   };
