@@ -18,7 +18,7 @@ Canonical architecture & wire contract live in `huaaichat/aichatoverview`:
   - Test double: `InMemoryServerAdapter` (`tests/fakes/in-memory-server-adapter.ts`).
 - **External Seam 2 — `RuntimeEnginePort`** (`src/ports/runtime-engine-port.ts`):
   - Production: `OarRuntimeAdapter` (`src/adapters/oar-runtime-adapter.ts`) wrapping `@botiverse/oar@0.158.0+` (`userShellEnvironment`, `orient({ depth: 'account' })`, `listModels` in clean empty temp `cwd`, `session.configure` / dispose+resume, native `session.abort()` / `dispose()`, and `createRuntimeRegistry([...defaultRuntimes.list(), ...loadedExtraRuntimes])`).
-  - Test double: `FakeRuntimeAdapter` (`tests/fakes/fake-runtime-adapter.ts`, backed by `@botiverse/oar/testing` `scriptedRuntime`).
+  - Tests use the production adapter with `createRuntimeRegistry` and `scriptedRuntime` in `tests/fakes/scripted-oar.ts`.
 - **Core Module 1 — `WorkspaceResolver`** (`src/core/workspace-resolver.ts`):
   - Pure deterministic Scope → `(roomKey, cwd)` mapping (`master`, `friend/<peerAccountId>`, `group/<groupId>/main`, `group/<groupId>/topic/<topicId>`) with a single `^[A-Za-z0-9_-]{1,64}$` segment whitelist.
 - **Core Module 2 — `HostStateStore`** (`src/core/host-state-store.ts`):

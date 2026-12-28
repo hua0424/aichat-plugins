@@ -6,7 +6,8 @@ import type {
   HistoryTurnItem,
   StoredRunResult,
 } from '../ports/host-server-port.js';
-import { sanitizeFailureCode, sanitizeFailureSummary } from './host-runtime.js';
+import { sanitizeFailureCode, sanitizeFailureSummary } from './text-limits.js';
+import { truncatePrefixUtf8 } from './full-text.js';
 
 export interface BotSessionRecord {
   botId: string;
@@ -185,8 +186,13 @@ CREATE TABLE IF NOT EXISTS deliveries_and_runs (
 CREATE INDEX IF NOT EXISTS idx_deliveries_bot_room_created
   ON deliveries_and_runs (bot_id, room_key, created_at DESC, delivery_id DESC);
 
-CREATE INDEX IF NOT EXISTS idx_deliveries_outbox
-  ON deliveries_and_runs (outbox_pending, next_retry_at);
+CREATE INDEX IF NOT EXISTS idx_deliveries_bot_created
+  ON deliveries_and_runs (bot_id, created_at DESC, delivery_id DESC);
+
+DROP INDEX IF EXISTS idx_deliveries_outbox;
+CREATE INDEX IF NOT EXISTS idx_deliveries_outbox_pending
+  ON deliveries_and_runs (next_retry_at, created_at)
+  WHERE outbox_pending = 1 AND run_id IS NOT NULL;
 `;
 
 function normalizeNonNegativeInt(value: number | undefined): number {
@@ -267,6 +273,148 @@ function parseOffsetCursor(cursor: string | undefined): number {
   return Number.parseInt(cursor, 10);
 }
 
+function prepareStatements(db: DatabaseSync) {
+  // SQLite counts characters. Keep one extra character so JS detects even
+  // an all-ASCII 8193-byte reply before applying the 8192-byte preview limit.
+  const turns = `SELECT delivery_id AS deliveryId, run_id AS runId, bot_id AS botId,
+      room_id AS roomId, room_key AS roomKey, context_generation AS contextGeneration,
+      message_id AS messageId, trigger_user_id AS triggerUserId, framework_id AS frameworkId,
+      model_id AS modelId, reasoning_effort AS reasoningEffort, prompt_text AS promptText,
+      state, result_state AS resultState, substr(result_text, 1, 8193) AS resultText,
+      failure_code AS failureCode, failure_summary AS failureSummary,
+      created_at AS createdAt, finished_at AS finishedAt
+    FROM deliveries_and_runs WHERE bot_id = ?`;
+  const page = 'ORDER BY created_at DESC, delivery_id DESC LIMIT ? OFFSET ?';
+  return {
+    botTurns: db.prepare(`${turns} ${page}`),
+    roomTurns: db.prepare(`${turns} AND room_key = ? ${page}`),
+    getMeta: db.prepare('SELECT value FROM host_meta WHERE key = ?'),
+    setMeta: db.prepare(
+      `INSERT INTO host_meta (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ),
+    getSession: db.prepare(
+      `SELECT bot_id, room_key, context_generation, member_epoch, framework_id, native_session_id,
+              cwd, last_model_id, last_reasoning_effort, last_absorbed_seq, updated_at
+         FROM bot_sessions
+        WHERE bot_id = ? AND room_key = ? AND context_generation = ? AND member_epoch = ?`,
+    ),
+    saveSession: db.prepare(
+      `INSERT INTO bot_sessions (
+         bot_id, room_key, context_generation, member_epoch, framework_id, native_session_id,
+         cwd, last_model_id, last_reasoning_effort, last_absorbed_seq, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+       ON CONFLICT(bot_id, room_key, context_generation, member_epoch) DO UPDATE SET
+         framework_id = excluded.framework_id,
+         native_session_id = excluded.native_session_id,
+         cwd = excluded.cwd,
+         last_model_id = excluded.last_model_id,
+         last_reasoning_effort = excluded.last_reasoning_effort,
+         updated_at = excluded.updated_at`,
+    ),
+    saveWatermark: db.prepare(
+      `INSERT INTO bot_sessions (
+         bot_id, room_key, context_generation, member_epoch, framework_id, native_session_id,
+         cwd, last_model_id, last_reasoning_effort, last_absorbed_seq, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(bot_id, room_key, context_generation, member_epoch) DO UPDATE SET
+         framework_id = excluded.framework_id,
+         native_session_id = excluded.native_session_id,
+         cwd = excluded.cwd,
+         last_model_id = excluded.last_model_id,
+         last_reasoning_effort = excluded.last_reasoning_effort,
+         last_absorbed_seq = MAX(bot_sessions.last_absorbed_seq, excluded.last_absorbed_seq),
+         updated_at = excluded.updated_at`,
+    ),
+    getDelivery: db.prepare('SELECT * FROM deliveries_and_runs WHERE delivery_id = ?'),
+    getByRun: db.prepare('SELECT * FROM deliveries_and_runs WHERE run_id = ?'),
+    insertDelivery: db.prepare(
+      `INSERT INTO deliveries_and_runs (
+         delivery_id, run_id, bot_id, room_id, room_key, context_generation,
+         message_id, trigger_user_id, framework_id, model_id, reasoning_effort,
+         prompt_text, state, outbox_pending, retry_count, created_at
+       ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RECEIVED_PENDING_RUN', 0, 0, ?)`,
+    ),
+    bindRun: db.prepare(
+      `UPDATE deliveries_and_runs
+          SET run_id = ?, state = 'QUEUED'
+        WHERE delivery_id = ? AND run_id IS NULL`,
+    ),
+    dropDelivery: db.prepare(
+      `UPDATE deliveries_and_runs
+          SET state = ?, finished_at = ?
+        WHERE delivery_id = ? AND run_id IS NULL`,
+    ),
+    markRunning: db.prepare(
+      `UPDATE deliveries_and_runs
+          SET state = 'RUNNING'
+        WHERE run_id = ? AND state = 'QUEUED'`,
+    ),
+    recordResult: db.prepare(
+      `UPDATE deliveries_and_runs
+          SET state = ?,
+              result_state = ?,
+              result_text = ?,
+              failure_code = ?,
+              failure_summary = ?,
+              outbox_pending = ?,
+              retry_count = 0,
+              next_retry_at = NULL,
+              finished_at = ?
+        WHERE run_id = ?`,
+    ),
+    markDelivered: db.prepare(
+      `UPDATE deliveries_and_runs
+          SET outbox_pending = 0, next_retry_at = NULL
+        WHERE run_id = ?`,
+    ),
+    scheduleRetry: db.prepare(
+      `UPDATE deliveries_and_runs
+          SET retry_count = ?, next_retry_at = ?
+        WHERE run_id = ? AND outbox_pending = 1`,
+    ),
+    resetRetry: db.prepare(
+      `UPDATE deliveries_and_runs
+          SET retry_count = 0, next_retry_at = NULL
+        WHERE outbox_pending = 1`,
+    ),
+    nextRetry: db.prepare(
+      `SELECT COALESCE(next_retry_at, 0) AS due
+         FROM deliveries_and_runs
+        WHERE outbox_pending = 1 AND run_id IS NOT NULL
+        ORDER BY next_retry_at, created_at LIMIT 1`,
+    ),
+    pending: db.prepare(
+      `SELECT run_id
+         FROM deliveries_and_runs
+        WHERE outbox_pending = 1
+          AND run_id IS NOT NULL
+          AND (next_retry_at IS NULL OR next_retry_at <= ?)
+        ORDER BY created_at ASC`,
+    ),
+    recover: db.prepare(
+      `UPDATE deliveries_and_runs
+          SET state = 'UNKNOWN_AFTER_RESTART',
+              result_state = 'UNKNOWN_AFTER_RESTART',
+              outbox_pending = 1,
+              retry_count = 0,
+              next_retry_at = NULL,
+              finished_at = ?
+        WHERE run_id IS NOT NULL
+          AND result_state IS NULL
+          AND state IN ('QUEUED', 'RUNNING')`,
+    ),
+    historySessions: db.prepare(
+      `SELECT bot_id, room_key, context_generation, member_epoch, framework_id, native_session_id,
+              cwd, last_model_id, last_reasoning_effort, last_absorbed_seq, updated_at
+         FROM bot_sessions
+        WHERE bot_id = ?
+        ORDER BY updated_at DESC, room_key ASC, context_generation DESC, member_epoch DESC
+        LIMIT ? OFFSET ?`,
+    ),
+  };
+}
+
 /**
  * Core Module 2: HostStateStore.
  * Built on Node 24's node:sqlite (DatabaseSync) with strictly 3 tables:
@@ -276,18 +424,21 @@ function parseOffsetCursor(cursor: string | undefined): number {
  */
 export class HostStateStore {
   readonly #db: DatabaseSync;
+  readonly #sql: ReturnType<typeof prepareStatements>;
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
     this.#db = new DatabaseSync(dbPath);
+    this.#db.exec('PRAGMA busy_timeout = 5000;');
     if (dbPath !== ':memory:') {
       this.#db.exec('PRAGMA journal_mode = WAL;');
     }
     this.#db.exec('PRAGMA synchronous = NORMAL;');
     this.#db.exec(SCHEMA_SQL);
     this.#migrateBotSessionsIfNeeded();
+    this.#sql = prepareStatements(this.#db);
   }
 
   #migrateBotSessionsIfNeeded(): void {
@@ -350,19 +501,12 @@ export class HostStateStore {
   }
 
   getMeta(key: string): string | null {
-    const row = this.#db
-      .prepare('SELECT value FROM host_meta WHERE key = ?')
-      .get(key) as { value: string } | undefined;
+    const row = this.#sql.getMeta.get(key) as { value: string } | undefined;
     return row ? String(row.value) : null;
   }
 
   setMeta(key: string, value: string): void {
-    this.#db
-      .prepare(
-        `INSERT INTO host_meta (key, value) VALUES (?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-      )
-      .run(key, String(value));
+    this.#sql.setMeta.run(key, String(value));
   }
 
   getSession(
@@ -372,14 +516,7 @@ export class HostStateStore {
     memberEpoch = 0,
   ): BotSessionRecord | null {
     const epoch = normalizeNonNegativeInt(memberEpoch);
-    const row = this.#db
-      .prepare(
-        `SELECT bot_id, room_key, context_generation, member_epoch, framework_id, native_session_id,
-                cwd, last_model_id, last_reasoning_effort, last_absorbed_seq, updated_at
-           FROM bot_sessions
-          WHERE bot_id = ? AND room_key = ? AND context_generation = ? AND member_epoch = ?`,
-      )
-      .get(botId, roomKey, String(contextGeneration), epoch) as RawSessionRow | undefined;
+    const row = this.#sql.getSession.get(botId, roomKey, String(contextGeneration), epoch) as RawSessionRow | undefined;
     return row ? mapSession(row) : null;
   }
 
@@ -388,52 +525,7 @@ export class HostStateStore {
     const memberEpoch = normalizeNonNegativeInt(record.memberEpoch);
 
     if (record.lastAbsorbedSeq === undefined) {
-      this.#db
-        .prepare(
-          `INSERT INTO bot_sessions (
-             bot_id, room_key, context_generation, member_epoch, framework_id, native_session_id,
-             cwd, last_model_id, last_reasoning_effort, last_absorbed_seq, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-           ON CONFLICT(bot_id, room_key, context_generation, member_epoch) DO UPDATE SET
-             framework_id = excluded.framework_id,
-             native_session_id = excluded.native_session_id,
-             cwd = excluded.cwd,
-             last_model_id = excluded.last_model_id,
-             last_reasoning_effort = excluded.last_reasoning_effort,
-             updated_at = excluded.updated_at`,
-        )
-        .run(
-          record.botId,
-          record.roomKey,
-          String(record.contextGeneration),
-          memberEpoch,
-          record.frameworkId,
-          record.nativeSessionId,
-          record.cwd,
-          record.lastModelId,
-          record.lastReasoningEffort,
-          updatedAt,
-        );
-      return;
-    }
-
-    const lastAbsorbedSeq = normalizeNonNegativeInt(record.lastAbsorbedSeq);
-    this.#db
-      .prepare(
-        `INSERT INTO bot_sessions (
-           bot_id, room_key, context_generation, member_epoch, framework_id, native_session_id,
-           cwd, last_model_id, last_reasoning_effort, last_absorbed_seq, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(bot_id, room_key, context_generation, member_epoch) DO UPDATE SET
-           framework_id = excluded.framework_id,
-           native_session_id = excluded.native_session_id,
-           cwd = excluded.cwd,
-           last_model_id = excluded.last_model_id,
-           last_reasoning_effort = excluded.last_reasoning_effort,
-           last_absorbed_seq = MAX(bot_sessions.last_absorbed_seq, excluded.last_absorbed_seq),
-           updated_at = excluded.updated_at`,
-      )
-      .run(
+      this.#sql.saveSession.run(
         record.botId,
         record.roomKey,
         String(record.contextGeneration),
@@ -443,22 +535,34 @@ export class HostStateStore {
         record.cwd,
         record.lastModelId,
         record.lastReasoningEffort,
-        lastAbsorbedSeq,
         updatedAt,
       );
+      return;
+    }
+
+    const lastAbsorbedSeq = normalizeNonNegativeInt(record.lastAbsorbedSeq);
+    this.#sql.saveWatermark.run(
+      record.botId,
+      record.roomKey,
+      String(record.contextGeneration),
+      memberEpoch,
+      record.frameworkId,
+      record.nativeSessionId,
+      record.cwd,
+      record.lastModelId,
+      record.lastReasoningEffort,
+      lastAbsorbedSeq,
+      updatedAt,
+    );
   }
 
   getDelivery(deliveryId: string): DeliveryRunRecord | null {
-    const row = this.#db
-      .prepare('SELECT * FROM deliveries_and_runs WHERE delivery_id = ?')
-      .get(deliveryId) as RawDeliveryRow | undefined;
+    const row = this.#sql.getDelivery.get(deliveryId) as RawDeliveryRow | undefined;
     return row ? mapDelivery(row) : null;
   }
 
   getDeliveryByRunId(runId: string): DeliveryRunRecord | null {
-    const row = this.#db
-      .prepare('SELECT * FROM deliveries_and_runs WHERE run_id = ?')
-      .get(runId) as RawDeliveryRow | undefined;
+    const row = this.#sql.getByRun.get(runId) as RawDeliveryRow | undefined;
     return row ? mapDelivery(row) : null;
   }
 
@@ -475,28 +579,20 @@ export class HostStateStore {
         this.#db.exec('COMMIT');
         return { created: false, record: existing };
       }
-      this.#db
-        .prepare(
-          `INSERT INTO deliveries_and_runs (
-             delivery_id, run_id, bot_id, room_id, room_key, context_generation,
-             message_id, trigger_user_id, framework_id, model_id, reasoning_effort,
-             prompt_text, state, outbox_pending, retry_count, created_at
-           ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RECEIVED_PENDING_RUN', 0, 0, ?)`,
-        )
-        .run(
-          input.deliveryId,
-          input.botId,
-          input.roomId,
-          input.roomKey,
-          String(input.contextGeneration),
-          input.messageId,
-          input.triggerUserId,
-          input.frameworkId,
-          input.modelId,
-          input.reasoningEffort,
-          input.promptText,
-          createdAt,
-        );
+      this.#sql.insertDelivery.run(
+        input.deliveryId,
+        input.botId,
+        input.roomId,
+        input.roomKey,
+        String(input.contextGeneration),
+        input.messageId,
+        input.triggerUserId,
+        input.frameworkId,
+        input.modelId,
+        input.reasoningEffort,
+        input.promptText,
+        createdAt,
+      );
       const created = this.getDelivery(input.deliveryId)!;
       this.#db.exec('COMMIT');
       return { created: true, record: created };
@@ -518,13 +614,7 @@ export class HostStateStore {
         this.#db.exec('COMMIT');
         return false;
       }
-      this.#db
-        .prepare(
-          `UPDATE deliveries_and_runs
-              SET run_id = ?, state = 'QUEUED'
-            WHERE delivery_id = ? AND run_id IS NULL`,
-        )
-        .run(runId, deliveryId);
+      this.#sql.bindRun.run(runId, deliveryId);
       this.#db.exec('COMMIT');
       return true;
     } catch (error) {
@@ -535,23 +625,11 @@ export class HostStateStore {
 
   markDeliveryDropped(deliveryId: string, status: 'EXPIRED' | 'NOT_FOUND'): void {
     const finishedAt = new Date().toISOString();
-    this.#db
-      .prepare(
-        `UPDATE deliveries_and_runs
-            SET state = ?, finished_at = ?
-          WHERE delivery_id = ? AND run_id IS NULL`,
-      )
-      .run(status, finishedAt, deliveryId);
+    this.#sql.dropDelivery.run(status, finishedAt, deliveryId);
   }
 
   markRunRunning(runId: string): void {
-    this.#db
-      .prepare(
-        `UPDATE deliveries_and_runs
-            SET state = 'RUNNING'
-          WHERE run_id = ? AND state = 'QUEUED'`,
-      )
-      .run(runId);
+    this.#sql.markRunning.run(runId);
   }
 
   recordTerminalResult(
@@ -568,30 +646,16 @@ export class HostStateStore {
 
     this.#db.exec('BEGIN IMMEDIATE');
     try {
-      this.#db
-        .prepare(
-          `UPDATE deliveries_and_runs
-              SET state = ?,
-                  result_state = ?,
-                  result_text = ?,
-                  failure_code = ?,
-                  failure_summary = ?,
-                  outbox_pending = ?,
-                  retry_count = 0,
-                  next_retry_at = NULL,
-                  finished_at = ?
-            WHERE run_id = ?`,
-        )
-        .run(
-          payload.state,
-          payload.state,
-          resultText,
-          failureCode,
-          failureSummary,
-          outboxPending,
-          finishedAt,
-          runId,
-        );
+      this.#sql.recordResult.run(
+        payload.state,
+        payload.state,
+        resultText,
+        failureCode,
+        failureSummary,
+        outboxPending,
+        finishedAt,
+        runId,
+      );
       this.#db.exec('COMMIT');
     } catch (error) {
       this.#db.exec('ROLLBACK');
@@ -600,52 +664,30 @@ export class HostStateStore {
   }
 
   markOutboxDelivered(runId: string): void {
-    this.#db
-      .prepare(
-        `UPDATE deliveries_and_runs
-            SET outbox_pending = 0, next_retry_at = NULL
-          WHERE run_id = ?`,
-      )
-      .run(runId);
+    this.#sql.markDelivered.run(runId);
   }
 
   scheduleOutboxRetry(runId: string, retryCount: number, nextRetryAt: number): void {
-    this.#db
-      .prepare(
-        `UPDATE deliveries_and_runs
-            SET retry_count = ?, next_retry_at = ?
-          WHERE run_id = ? AND outbox_pending = 1`,
-      )
-      .run(retryCount, nextRetryAt, runId);
+    this.#sql.scheduleRetry.run(retryCount, nextRetryAt, runId);
   }
 
   resetOutboxRetrySchedule(): void {
-    this.#db
-      .prepare(
-        `UPDATE deliveries_and_runs
-            SET retry_count = 0, next_retry_at = NULL
-          WHERE outbox_pending = 1`,
-      )
-      .run();
+    this.#sql.resetRetry.run();
   }
 
   listPendingOutbox(nowMs: number): DeliveryRunRecord[] {
     return [...this.iteratePendingOutbox(nowMs)];
   }
 
-  // Snapshot only IDs. Load each full reply just before delivery and recheck its
-  // eligibility because another flush may have finished it during an upload.
+  /** NULL retry times sort first and mean immediately due. */
+  getNextOutboxRetryAt(): number | null {
+    const row = this.#sql.nextRetry.get() as { due: number } | undefined;
+    return row?.due ?? null;
+  }
+
+  // Snapshot only IDs. Read each full reply just before sending it.
   *iteratePendingOutbox(nowMs: number): Generator<DeliveryRunRecord> {
-    const rows = this.#db
-      .prepare(
-        `SELECT run_id
-           FROM deliveries_and_runs
-          WHERE outbox_pending = 1
-            AND run_id IS NOT NULL
-            AND (next_retry_at IS NULL OR next_retry_at <= ?)
-          ORDER BY created_at ASC`,
-      )
-      .all(nowMs) as Array<{ run_id: string }>;
+    const rows = this.#sql.pending.all(nowMs) as Array<{ run_id: string }>;
     for (const { run_id } of rows) {
       const row = this.getDeliveryByRunId(run_id);
       if (row?.outboxPending && (row.nextRetryAt === null || row.nextRetryAt <= nowMs)) {
@@ -660,20 +702,7 @@ export class HostStateStore {
    */
   recoverInterruptedRuns(): number {
     const finishedAt = new Date().toISOString();
-    const res = this.#db
-      .prepare(
-        `UPDATE deliveries_and_runs
-            SET state = 'UNKNOWN_AFTER_RESTART',
-                result_state = 'UNKNOWN_AFTER_RESTART',
-                outbox_pending = 1,
-                retry_count = 0,
-                next_retry_at = NULL,
-                finished_at = ?
-          WHERE run_id IS NOT NULL
-            AND result_state IS NULL
-            AND state IN ('QUEUED', 'RUNNING')`,
-      )
-      .run(finishedAt);
+    const res = this.#sql.recover.run(finishedAt);
     return Number(res.changes);
   }
 
@@ -684,16 +713,7 @@ export class HostStateStore {
   ): HistoryPage<HistorySessionItem> {
     const pageSize = clampLimit(limit);
     const offset = parseOffsetCursor(cursor);
-    const rows = this.#db
-      .prepare(
-        `SELECT bot_id, room_key, context_generation, member_epoch, framework_id, native_session_id,
-                cwd, last_model_id, last_reasoning_effort, last_absorbed_seq, updated_at
-           FROM bot_sessions
-          WHERE bot_id = ?
-          ORDER BY updated_at DESC, room_key ASC, context_generation DESC, member_epoch DESC
-          LIMIT ? OFFSET ?`,
-      )
-      .all(botId, pageSize + 1, offset) as unknown as RawSessionRow[];
+    const rows = this.#sql.historySessions.all(botId, pageSize + 1, offset) as unknown as RawSessionRow[];
 
     const hasMore = rows.length > pageSize;
     const slice = hasMore ? rows.slice(0, pageSize) : rows;
@@ -711,53 +731,16 @@ export class HostStateStore {
   ): HistoryPage<HistoryTurnItem> {
     const pageSize = clampLimit(limit);
     const offset = parseOffsetCursor(cursor);
-    const rows = roomKey
-      ? (this.#db
-          .prepare(
-            `SELECT *
-               FROM deliveries_and_runs
-              WHERE bot_id = ? AND room_key = ?
-              ORDER BY created_at DESC, delivery_id DESC
-              LIMIT ? OFFSET ?`,
-          )
-          .all(botId, roomKey, pageSize + 1, offset) as unknown as RawDeliveryRow[])
-      : (this.#db
-          .prepare(
-            `SELECT *
-               FROM deliveries_and_runs
-              WHERE bot_id = ?
-              ORDER BY created_at DESC, delivery_id DESC
-              LIMIT ? OFFSET ?`,
-          )
-          .all(botId, pageSize + 1, offset) as unknown as RawDeliveryRow[]);
-
+    const rows = (roomKey
+      ? this.#sql.roomTurns.all(botId, roomKey, pageSize + 1, offset)
+      : this.#sql.botTurns.all(botId, pageSize + 1, offset)) as unknown as HistoryTurnItem[];
     const hasMore = rows.length > pageSize;
-    const slice = hasMore ? rows.slice(0, pageSize) : rows;
+    const items = hasMore ? rows.slice(0, pageSize) : rows;
     return {
-      items: slice.map((row) => {
-        const rec = mapDelivery(row);
-        return {
-          deliveryId: rec.deliveryId,
-          runId: rec.runId,
-          botId: rec.botId,
-          roomId: rec.roomId,
-          roomKey: rec.roomKey,
-          contextGeneration: rec.contextGeneration,
-          messageId: rec.messageId,
-          triggerUserId: rec.triggerUserId,
-          frameworkId: rec.frameworkId,
-          modelId: rec.modelId,
-          reasoningEffort: rec.reasoningEffort,
-          promptText: rec.promptText,
-          state: rec.state,
-          resultState: rec.resultState,
-          resultText: rec.resultText,
-          failureCode: rec.failureCode,
-          failureSummary: rec.failureSummary,
-          createdAt: rec.createdAt,
-          finishedAt: rec.finishedAt,
-        };
-      }),
+      items: items.map(item => ({
+        ...item,
+        resultText: item.resultText === null ? null : truncatePrefixUtf8(item.resultText, 8192, '… [已截断]'),
+      })),
       nextCursor: hasMore ? String(offset + pageSize) : null,
     };
   }

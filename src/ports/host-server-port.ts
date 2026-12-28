@@ -210,14 +210,16 @@ export interface BotMessage {
   inReplyTo?: string;
 }
 
-export interface UploadRoomAttachmentCommand {
+export type UploadRoomAttachmentCommand = {
   botId: string;
   roomId: string;
   fileName: string;
   contentType: string;
-  data: Uint8Array<ArrayBuffer>;
   signal?: AbortSignal;
-}
+} & (
+  | { data: Uint8Array<ArrayBuffer>; filePath?: never; byteSize?: never }
+  | { filePath: string; byteSize: number; data?: never }
+);
 
 export class HostHttpError extends Error {
   constructor(readonly status: number, readonly code?: string) {
@@ -466,11 +468,33 @@ export interface FatalDisconnectInfo {
   code?: string;
 }
 
+export interface BotCapabilityPort {
+  /** Preserve the server projection, including string IDs, opaque cursors and nullable fields. */
+  readBotCapability(
+    botId: string,
+    query: BotCapabilityQuery,
+    signal: AbortSignal,
+  ): Promise<Record<string, unknown>>;
+  openDirectRoom(botId: string, peerUserId: string, signal: AbortSignal): Promise<string>;
+  sendBotMessage(
+    botId: string, roomId: string, body: BotMessage, signal: AbortSignal,
+  ): Promise<{ messageId: string; seq: string; roomId: string; triggeredBots: TriggeredBot[] }>;
+  downloadRoomAttachment(
+    botId: string,
+    roomId: string,
+    attachmentId: string,
+    destPath: string,
+    signal: AbortSignal,
+  ): Promise<void>;
+  /** Presign for this bot and room, then PUT to storage and return the staged attachment ID. */
+  uploadRoomAttachment(cmd: UploadRoomAttachmentCommand): Promise<string>;
+}
+
 /**
  * External Seam 1: HostServerPort.
  * Abstracts the /api/v2/host/* HTTP endpoints and /ws/host multiplexed WebSocket channel.
  */
-export interface HostServerPort {
+export interface HostServerPort extends BotCapabilityPort {
   connect(): Promise<void>;
   disconnect(): Promise<void>;
 
@@ -503,27 +527,8 @@ export interface HostServerPort {
   submitRunResult(cmd: SubmitRunResultCommand): Promise<SubmitRunResultOutcome>;
   respondRunQuery(snapshot: RunSnapshot, requestId: string): Promise<void>;
   respondHistory(response: HistoryResponse, requestId: string): Promise<void>;
-  fetchDeliveryContext(deliveryId: string, afterSeq: number): Promise<DeliveryContextResponse>;
-  /** Preserve the server projection, including string IDs, opaque cursors and nullable fields. */
-  readBotCapability(
-    botId: string,
-    query: BotCapabilityQuery,
-    signal: AbortSignal,
-  ): Promise<Record<string, unknown>>;
-  openDirectRoom(botId: string, peerUserId: string, signal: AbortSignal): Promise<string>;
-  sendBotMessage(
-    botId: string, roomId: string, body: BotMessage, signal: AbortSignal,
-  ): Promise<{ messageId: string; seq: string; roomId: string; triggeredBots: TriggeredBot[] }>;
-  downloadRoomAttachment(
-    botId: string,
-    roomId: string,
-    attachmentId: string,
-    destPath: string,
-    signal: AbortSignal,
-  ): Promise<void>;
-  /** Presign for this bot and room, then PUT to storage and return the staged attachment ID. */
-  uploadRoomAttachment(cmd: UploadRoomAttachmentCommand): Promise<string>;
-  downloadAttachment(deliveryId: string, attachmentId: string, destPath: string): Promise<void>;
+  fetchDeliveryContext(deliveryId: string, afterSeq: number, signal?: AbortSignal): Promise<DeliveryContextResponse>;
+  downloadAttachment(deliveryId: string, attachmentId: string, destPath: string, signal?: AbortSignal): Promise<void>;
 
   onConnected(handler: (info: ConnectedInfo) => void): Unsubscribe;
   onTrigger(handler: (trigger: BotTrigger) => void): Unsubscribe;

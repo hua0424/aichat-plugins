@@ -1,3 +1,4 @@
+import { gate } from './fakes/gate.js';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -342,4 +343,85 @@ test('#628 send_message can abort both Host presign and storage PUT', { timeout:
       data: Buffer.from('x'), signal: controller.signal,
     }), { name: 'AbortError' });
   }
+});
+
+const result = { runId: 'run', botId: 'bot', connectionEpoch: 'epoch', state: 'NO_REPLY' } as const;
+const context = {
+  deliveryId: 'd', roomId: 'r', roomType: 'GROUP', botId: 'bot', botDisplayName: 'Bot',
+  triggerSenderId: 'user', triggerSenderDisplayName: 'User', triggerMessageSeq: '2',
+  effectiveAfterSeq: '1', targetMemberEpoch: '0', promptTemplate: '{{currentMessage}}', contextMessages: [],
+};
+
+test('#633 context, result and capabilities share initial login and refresh even with a late stale 401', async t => {
+  const first: ServerResponse[] = [];
+  const { adapter, read, logins } = await localHost(t, (req, res) => {
+    if (req.headers.authorization === 'Bearer token_1') {
+      first.push(res);
+      if (first.length === 3) {
+        error(first[0], 401, 'OLD');
+        error(first[1], 401, 'OLD');
+      }
+      return;
+    }
+    assert.equal(req.headers.authorization, 'Bearer token_2');
+    if (!first[2].writableEnded) error(first[2], 401, 'LATE');
+    res.end(JSON.stringify(req.url?.includes('/context?') ? context : { ok: true }));
+  });
+  const [ctx, submitted] = await Promise.all([
+    adapter.fetchDeliveryContext('d', 1), adapter.submitRunResult(result), read({ kind: 'profile' }),
+  ]);
+  assert.equal(ctx.deliveryId, 'd');
+  assert.equal(submitted.kind, 'TERMINAL');
+  await read({ kind: 'profile' });
+  assert.equal(first.length, 3);
+  assert.equal(logins(), 2);
+});
+
+for (const status of [401, 403]) {
+  test(`#633 result after a single 401 refresh keeps HTTP ${status} retryable`, async t => {
+    let attempts = 0;
+    const { adapter, logins } = await localHost(t, (_, res) => error(res, ++attempts === 1 ? 401 : status, 'AUTH'));
+    const outcome = await adapter.submitRunResult(result);
+    assert.equal(outcome.kind, 'RETRYABLE');
+    assert.equal(outcome.status, status);
+    assert.equal(attempts, 2);
+    assert.equal(logins(), 2);
+  });
+}
+
+test('#633 context cancellation interrupts only its own wait for shared login', async t => {
+  const ready = gate();
+  const hold = gate();
+  const { adapter, read, logins } = await localHost(t, (_, res) => res.end('{}'));
+  const realFetch = fetch;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/session')) {
+      ready.release();
+      await hold.pending;
+    }
+    return realFetch(url, init);
+  });
+  const controller = new AbortController();
+  const pending = adapter.fetchDeliveryContext('d', 0, controller.signal);
+  await ready.pending;
+  const other = read({ kind: 'profile' });
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  hold.release();
+  await other;
+  assert.equal(logins(), 1);
+});
+
+test('#633 context stops after the second 401, 403 does not refresh and result remains pending', async t => {
+  const statuses = [401, 401, 403, 403];
+  const { adapter, logins } = await localHost(t, (_, res) => error(res, statuses.shift()!, 'AUTH'));
+  await assert.rejects(adapter.fetchDeliveryContext('d', 0), { status: 401 });
+  assert.equal(logins(), 2);
+  await assert.rejects(adapter.fetchDeliveryContext('d', 0), { status: 403 });
+  assert.equal(logins(), 3);
+  const outcome = await adapter.submitRunResult(result);
+  assert.equal(outcome.kind, 'RETRYABLE');
+  assert.equal(outcome.status, 403);
+  assert.equal(logins(), 3);
+  assert.deepEqual(statuses, []);
 });

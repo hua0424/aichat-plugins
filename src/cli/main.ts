@@ -50,6 +50,8 @@ async function runStart(): Promise<number> {
   const runtimeAdapter = new OarRuntimeAdapter({
     server: serverAdapter,
     extraRuntimes: config.extraRuntimes,
+    sessionIdleTtlMs: config.sessionIdleTtlMs,
+    maxCachedSessions: config.maxCachedSessions,
     baseDir: config.aichatHome,
   });
   const hostRuntime = new HostRuntime({

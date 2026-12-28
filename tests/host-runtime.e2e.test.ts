@@ -20,7 +20,7 @@ import { HostRuntime } from '../src/core/host-runtime.js';
 import { HostStateStore } from '../src/core/host-state-store.js';
 import { resolveWorkspace } from '../src/core/workspace-resolver.js';
 import type { BotTrigger, TriggerScope } from '../src/ports/host-server-port.js';
-import { FakeRuntimeAdapter } from './fakes/fake-runtime-adapter.js';
+import { scriptedOar } from './fakes/scripted-oar.js';
 import { InMemoryServerAdapter } from './fakes/in-memory-server-adapter.js';
 
 const directContext = {
@@ -71,7 +71,7 @@ function makeTempHome(prefix: string): string {
 // Core Path 1: 0-Bot Host online, async tri-state catalog report, on-demand
 // model/effort listing, 3-table SQLite verification, config env override & OAR adapter.
 // ============================================================================
-test('Core Path 1: 0-Bot Host online, async tri-state catalog report and on-demand models/effort', async () => {
+test('Core Path 1: 0-Bot Host online, async tri-state catalog report and on-demand models/effort', async t => {
   const home = makeTempHome('path1');
   try {
     // Verify host.json + env override precedence
@@ -104,7 +104,8 @@ test('Core Path 1: 0-Bot Host online, async tri-state catalog report and on-dema
     ]);
 
     const server = new InMemoryServerAdapter('h_zero_bot');
-    const runtime = new FakeRuntimeAdapter();
+    const runtime = scriptedOar({ server });
+    t.after(() => runtime.dispose());
     const host = new HostRuntime({
       hostId: 'h_zero_bot',
       aichatHome: home,
@@ -188,7 +189,7 @@ test('Core Path 1: 0-Bot Host online, async tri-state catalog report and on-dema
 // Core Path 2: Single Host multi-Bot concurrency, per-(botId, roomKey)
 // serialization, and 4 Scope deterministic workspace directory mapping.
 // ============================================================================
-test('Core Path 2: Multi-Bot concurrency, same-(botId, roomKey) serialization and 4 Scope directories', async () => {
+test('Core Path 2: Multi-Bot concurrency, same-(botId, roomKey) serialization and 4 Scope directories', async t => {
   const home = makeTempHome('path2');
   try {
     const store = new HostStateStore(join(home, 'host.sqlite'));
@@ -206,7 +207,8 @@ test('Core Path 2: Multi-Bot concurrency, same-(botId, roomKey) serialization an
 
     const inFlightDifferentBots = new Set<string>();
 
-    const runtime = new FakeRuntimeAdapter({
+    const runtime = scriptedOar({
+      server,
       onTurn: async (cmd, turn) => {
         events.push(`start:${cmd.botId}:${cmd.roomKey}:${cmd.prompt}`);
         if (cmd.prompt === 'concurrent-a' || cmd.prompt === 'concurrent-b') {
@@ -224,6 +226,7 @@ test('Core Path 2: Multi-Bot concurrency, same-(botId, roomKey) serialization an
       },
     });
 
+    t.after(() => runtime.dispose());
     const host = new HostRuntime({
       hostId: 'h_multi',
       aichatHome: home,
@@ -353,12 +356,13 @@ test('Core Path 2: Multi-Bot concurrency, same-(botId, roomKey) serialization an
 // a new session while preserving workspace files & history; model/effort changes
 // reuse existing session (both configure() and dispose+resume paths).
 // ============================================================================
-test('Core Path 3: Framework switch opens new session preserving workspace files; model/effort change reuses session', async () => {
+test('Core Path 3: Framework switch opens new session preserving workspace files; model/effort change reuses session', async t => {
   const home = makeTempHome('path3');
   try {
     const store = new HostStateStore(join(home, 'host.sqlite'));
     const server = new InMemoryServerAdapter('h_cfg');
-    const runtime = new FakeRuntimeAdapter({
+    const runtime = scriptedOar({
+      server,
       onTurn: (cmd, turn) => {
         if (cmd.prompt === 'create-artifact') {
           writeFileSync(join(cmd.cwd, 'workspace-notes.md'), 'keep-me-forever');
@@ -366,6 +370,7 @@ test('Core Path 3: Framework switch opens new session preserving workspace files
         turn.say(`handled:${cmd.frameworkId}:${cmd.modelId}:${cmd.reasoningEffort}`);
       },
     });
+    t.after(() => runtime.dispose());
     const host = new HostRuntime({
       hostId: 'h_cfg',
       aichatHome: home,
@@ -414,9 +419,10 @@ test('Core Path 3: Framework switch opens new session preserving workspace files
     await host.waitForIdle();
 
     assert.equal(runtime.calls.length, 2);
-    assert.equal(runtime.calls[1].nativeSessionId, runtime.calls[0].nativeSessionId);
-    assert.equal(runtime.calls[1].reusedSession, true);
-    assert.equal(runtime.calls[1].reconfiguredInPlace, true);
+    assert.equal(runtime.opens.length, 1);
+    assert.deepEqual(runtime.configurations, [{ model: 'claude-opus-4-5', effort: 'high' }]);
+    const originalSession = store.getSession('bot_switch', 'direct:master', '1')!.nativeSessionId;
+    assert.equal(runtime.calls[1].cmd.nativeSessionId, originalSession);
 
     // Turn 3: switch framework -> opencode with incremented contextGeneration = "2" (string) -> new nativeSessionId, files preserved!
     server.emitTrigger(
@@ -434,8 +440,10 @@ test('Core Path 3: Framework switch opens new session preserving workspace files
     await host.waitForIdle();
 
     assert.equal(runtime.calls.length, 3);
-    assert.notEqual(runtime.calls[2].nativeSessionId, runtime.calls[0].nativeSessionId);
-    assert.equal(runtime.calls[2].reusedSession, false);
+    const switched = store.getSession('bot_switch', 'direct:master', '2')!.nativeSessionId;
+    assert.notEqual(switched, originalSession);
+    assert.equal(runtime.opens[1].resume, undefined);
+    assert.deepEqual(runtime.disposed, [originalSession]);
     // Workspace file MUST NOT be deleted on framework switch
     assert.equal(readFileSync(join(workspaceCwd, 'workspace-notes.md'), 'utf8'), 'keep-me-forever');
 
@@ -455,9 +463,10 @@ test('Core Path 3: Framework switch opens new session preserving workspace files
     await host.waitForIdle();
 
     assert.equal(runtime.calls.length, 4);
-    assert.equal(runtime.calls[3].nativeSessionId, runtime.calls[2].nativeSessionId);
-    assert.equal(runtime.calls[3].reusedSession, true);
-    assert.equal(runtime.calls[3].resumedWithNewOptions, true);
+    assert.equal(runtime.opens[2].resume, switched);
+    assert.equal(runtime.opens[2].effort, 'high');
+    assert.equal(store.getSession('bot_switch', 'direct:master', '2')!.nativeSessionId, switched);
+    assert.deepEqual(runtime.disposed, [originalSession, switched]);
 
     // History query reads directly from deliveries_and_runs (both generations preserved!)
     server.emitHistoryQuery({
@@ -485,17 +494,19 @@ test('Core Path 3: Framework switch opens new session preserving workspace files
 // HTTP-only terminal outbox surviving Host disabled 401/403 until re-enabled,
 // and Bot deletion preserving workspace files on disk.
 // ============================================================================
-test('Core Path 4: Handover dedup, fast-fail FAILED, HTTP outbox 401/403 retention and workspace preservation', async () => {
+test('Core Path 4: Handover dedup, fast-fail FAILED, HTTP outbox 401/403 retention and workspace preservation', async t => {
   const home = makeTempHome('path4');
   try {
     const store = new HostStateStore(join(home, 'host.sqlite'));
     const server = new InMemoryServerAdapter('h_safe');
-    const runtime = new FakeRuntimeAdapter({
+    const runtime = scriptedOar({
+      server,
       onTurn: (cmd, turn) => {
         writeFileSync(join(cmd.cwd, 'precious-output.txt'), 'do-not-delete');
         turn.say(`done:${cmd.prompt}`);
       },
     });
+    t.after(() => runtime.dispose());
     const host = new HostRuntime({
       hostId: 'h_safe',
       aichatHome: home,
@@ -609,8 +620,8 @@ test('Core Path 4: Handover dedup, fast-fail FAILED, HTTP outbox 401/403 retenti
     //    run.query returns read-only run.snapshot, and after Host re-enabled + reconnects with new epoch,
     //    outbox delivers terminal result via HTTP and clears outbox_pending = 0.
     server.scriptHttpResultOutcomes([
-      { kind: 'RETRYABLE', status: 403, retryAfterMs: 0, reason: 'Host disabled' },
-      { kind: 'RETRYABLE', status: 401, retryAfterMs: 0, reason: 'Session revoked' },
+      { kind: 'RETRYABLE', status: 403, retryAfterMs: 60_000, reason: 'Host disabled' },
+      { kind: 'RETRYABLE', status: 401, retryAfterMs: 60_000, reason: 'Session revoked' },
       { kind: 'TERMINAL', status: 200 },
     ]);
     server.emitTrigger(
@@ -628,6 +639,7 @@ test('Core Path 4: Handover dedup, fast-fail FAILED, HTTP outbox 401/403 retenti
     assert.equal(outboxRec1.outboxPending, true, '403 MUST NOT discard local outbox');
 
     // Second attempt hits 401 -> STILL retained in SQLite outbox!
+    store.resetOutboxRetrySchedule();
     await host.flushOutbox();
     assert.equal(
       store.getDelivery('del_outbox_403')?.outboxPending,
@@ -669,7 +681,7 @@ test('Core Path 4: Handover dedup, fast-fail FAILED, HTTP outbox 401/403 retenti
 // failureSummary (<= 256 Unicode code points, blank -> null) across runtime,
 // SQLite persistence, and HttpWsServerAdapter outbound HTTP body.
 // ============================================================================
-test('Fix #1: FAILED fields truncate by Unicode code points and normalize blank failureSummary to null', async () => {
+test('Fix #1: FAILED fields truncate by Unicode code points and normalize blank failureSummary to null', async t => {
   const home = makeTempHome('fix1');
   try {
     const store = new HostStateStore(join(home, 'host.sqlite'));
@@ -678,7 +690,7 @@ test('Fix #1: FAILED fields truncate by Unicode code points and normalize blank 
     const longCode = 'E_' + '🚀'.repeat(80); // 82 code points, 162 UTF-16 code units
     const longSummary = '错误:' + '🔥'.repeat(300); // 303 code points, 603 UTF-16 code units
 
-    const runtime = new FakeRuntimeAdapter();
+    const runtime = scriptedOar({ server });
     let mode: 'long' | 'blank' = 'long';
     const customRuntime = {
       scanHost: () => runtime.scanHost(),
@@ -690,6 +702,7 @@ test('Fix #1: FAILED fields truncate by Unicode code points and normalize blank 
           : { status: 'FAILED' as const, failureCode: '   ', failureSummary: '  \t\n  ' },
     };
 
+    t.after(() => runtime.dispose());
     const host = new HostRuntime({
       hostId: 'h_fix1',
       aichatHome: home,
@@ -1099,7 +1112,7 @@ async function guardedHost(t: TestContext) {
   const home = makeTempHome('guards');
   const store = new HostStateStore(join(home, 'host.sqlite'));
   const server = new InMemoryServerAdapter();
-  const runtime = new FakeRuntimeAdapter();
+  const runtime = scriptedOar({ server });
   const host = new HostRuntime({
     hostId: server.hostId, aichatHome: home, server, runtime, store,
     maxConcurrentRuns: 1, maxRoomQueueDepth: 1, turnTimeoutMs: 5_000,
@@ -1116,7 +1129,6 @@ async function guardedHost(t: TestContext) {
   };
   const watermark = () => store.getSession('bot', 'group:room:main', '1', 0)?.lastAbsorbedSeq;
   await host.start();
-  runtime.executeTurn = async () => ({ status: 'COMPLETED', text: 'warm', nativeSessionId: 'session' });
   emit('warm', '7');
   await host.waitForIdle();
   assert.equal(watermark(), 7);
@@ -1218,3 +1230,69 @@ for (const outcome of ['aborted', 'throws', 'late completion', 'run.cancel']) {
     assert.equal(watermark(), 9);
   });
 }
+
+test('#633 trigger → HTTP context → OAR MCP send → silent completion → NO_REPLY advances watermark', async t => {
+  const home = makeTempHome('silent');
+  const store = new HostStateStore(join(home, 'host.sqlite'));
+  const server = new InMemoryServerAdapter('host');
+  const requests: string[] = [];
+  const api = createServer((req, res) => {
+    requests.push(req.url!);
+    if (req.url === '/api/v2/host/session') {
+      res.end(JSON.stringify({ hostId: 'host', accessToken: 'token' }));
+      return;
+    }
+    assert.equal(req.headers.authorization, 'Bearer token');
+    res.end(JSON.stringify({
+      deliveryId: 'silent', roomId: 'rm_default', roomType: 'GROUP', botId: 'bot', botDisplayName: 'Bot',
+      triggerSenderId: 'u_owner_01', triggerSenderDisplayName: 'Owner', triggerMessageSeq: '7',
+      effectiveAfterSeq: '0', targetMemberEpoch: '0', promptTemplate: '{{currentMessage}}', contextMessages: [],
+    }));
+  });
+  await new Promise<void>(resolve => api.listen(0, '127.0.0.1', resolve));
+  const addr = api.address();
+  assert.ok(addr && typeof addr === 'object');
+  const http = new HttpWsServerAdapter({
+    serverUrl: `http://127.0.0.1:${addr.port}`, hostId: 'host', hostSecret: 'secret',
+  });
+  server.fetchDeliveryContext = http.fetchDeliveryContext.bind(http);
+  const runtime = scriptedOar({
+    server,
+    async onTurn(_, turn) {
+      const endpoint = turn.options.mcpServers![0];
+      assert.ok('url' in endpoint && 'headers' in endpoint);
+      turn.say('准备发送');
+      const args = { text: '已完成' };
+      const name = 'aichat_send_message';
+      await turn.tool(name, JSON.stringify(args), async () => {
+        const response = await fetch(endpoint.url, {
+          method: 'POST', headers: { ...endpoint.headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+        });
+        const { result } = await response.json() as { result: { content: { text: string }[]; isError?: boolean } };
+        assert.ok(!result.isError);
+        return result.content[0].text;
+      });
+      turn.say('NO_REPLY');
+    },
+  });
+  const host = new HostRuntime({ aichatHome: home, server, runtime, store, hostId: 'host' });
+  t.after(async () => {
+    await host.stop();
+    await http.disconnect();
+    api.closeAllConnections();
+    api.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  await host.start();
+  const trigger = makeTrigger({ botId: 'bot', deliveryId: 'silent', scope: { kind: 'group', groupId: 'group' } });
+  trigger.message.seq = '7';
+  server.emitTrigger(trigger);
+  await host.waitForIdle();
+  assert.deepEqual(requests, ['/api/v2/host/session', '/api/v2/host/deliveries/silent/context?afterSeq=0']);
+  assert.deepEqual(server.botMessages.map(msg => msg.body.text), ['已完成']);
+  assert.deepEqual(server.httpResultSubmissions.map(row => row.state), ['NO_REPLY']);
+  assert.equal(store.getDelivery('silent')?.resultText, null);
+  assert.equal(store.getSession('bot', 'group:group:main', '1')?.lastAbsorbedSeq, 7);
+});

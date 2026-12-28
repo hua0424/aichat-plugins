@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { parseDeliveryContextResponse } from '../src/adapters/context-client.js';
+import { parseDeliveryContextResponse } from '../src/adapters/wire.js';
 import { HttpWsServerAdapter } from '../src/adapters/http-ws-server-adapter.js';
 import { HostRuntime, truncatePrefixUtf8 } from '../src/core/host-runtime.js';
 import { HostStateStore } from '../src/core/host-state-store.js';
@@ -12,7 +14,7 @@ import type {
   HistoryTurnItem,
   UploadRoomAttachmentCommand,
 } from '../src/ports/host-server-port.js';
-import { FakeRuntimeAdapter } from './fakes/fake-runtime-adapter.js';
+import { scriptedOar } from './fakes/scripted-oar.js';
 import { InMemoryServerAdapter } from './fakes/in-memory-server-adapter.js';
 
 function makeHome(t: TestContext): string {
@@ -26,7 +28,8 @@ async function startHost(t: TestContext, sessionLimit = 65_536, home = makeHome(
   const store = new HostStateStore(join(home, 'host.sqlite'));
   const logs: unknown[][] = [];
   const replies = new Map<string, string>();
-  const runtime = new FakeRuntimeAdapter({
+  const runtime = scriptedOar({
+    server,
     onTurn: (cmd, turn) => turn.say(replies.get(cmd.runId)!),
   });
   const host = new HostRuntime({
@@ -255,7 +258,7 @@ test('#625 out-of-range session threshold falls back to 65536', async (t) => {
   await reply('run_default', 'x'.repeat(65_536));
   await reply('run_over_default', 'x'.repeat(65_537));
   assert.equal(server.attachmentUploads.length, 1);
-  assert.equal(server.attachmentUploads[0].data.byteLength, 65_537);
+  assert.equal(server.attachmentUploads[0].data?.byteLength, 65_537);
 });
 
 test('#625 UTF-8 prefix preserves code points and counts the entire suffix', () => {
@@ -277,6 +280,9 @@ async function localUploadServer(t: TestContext) {
     method?: string;
     authorization?: string;
     contentType?: string;
+    length?: string;
+    transfer?: string;
+    cookie?: string;
     signedHeader?: string | string[];
     data: Buffer;
   }> = [];
@@ -292,6 +298,9 @@ async function localUploadServer(t: TestContext) {
       method: req.method,
       authorization: req.headers.authorization,
       contentType: req.headers['content-type'],
+      length: req.headers['content-length'],
+      transfer: req.headers['transfer-encoding'],
+      cookie: req.headers.cookie,
       signedHeader: req.headers['x-signed'],
       data: Buffer.concat(chunks),
     });
@@ -306,6 +315,7 @@ async function localUploadServer(t: TestContext) {
           'Content-Type': JSON.parse(Buffer.concat(chunks).toString()).contentType,
           'X-Signed': 'required',
           aUtHoRiZaTiOn: 'Bearer forbidden',
+          Cookie: 'forbidden',
         },
         uploadBy: '2099-01-01T00:00:00Z',
       }));
@@ -453,4 +463,38 @@ test('#628 NO_REPLY and empty completed turns advance the watermark without a re
   assert.deepEqual(server.contextRequests.map(r => r.afterSeq), [0, 1, 2, 3]);
   await reply('ordinary', ' NO_REPLY is a marker. ');
   assert.equal(server.httpResultSubmissions[4].state, 'COMPLETED');
+});
+
+test('#633 presign opens no files on failure, then streams a fixed-length credential-free PUT', async t => {
+  const { adapter, requests, presignStatuses } = await localUploadServer(t);
+  const filePath = join(makeHome(t), 'stream.bin');
+  const bytes = Buffer.alloc(512 * 1024 + 1, 0xab);
+  fs.writeFileSync(filePath, bytes);
+  const cmd = {
+    botId: 'bot', roomId: 'room', filePath, byteSize: bytes.length,
+    fileName: 'stream.bin', contentType: 'application/octet-stream',
+  };
+  const open = t.mock.method(fs, 'createReadStream');
+  syncBuiltinESMExports();
+  t.after(() => { open.mock.restore(); syncBuiltinESMExports(); });
+  const sent = t.mock.method(globalThis, 'fetch');
+  presignStatuses.push(401, 401, 403, 401, 201);
+  for (const status of [401, 403]) {
+    await assert.rejects(adapter.uploadRoomAttachment(cmd), { stage: 'presign', status });
+    assert.equal(open.mock.callCount(), 0);
+  }
+  await adapter.uploadRoomAttachment(cmd);
+  assert.equal(open.mock.callCount(), 1);
+  assert.equal(open.mock.calls[0].arguments[0], filePath);
+  const put = sent.mock.calls.at(-1)!.arguments[1] as RequestInit & { duplex?: string };
+  assert.ok(put.body instanceof ReadableStream);
+  assert.equal(put.duplex, 'half');
+  assert.equal(put.credentials, 'omit');
+  assert.equal(new Headers(put.headers).get('Content-Length'), String(bytes.length));
+  const wire = requests.at(-1)!;
+  assert.equal(wire.method, 'PUT');
+  assert.equal(wire.length, String(bytes.length));
+  assert.deepEqual([wire.transfer, wire.cookie, wire.authorization], [undefined, undefined, undefined]);
+  assert.deepEqual(wire.data, bytes);
+  assert.equal(JSON.parse(requests.at(-2)!.data.toString()).byteSize, bytes.length);
 });

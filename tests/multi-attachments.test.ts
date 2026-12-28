@@ -15,7 +15,7 @@ import { scriptedRuntime } from '@botiverse/oar/testing';
 import {
   parseContextAttachment,
   parseDeliveryContextResponse,
-} from '../src/adapters/context-client.js';
+} from '../src/index.js';
 import {
   DEFAULT_ATTACHMENT_DOWNLOAD_TIMEOUT_MS,
   DEFAULT_ATTACHMENT_MAX_BYTES,
@@ -33,7 +33,7 @@ import {
   type DeliveryContextResponse,
   type TriggerScope,
 } from '../src/ports/host-server-port.js';
-import { FakeRuntimeAdapter } from './fakes/fake-runtime-adapter.js';
+import { scriptedOar } from './fakes/scripted-oar.js';
 import { InMemoryServerAdapter } from './fakes/in-memory-server-adapter.js';
 
 const GROUP_TEMPLATE =
@@ -1209,12 +1209,12 @@ test('#624 Test 4: Per-attachment 60s timeout and 50 MiB byte guardrails enforce
 // and cleans temp files; quoted multi-attachment 410/404 degrades per-item
 // while healthy quoted + trigger attachments complete normally.
 // ============================================================================
-test('#624 Test 5: Failure routing fails run on any trigger attachment error and degrades per-item 410/404 in multi-attachment quoted messages', async () => {
+test('#624 Test 5: Failure routing fails run on any trigger attachment error and degrades per-item 410/404 in multi-attachment quoted messages', async t => {
   const home = makeTempHome('routing');
   try {
     const store = new HostStateStore(join(home, 'host.sqlite'));
     const server = new InMemoryServerAdapter('h_624_route');
-    const runtime = new FakeRuntimeAdapter();
+    const runtime = scriptedOar({ server });
 
     const observedDownloadPaths: string[] = [];
     const origDownload = server.downloadAttachment.bind(server);
@@ -1223,6 +1223,7 @@ test('#624 Test 5: Failure routing fails run on any trigger attachment error and
       return origDownload(deliveryId, attachmentId, destPath);
     };
 
+    t.after(() => runtime.dispose());
     const host = new HostRuntime({
       hostId: 'h_624_route',
       aichatHome: home,
@@ -1545,5 +1546,33 @@ test('#624 Test 5: Failure routing fails run on any trigger attachment error and
     store.close();
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('#633 context and trigger share positive byte sizes and MIXED body normalization', () => {
+  const message = {
+    messageId: 'm', seq: '1', senderId: 'u', senderType: 'HUMAN', committedAt: 'now', kind: 'MIXED',
+  };
+  const trigger = {
+    deliveryId: 'd', botId: 'b', ownerAccountId: 'u', roomId: 'r', scope: { kind: 'group', groupId: 'r' },
+    contextGeneration: '1', connectionEpoch: 'ep', handoverDeadline: 'later', triggerUserId: 'u',
+  };
+  const context = {
+    ...trigger, roomType: 'GROUP', botDisplayName: 'Bot', triggerSenderId: 'u', triggerSenderDisplayName: 'User',
+    triggerMessageSeq: '1', effectiveAfterSeq: '0', targetMemberEpoch: '1', promptTemplate: '{{currentMessage}}',
+  };
+  for (const byteSize of [-1, 0, 0.5, 1]) {
+    const file = { kind: 'FILE', attachmentId: 'a', contentType: 'text/plain', byteSize, sha256: 'old' };
+    const msg = { ...message, body: { text: '  ', attachments: [file] } };
+    const parsed = parseTrigger({ ...trigger, message: msg });
+    const parse = () => parseDeliveryContextResponse({ ...context, contextMessages: [msg] });
+    if (byteSize === 1) {
+      assert.deepEqual(parsed?.message.body, parse().contextMessages[0].body);
+      assert.deepEqual(parsed?.message.body, { attachments: [{ kind: 'FILE', attachmentId: 'a', contentType: 'text/plain', byteSize }] });
+    } else {
+      assert.equal(parsed, null);
+      assert.throws(parse, /attachment fields/);
+      assert.throws(() => parseContextAttachment(file), /attachment fields/);
+    }
   }
 });

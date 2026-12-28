@@ -2,7 +2,7 @@ import { lstatSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { TriggerScope } from '../ports/host-server-port.js';
 
-const SAFE_SEGMENT_RE = /^[A-Za-z0-9_-]{1,64}$/;
+export const WORKSPACE_SEGMENT_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 export interface ResolvedWorkspace {
   roomKey: string;
@@ -10,7 +10,7 @@ export interface ResolvedWorkspace {
 }
 
 export function assertWorkspaceSegment(value: string, label: string): string {
-  if (!SAFE_SEGMENT_RE.test(value)) {
+  if (!WORKSPACE_SEGMENT_RE.test(value)) {
     throw new Error(`Invalid workspace segment for ${label}`);
   }
   return value;

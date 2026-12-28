@@ -1,4 +1,4 @@
-import type { HostServerPort } from '../ports/host-server-port.js';
+import type { BotCapabilityPort } from '../ports/host-server-port.js';
 
 /** Keep a complete UTF-8 prefix, counting the suffix only when truncation is needed. */
 export function truncatePrefixUtf8(text: string, maxBytes: number, suffix: string): string {
@@ -21,7 +21,7 @@ export function truncatePrefixUtf8(text: string, maxBytes: number, suffix: strin
 export async function uploadFullText({
   server, botId, roomId, fileName, text, inlineMaxBytes, signal,
 }: {
-  server: HostServerPort;
+  server: BotCapabilityPort;
   botId: string;
   roomId: string;
   fileName: string;

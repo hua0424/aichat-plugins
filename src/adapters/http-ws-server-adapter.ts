@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { constants, createWriteStream, openSync, rmSync } from 'node:fs';
+import { constants, createReadStream, createWriteStream, openSync, rmSync } from 'node:fs';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -8,14 +8,13 @@ import {
   sanitizeFailureCode,
   sanitizeFailureSummary,
   truncateProgressTextUtf8,
-} from '../core/host-runtime.js';
+} from '../core/text-limits.js';
 import {
   AttachmentDownloadError,
   AttachmentUploadError,
   DEFAULT_ATTACHMENT_MAX_BYTES,
   DEFAULT_REPLY_INLINE_MAX_BYTES,
   HostHttpError,
-  MAX_MESSAGE_ATTACHMENTS,
   RUN_PHASE_WHITELIST,
   TRIGGERED_BOT_STATES,
   parseReplyInlineMaxBytes,
@@ -31,7 +30,6 @@ import {
   type HostCatalogReport,
   type HostModelsResult,
   type HostServerPort,
-  type MixedAttachment,
   type ModelsRequest,
   type RunCancel,
   type RunHeartbeat,
@@ -39,17 +37,15 @@ import {
   type RunQueryRequest,
   type RunSnapshot,
   type ScanRequest,
-  type SenderType,
   type SubmitRunResultCommand,
   type SubmitRunResultOutcome,
-  type TriggerAttachment,
   type TriggerScope,
   type TriggeredBot,
   type Unsubscribe,
   type UploadRoomAttachmentCommand,
 } from '../ports/host-server-port.js';
 import { assertSafeDownloadPath } from '../core/workspace-resolver.js';
-import { ContextClient } from './context-client.js';
+import { asNonEmptyString, parseContextAttachment, parseDeliveryContextResponse, parseMixedBody, parseSenderType } from './wire.js';
 
 export const DEFAULT_ATTACHMENT_DOWNLOAD_TIMEOUT_MS = 60_000;
 export { DEFAULT_ATTACHMENT_MAX_BYTES };
@@ -94,10 +90,6 @@ function encodeFrame(type: string, payload: object, requestId?: string): string 
   return JSON.stringify(envelope);
 }
 
-function asNonEmptyString(value: unknown): string | null {
-  return typeof value === 'string' && value.length > 0 ? value : null;
-}
-
 function asStringIdOrVersion(value: unknown): string | null {
   if (typeof value === 'string' && value.length > 0) return value;
   if (typeof value === 'number' && Number.isSafeInteger(value)) return String(value);
@@ -132,54 +124,6 @@ function parseNonNegativeInt(value: unknown, defaultValue: number): number | nul
     if (Number.isSafeInteger(parsed) && parsed >= 0) return parsed;
   }
   return null;
-}
-
-function parseSenderType(value: unknown): SenderType | undefined {
-  return value === 'HUMAN' || value === 'BOT' ? value : undefined;
-}
-
-function parseTriggerAttachment(raw: unknown): TriggerAttachment | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
-  const attachmentId = asNonEmptyString(obj.attachmentId);
-  const contentType = asNonEmptyString(obj.contentType);
-  const byteSize =
-    typeof obj.byteSize === 'number' && Number.isFinite(obj.byteSize) && obj.byteSize >= 1
-      ? obj.byteSize
-      : -1;
-  if (!attachmentId || !contentType || byteSize < 1) {
-    return null;
-  }
-  if (obj.fileName !== undefined && obj.fileName !== null && typeof obj.fileName !== 'string') {
-    return null;
-  }
-  if (obj.expiresAt !== undefined && obj.expiresAt !== null && typeof obj.expiresAt !== 'string') {
-    return null;
-  }
-  // Legacy sha256 fields (if present) are silently ignored per #624.
-  return {
-    attachmentId,
-    ...(typeof obj.fileName === 'string' ? { fileName: obj.fileName } : {}),
-    contentType,
-    byteSize,
-    ...(typeof obj.expiresAt === 'string' && obj.expiresAt.length > 0
-      ? { expiresAt: obj.expiresAt }
-      : {}),
-  };
-}
-
-function parseTriggerMixedAttachment(raw: unknown): MixedAttachment | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
-  if (obj.kind !== 'IMAGE' && obj.kind !== 'FILE') {
-    return null;
-  }
-  const att = parseTriggerAttachment(obj);
-  if (!att) return null;
-  return {
-    kind: obj.kind,
-    ...att,
-  };
 }
 
 export function parseTrigger(payload: Record<string, unknown>): BotTrigger | null {
@@ -232,7 +176,7 @@ export function parseTrigger(payload: Record<string, unknown>): BotTrigger | nul
     typeof rawMsg.inReplyTo === 'string' && rawMsg.inReplyTo.length > 0
       ? rawMsg.inReplyTo
       : null;
-  const senderType = parseSenderType(rawMsg.senderType);
+  const senderType = parseSenderType(rawMsg.senderType) ?? undefined;
 
   const baseMsg = {
     messageId,
@@ -251,42 +195,17 @@ export function parseTrigger(payload: Record<string, unknown>): BotTrigger | nul
     if (typeof body.text !== 'string') return null;
     message = { ...baseMsg, kind: 'TEXT', body: { text: body.text } };
   } else if (kind === 'IMAGE' || kind === 'FILE') {
-    const att = parseTriggerAttachment(body);
-    if (!att) return null;
-    message = {
-      ...baseMsg,
-      kind,
-      body: att,
-    };
-  } else if (kind === 'MIXED') {
-    let text: string | undefined;
-    if (body.text !== undefined && body.text !== null) {
-      if (typeof body.text !== 'string') return null;
-      if (body.text.trim().length > 0) {
-        text = body.text;
-      }
-    }
-    if (
-      !Array.isArray(body.attachments) ||
-      body.attachments.length < 1 ||
-      body.attachments.length > MAX_MESSAGE_ATTACHMENTS
-    ) {
+    try {
+      message = { ...baseMsg, kind, body: parseContextAttachment(body) };
+    } catch {
       return null;
     }
-    const attachments: MixedAttachment[] = [];
-    for (const rawAtt of body.attachments) {
-      const parsedAtt = parseTriggerMixedAttachment(rawAtt);
-      if (!parsedAtt) return null;
-      attachments.push(parsedAtt);
+  } else if (kind === 'MIXED') {
+    try {
+      message = { ...baseMsg, kind, body: parseMixedBody(body) };
+    } catch {
+      return null;
     }
-    message = {
-      ...baseMsg,
-      kind: 'MIXED',
-      body: {
-        ...(text !== undefined ? { text } : {}),
-        attachments,
-      },
-    };
   } else {
     return null;
   }
@@ -333,7 +252,6 @@ export class HttpWsServerAdapter implements HostServerPort {
   readonly #attachmentDownloadTimeoutMs: number;
   readonly #attachmentMaxBytes: number;
   readonly #log: (level: 'info' | 'warn' | 'error', message: string, detail?: unknown) => void;
-  readonly #contextClient: ContextClient;
 
   #accessToken: string | null = null;
   #loginInFlight: Promise<string> | null = null;
@@ -370,25 +288,6 @@ export class HttpWsServerAdapter implements HostServerPort {
     this.#attachmentMaxBytes =
       options.attachmentMaxBytes ?? DEFAULT_ATTACHMENT_MAX_BYTES;
     this.#log = options.onLog ?? (() => {});
-    this.#contextClient = new ContextClient({
-      serverUrl: this.#serverUrl,
-      getAccessToken: () => this.#ensureAccessToken(),
-      getSignal: () => this.#shutdownController.signal,
-      httpTimeoutMs: this.#httpTimeoutMs,
-      onUnauthorized: () => {
-        this.#accessToken = null;
-      },
-    });
-  }
-
-  async #ensureAccessToken(): Promise<string> {
-    if (!this.#accessToken) {
-      await this.#loginHostSession();
-    }
-    if (!this.#accessToken) {
-      throw new Error('Host session access token unavailable');
-    }
-    return this.#accessToken;
   }
 
   async connect(): Promise<void> {
@@ -397,12 +296,11 @@ export class HttpWsServerAdapter implements HostServerPort {
     }
     this.#disconnected = false;
     this.#fatalStopped = false;
-    this.#shutdownController = new AbortController();
+    if (this.#shutdownController.signal.aborted) this.#shutdownController = new AbortController();
 
     // Perform initial login synchronously so misconfigured credentials fail fast at startup.
-    await this.#loginHostSession();
-
-    this.#loopPromise = this.#connectionLoop();
+    await this.#refreshAccessToken(null);
+    if (!this.#disconnected) this.#loopPromise ??= this.#connectionLoop();
   }
 
   async disconnect(): Promise<void> {
@@ -425,7 +323,7 @@ export class HttpWsServerAdapter implements HostServerPort {
     }
   }
 
-  async #loginHostSession(): Promise<void> {
+  async #loginHostSession(): Promise<string> {
     const response = await fetch(`${this.#serverUrl}/api/v2/host/session`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -433,10 +331,7 @@ export class HttpWsServerAdapter implements HostServerPort {
         hostId: this.#hostId,
         hostSecret: this.#hostSecret,
       }),
-      signal: AbortSignal.any([
-        this.#shutdownController.signal,
-        AbortSignal.timeout(this.#httpTimeoutMs),
-      ]),
+      signal: this.#httpSignal(),
     });
 
     if (!response.ok) {
@@ -456,35 +351,16 @@ export class HttpWsServerAdapter implements HostServerPort {
       throw new Error('Invalid /api/v2/host/session response payload');
     }
 
-    this.#accessToken = accessToken;
     this.#replyInlineMaxBytes =
       parseReplyInlineMaxBytes(data.capabilities?.replyInlineMaxBytes) ?? DEFAULT_REPLY_INLINE_MAX_BYTES;
+    this.#accessToken = accessToken;
+    return accessToken;
   }
 
   async #fetchWsTicket(): Promise<string> {
-    if (!this.#accessToken) {
-      await this.#loginHostSession();
-    }
-    const doFetch = () =>
-      fetch(`${this.#serverUrl}/api/v2/realtime/tickets`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.#accessToken}`,
-        },
-        body: JSON.stringify({ channel: 'host' }),
-        signal: AbortSignal.any([
-          this.#shutdownController.signal,
-          AbortSignal.timeout(this.#httpTimeoutMs),
-        ]),
-      });
-
-    let response = await doFetch();
-    if (response.status === 401) {
-      this.#accessToken = null;
-      await this.#loginHostSession();
-      response = await doFetch();
-    }
+    const response = await this.#hostRequest(
+      `${this.#serverUrl}/api/v2/realtime/tickets`, this.#httpSignal(), { channel: 'host' },
+    );
     if (!response.ok) {
       const text = await response.text().catch(() => '');
       throw new Error(`Failed to obtain WS ticket (HTTP ${response.status}): ${text}`);
@@ -917,32 +793,11 @@ export class HttpWsServerAdapter implements HostServerPort {
             failureSummary: sanitizeFailureSummary(rawBody.failureSummary),
           }
         : rawBody;
-    if (!this.#accessToken) {
-      try {
-        await this.#loginHostSession();
-      } catch (error) {
-        return {
-          kind: 'RETRYABLE',
-          reason: error instanceof Error ? error.message : String(error),
-        };
-      }
-    }
 
     try {
-      const response = await fetch(
+      const response = await this.#hostRequest(
         `${this.#serverUrl}/api/v2/host/runs/${encodeURIComponent(runId)}/result`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${this.#accessToken}`,
-          },
-          body: JSON.stringify(body),
-          signal: AbortSignal.any([
-            this.#shutdownController.signal,
-            AbortSignal.timeout(this.#httpTimeoutMs),
-          ]),
-        },
+        this.#httpSignal(), body,
       );
 
       if (response.status === 200) {
@@ -959,7 +814,6 @@ export class HttpWsServerAdapter implements HostServerPort {
       // preserves the terminal result until Host is re-enabled and re-authenticated.
       if (response.status === 401 || response.status === 403) {
         await response.body?.cancel();
-        this.#accessToken = null;
         return {
           kind: 'RETRYABLE',
           status: response.status,
@@ -1004,21 +858,39 @@ export class HttpWsServerAdapter implements HostServerPort {
   async fetchDeliveryContext(
     deliveryId: string,
     afterSeq: number,
+    signal?: AbortSignal,
   ): Promise<DeliveryContextResponse> {
-    return this.#contextClient.fetchDeliveryContext(deliveryId, afterSeq);
+    const seq = Number.isSafeInteger(afterSeq) && afterSeq >= 0 ? afterSeq : 0;
+    const url = `${this.#serverUrl}/api/v2/host/deliveries/${encodeURIComponent(deliveryId)}/context?afterSeq=${seq}`;
+    return parseDeliveryContextResponse(await this.#hostFetchJson(url, { signal }));
   }
 
-  // Only capability JSON and attachment downloads share this login. A late 401
-  // for an older token must not invalidate a refresh that already completed.
-  async #refreshAccessToken(failedToken: string | null): Promise<string> {
+  #httpSignal(signal?: AbortSignal): AbortSignal {
+    return AbortSignal.any([
+      this.#shutdownController.signal,
+      AbortSignal.timeout(this.#httpTimeoutMs),
+      ...(signal ? [signal] : []),
+    ]);
+  }
+
+  // A late 401 must not invalidate the token another request just obtained.
+  async #refreshAccessToken(failedToken: string | null, signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
     if (this.#accessToken && this.#accessToken !== failedToken) return this.#accessToken;
     if (!this.#loginInFlight) {
       this.#accessToken = null;
-      this.#loginInFlight = this.#ensureAccessToken().finally(() => {
+      this.#loginInFlight = this.#loginHostSession().finally(() => {
         this.#loginInFlight = null;
       });
     }
-    return this.#loginInFlight;
+    // Cancelling a waiter must not cancel login for the other Host requests.
+    if (!signal) return this.#loginInFlight;
+    const login = this.#loginInFlight;
+    return new Promise((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+      void login.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+    });
   }
 
   async #hostRequest(url: string, signal: AbortSignal, body?: object): Promise<Response> {
@@ -1033,12 +905,12 @@ export class HttpWsServerAdapter implements HostServerPort {
       signal,
     });
     signal.throwIfAborted();
-    const token = this.#accessToken ?? await this.#refreshAccessToken(null);
+    const token = this.#accessToken ?? await this.#refreshAccessToken(null, signal);
     const response = await send(token);
     if (response.status !== 401) return response;
     await response.body?.cancel().catch(() => {});
     signal.throwIfAborted();
-    const refreshed = await this.#refreshAccessToken(token);
+    const refreshed = await this.#refreshAccessToken(token, signal);
     const retry = await send(refreshed);
     if (retry.status === 401 && this.#accessToken === refreshed) this.#accessToken = null;
     return retry;
@@ -1048,11 +920,7 @@ export class HttpWsServerAdapter implements HostServerPort {
     url: string,
     options: { signal?: AbortSignal; body?: object; presign?: boolean },
   ): Promise<Record<string, unknown>> {
-    const response = await this.#hostRequest(url, AbortSignal.any([
-      this.#shutdownController.signal,
-      AbortSignal.timeout(this.#httpTimeoutMs),
-      ...(options.signal ? [options.signal] : []),
-    ]), options.body);
+    const response = await this.#hostRequest(url, this.#httpSignal(options.signal), options.body);
     if (!response.ok) {
       const code = await hostErrorCode(response);
       if (options.presign) throw new AttachmentUploadError('presign', response.status, code);
@@ -1131,13 +999,14 @@ export class HttpWsServerAdapter implements HostServerPort {
   }
 
   async uploadRoomAttachment(cmd: UploadRoomAttachmentCommand): Promise<string> {
-    const { botId, roomId, fileName, contentType, data } = cmd;
+    const { botId, roomId, fileName, contentType } = cmd;
+    const byteSize = cmd.data ? cmd.data.byteLength : cmd.byteSize;
     const url =
       `${this.#serverUrl}/api/v2/host/bots/${encodeURIComponent(botId)}` +
       `/rooms/${encodeURIComponent(roomId)}/attachments/presign`;
     // The shared room presign DTO has no method field. Storage always uses PUT.
     const ticket = await this.#hostFetchJson(url, {
-      body: { fileName, contentType, byteSize: data.byteLength },
+      body: { fileName, contentType, byteSize },
       presign: true,
       signal: cmd.signal,
     }) as { attachmentId?: string; uploadUrl?: string; uploadHeaders?: Record<string, string> };
@@ -1153,21 +1022,30 @@ export class HttpWsServerAdapter implements HostServerPort {
     headers.delete('Authorization');
     headers.delete('Cookie');
     if (!headers.has('Content-Type')) headers.set('Content-Type', contentType);
-    const put = await fetch(uploadUrl, {
-      method: 'PUT',
-      headers,
-      body: data,
-      credentials: 'omit',
-      redirect: 'manual',
-      signal: AbortSignal.any([
-        this.#shutdownController.signal,
-        AbortSignal.timeout(60_000),
-        ...(cmd.signal ? [cmd.signal] : []),
-      ]),
-    });
-    await put.body?.cancel().catch(() => {});
-    if (!put.ok) {
-      throw new AttachmentUploadError('PUT', put.status);
+    headers.set('Content-Length', String(byteSize));
+    const signal = AbortSignal.any([
+      this.#shutdownController.signal,
+      AbortSignal.timeout(60_000),
+      ...(cmd.signal ? [cmd.signal] : []),
+    ]);
+    signal.throwIfAborted();
+    // Open only after presign (including any Host credential retry) succeeds.
+    const stream = cmd.data ? undefined : createReadStream(cmd.filePath);
+    try {
+      const init: RequestInit & { duplex: 'half' } = {
+        method: 'PUT',
+        headers,
+        body: stream ? Readable.toWeb(stream) as ReadableStream<Uint8Array> : cmd.data,
+        duplex: 'half',
+        credentials: 'omit',
+        redirect: 'manual',
+        signal,
+      };
+      const put = await fetch(uploadUrl, init);
+      await put.body?.cancel().catch(() => {});
+      if (!put.ok) throw new AttachmentUploadError('PUT', put.status);
+    } finally {
+      stream?.destroy();
     }
     return attachmentId;
   }
@@ -1176,11 +1054,12 @@ export class HttpWsServerAdapter implements HostServerPort {
     deliveryId: string,
     attachmentId: string,
     destPath: string,
+    signal?: AbortSignal,
   ): Promise<void> {
     const url =
       `${this.#serverUrl}/api/v2/host/deliveries/${encodeURIComponent(deliveryId)}` +
       `/attachments/${encodeURIComponent(attachmentId)}/content`;
-    return this.#downloadFromHostUrl(url, destPath);
+    return this.#downloadFromHostUrl(url, destPath, signal);
   }
 
   downloadRoomAttachment(

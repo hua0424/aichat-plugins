@@ -9,15 +9,7 @@ import {
   type SenderType,
 } from '../ports/host-server-port.js';
 
-export interface ContextClientOptions {
-  serverUrl: string;
-  getAccessToken: () => Promise<string>;
-  getSignal?: () => AbortSignal;
-  httpTimeoutMs?: number;
-  onUnauthorized?: () => void;
-}
-
-function asNonEmptyString(value: unknown): string | null {
+export function asNonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
@@ -35,7 +27,7 @@ function parseRoomType(value: unknown): RoomType | null {
   return value === 'GROUP' || value === 'DIRECT' ? value : null;
 }
 
-function parseSenderType(value: unknown): SenderType | null {
+export function parseSenderType(value: unknown): SenderType | null {
   return value === 'HUMAN' || value === 'BOT' ? value : null;
 }
 
@@ -46,12 +38,8 @@ export function parseContextAttachment(raw: unknown): ContextAttachment {
   const obj = raw as Record<string, unknown>;
   const attachmentId = asNonEmptyString(obj.attachmentId);
   const contentType = asNonEmptyString(obj.contentType);
-  const byteSize =
-    typeof obj.byteSize === 'number' && Number.isFinite(obj.byteSize) && obj.byteSize >= 0
-      ? obj.byteSize
-      : -1;
-
-  if (!attachmentId || !contentType || byteSize < 0) {
+  const { byteSize } = obj;
+  if (!attachmentId || !contentType || typeof byteSize !== 'number' || !Number.isSafeInteger(byteSize) || byteSize < 1) {
     throw new Error('Invalid delivery context attachment fields');
   }
 
@@ -96,6 +84,29 @@ function parseContextMixedAttachment(raw: unknown): MixedAttachment {
     kind: obj.kind,
     ...parseContextAttachment(obj),
   };
+}
+
+export function parseMixedBody(body: Record<string, unknown>) {
+  let text: string | undefined;
+  if (body.text !== undefined && body.text !== null) {
+    if (typeof body.text !== 'string') {
+      throw new Error('Invalid MIXED text in delivery context message');
+    }
+    if (body.text.trim().length > 0) {
+      text = body.text;
+    }
+  }
+  if (
+    !Array.isArray(body.attachments) ||
+    body.attachments.length < 1 ||
+    body.attachments.length > MAX_MESSAGE_ATTACHMENTS
+  ) {
+    throw new Error(
+      `Invalid MIXED attachments in delivery context message (expected 1..${MAX_MESSAGE_ATTACHMENTS})`,
+    );
+  }
+  const attachments = body.attachments.map(parseContextMixedAttachment);
+  return { ...(text !== undefined ? { text } : {}), attachments };
 }
 
 function parseContextMessage(raw: unknown): ContextMessage {
@@ -166,33 +177,7 @@ function parseContextMessage(raw: unknown): ContextMessage {
   }
 
   if (kind === 'MIXED') {
-    let text: string | undefined;
-    if (body.text !== undefined && body.text !== null) {
-      if (typeof body.text !== 'string') {
-        throw new Error('Invalid MIXED text in delivery context message');
-      }
-      if (body.text.trim().length > 0) {
-        text = body.text;
-      }
-    }
-    if (
-      !Array.isArray(body.attachments) ||
-      body.attachments.length < 1 ||
-      body.attachments.length > MAX_MESSAGE_ATTACHMENTS
-    ) {
-      throw new Error(
-        `Invalid MIXED attachments in delivery context message (expected 1..${MAX_MESSAGE_ATTACHMENTS})`,
-      );
-    }
-    const attachments = body.attachments.map(parseContextMixedAttachment);
-    return {
-      ...base,
-      kind: 'MIXED',
-      body: {
-        ...(text !== undefined ? { text } : {}),
-        attachments,
-      },
-    };
+    return { ...base, kind, body: parseMixedBody(body) };
   }
 
   throw new Error(`Unsupported delivery context message kind: ${String(kind)}`);
@@ -277,64 +262,4 @@ export function parseDeliveryContextResponse(raw: unknown): DeliveryContextRespo
     contextMessages,
     quotedMessage,
   };
-}
-
-/**
- * Single-shot HTTP client for GET /api/v2/host/deliveries/{delivery}/context?afterSeq=<n>.
- * Intentionally performs NO retry/backoff loop — failures propagate so HostRuntime fails the run
- * without silent degradation or watermark advancement.
- */
-export class ContextClient {
-  readonly #serverUrl: string;
-  readonly #getAccessToken: () => Promise<string>;
-  readonly #getSignal?: () => AbortSignal;
-  readonly #httpTimeoutMs: number;
-  readonly #onUnauthorized?: () => void;
-
-  constructor(options: ContextClientOptions) {
-    this.#serverUrl = options.serverUrl.replace(/\/+$/, '');
-    this.#getAccessToken = options.getAccessToken;
-    this.#getSignal = options.getSignal;
-    this.#httpTimeoutMs = options.httpTimeoutMs ?? 15_000;
-    this.#onUnauthorized = options.onUnauthorized;
-  }
-
-  async fetchDeliveryContext(
-    deliveryId: string,
-    afterSeq: number,
-  ): Promise<DeliveryContextResponse> {
-    const normalizedAfterSeq =
-      Number.isSafeInteger(afterSeq) && afterSeq >= 0 ? afterSeq : 0;
-    const token = await this.#getAccessToken();
-    const url =
-      `${this.#serverUrl}/api/v2/host/deliveries/${encodeURIComponent(deliveryId)}` +
-      `/context?afterSeq=${encodeURIComponent(String(normalizedAfterSeq))}`;
-
-    const timeoutSignal = AbortSignal.timeout(this.#httpTimeoutMs);
-    const parentSignal = this.#getSignal?.();
-    const signal = parentSignal
-      ? AbortSignal.any([parentSignal, timeoutSignal])
-      : timeoutSignal;
-
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      signal,
-    });
-
-    if (!response.ok) {
-      if (response.status === 401) {
-        this.#onUnauthorized?.();
-      }
-      const detail = await response.text().catch(() => '');
-      const suffix = detail.trim().length > 0 ? `: ${detail.trim().slice(0, 200)}` : '';
-      throw new Error(`Delivery context fetch failed (HTTP ${response.status})${suffix}`);
-    }
-
-    const payload: unknown = await response.json();
-    return parseDeliveryContextResponse(payload);
-  }
 }
