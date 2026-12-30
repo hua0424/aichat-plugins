@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import {
   createRuntimeRegistry,
   type InputImage,
@@ -20,6 +20,7 @@ import {
 import { parseDeliveryContextResponse } from '../src/adapters/wire.js';
 import { OarRuntimeAdapter } from '../src/adapters/oar-runtime-adapter.js';
 import { HostRuntime } from '../src/core/host-runtime.js';
+import { resolveWorkspace, validateCustomWorkspaceDirectory } from '../src/core/workspace-resolver.js';
 import { HostStateStore } from '../src/core/host-state-store.js';
 import { renderPromptContext } from '../src/core/prompt-context-renderer.js';
 import {
@@ -1329,4 +1330,173 @@ test('#629 only the context BOT sender adds a single identity line before the cu
     });
     assert.equal(prompt, triggerSenderType === 'BOT' ? '[发送者为另一位 Bot: 群昵称 (bot_beta)]\n请协作' : '请协作');
   }
+});
+
+test('#645 scope: direct and group topics have distinct keys and default directories', () => {
+  const base = makeTrigger({ deliveryId: 'd', botId: 'bot', scope: { kind: 'group', groupId: 'g' } });
+  const root = join('home', 'workspaces', 'bot');
+  const owner = base.ownerAccountId;
+  const cases = [
+    [{ kind: 'direct', peerAccountId: owner }, 'direct:master', join(root, 'master')],
+    [{ kind: 'direct', peerAccountId: 'peer' }, 'direct:friend:peer', join(root, 'friend', 'peer')],
+    [{ kind: 'group', groupId: 'g' }, 'group:g', join(root, 'group', 'g')],
+  ] as const;
+  for (const [scope, key, dir] of cases) {
+    const parsed = parseTrigger({ ...base, scope: { ...scope, topicId: 't' }, customCwd: '/project ' });
+    assert.ok(parsed);
+    assert.equal(parsed.customCwd, '/project ');
+    assert.deepEqual(resolveWorkspace('home', 'bot', owner, parsed.scope), {
+      roomKey: `${key}:topic:t`, cwd: join(dir, 'topic', 't'),
+    });
+    for (const topicId of [null, undefined]) {
+      const main = parseTrigger({ ...base, scope: { ...scope, topicId }, customCwd: null });
+      assert.ok(main);
+      assert.deepEqual(resolveWorkspace('home', 'bot', owner, main.scope), scope.kind === 'group'
+        ? { roomKey: 'group:g:main', cwd: join(dir, 'main') }
+        : { roomKey: key, cwd: dir });
+    }
+    for (const topicId of [0, false, {}, [], '', ' ', '..', 'a/b', 'a:b', 'x'.repeat(65)]) {
+      assert.equal(parseTrigger({ ...base, scope: { ...scope, topicId } }), null);
+    }
+    assert.throws(() => resolveWorkspace('home', 'bot', owner, { ...scope, topicId: '../escape' }));
+  }
+});
+
+test('#645 scope: reject malformed customCwd but defer local availability to execution', () => {
+  const base = makeTrigger({
+    deliveryId: 'd', botId: 'bot', scope: { kind: 'direct', peerAccountId: 'peer', topicId: 't' },
+  });
+  for (const customCwd of [42, true, [], {}, '', '  ', '/a\0b', '/a\nb', '/a\u007f', 'x'.repeat(1025)]) {
+    assert.equal(parseTrigger({ ...base, customCwd }), null);
+  }
+  for (const customCwd of [undefined, null, 'relative', '/unavailable']) {
+    assert.equal(parseTrigger({ ...base, customCwd })?.customCwd, customCwd);
+  }
+});
+
+async function topicHost(t: TestContext) {
+  const home = makeTempHome('topic');
+  const store = new HostStateStore(join(home, 'host.sqlite'));
+  const server = new InMemoryServerAdapter('host');
+  const runtime = scriptedOar({ server });
+  const host = new HostRuntime({ hostId: 'host', aichatHome: home, server, runtime, store });
+  t.after(async () => {
+    await host.stop();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  await host.start();
+  const scope = { kind: 'group', groupId: 'parent', topicId: 'topic' } as const;
+  const session = (generation = '1') => store.getSession('bot', 'group:parent:topic:topic', generation, 1);
+  const context = (deliveryId: string) => parseDeliveryContextResponse(makeGroupContext({
+    deliveryId, botId: 'bot', roomId: 'topic', roomType: 'TOPIC', parentRoomId: 'parent', parentRoomType: 'GROUP',
+  }));
+  server.scriptContextHandler(context);
+  async function run(seq: string, customCwd: string | null, contextGeneration = '1') {
+    const trigger = makeTrigger({
+      deliveryId: seq, botId: 'bot', scope, roomId: 'topic', seq, customCwd, contextGeneration,
+    });
+    server.emitTrigger(trigger);
+    await host.waitForIdle();
+    return store.getDelivery(seq)!;
+  }
+  return { home, server, runtime, session, context, run };
+}
+
+test('#645 workspace: unavailable paths fail durably without fallback, creation, model or watermark changes', async t => {
+  const { home, server, runtime, session, run } = await topicHost(t);
+  const valid = mkdtempSync(join(home, 'valid-'));
+  const missing = join(home, 'missing', 'child');
+  const file = join(valid, 'file');
+  writeFileSync(file, 'keep');
+  assert.equal(validateCustomWorkspaceDirectory(valid), true);
+  assert.equal((await run('10', valid)).state, 'COMPLETED');
+  const before = session();
+  assert.equal(before?.lastAbsorbedSeq, 10);
+  const paths = ['relative', missing, file, valid + '\0', valid + '\n', valid + '\u0085'];
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    const locked = mkdtempSync(join(home, 'locked-'));
+    chmodSync(locked, 0o500);
+    paths.push(locked);
+  }
+  for (const [index, path] of paths.entries()) {
+    assert.equal(validateCustomWorkspaceDirectory(path), false);
+    const record = await run(String(11 + index), path);
+    assert.equal(record.state, 'FAILED');
+    assert.equal(record.failureCode, 'WORKSPACE_UNAVAILABLE');
+    assert.equal(record.failureSummary, '自定义工作目录不存在或无权访问，请修正话题工作目录设置');
+    assert.equal(record.outboxPending, false);
+    const sent = server.httpResultSubmissions.at(-1)!;
+    assert.equal(sent.runId, record.runId);
+    assert.equal(sent.state, 'FAILED');
+    assert.equal(sent.failureCode, record.failureCode);
+    assert.equal(sent.failureSummary, record.failureSummary);
+  }
+  assert.equal(server.contextRequests.length, 1);
+  assert.equal(runtime.calls.length, 1);
+  assert.deepEqual(session(), before);
+  assert.equal(existsSync(join(home, 'missing')), false);
+  assert.equal(existsSync(join(home, 'workspaces')), false);
+  assert.equal(readFileSync(file, 'utf8'), 'keep');
+});
+
+test('#645 workspace: recheck after context fetch if a previously valid directory disappears', async t => {
+  const { home, server, runtime, session, context, run } = await topicHost(t);
+  const cwd = mkdtempSync(join(home, 'gone-'));
+  server.scriptContextHandler(id => {
+    rmSync(cwd, { recursive: true });
+    return context(id);
+  });
+  assert.equal((await run('1', cwd)).failureCode, 'WORKSPACE_UNAVAILABLE');
+  assert.equal(existsSync(cwd), false);
+  assert.equal(runtime.calls.length, 0);
+  assert.ok(!session());
+});
+
+test('#645 workspace: generation and cwd each dispose OAR, prevent resume and reset the watermark', async t => {
+  const { home, server, runtime, session, run } = await topicHost(t);
+  const first = mkdtempSync(join(home, 'project with spaces-')) + '/';
+  const second = mkdtempSync(join(home, 'other-'));
+  writeFileSync(join(first, 'file'), 'keep');
+  await run('10', first);
+  await run('20', first);
+  const original = session()!;
+  assert.equal(original.lastAbsorbedSeq, 20);
+  assert.equal(runtime.opens.length, 1);
+  assert.equal(runtime.opens[0].cwd, first);
+  assert.equal(runtime.calls[1].cmd.nativeSessionId, original.nativeSessionId);
+
+  await run('30', first, '1:w2');
+  const fresh = session('1:w2')!;
+  assert.notEqual(fresh.nativeSessionId, original.nativeSessionId);
+  assert.equal(fresh.lastAbsorbedSeq, 30);
+  assert.deepEqual(session(), original);
+  assert.deepEqual(runtime.disposed, [original.nativeSessionId]);
+  // Even if the server reuses a generation, the previous cwd must not leak its larger watermark.
+  await run('5', second, '1:w2');
+  assert.equal(session('1:w2')?.lastAbsorbedSeq, 5);
+  assert.notEqual(session('1:w2')?.nativeSessionId, fresh.nativeSessionId);
+  assert.deepEqual(runtime.disposed, [original.nativeSessionId, fresh.nativeSessionId]);
+  assert.deepEqual(runtime.opens.map(o => o.cwd), [first, first, second]);
+  assert.ok(runtime.opens.every(o => o.resume === undefined));
+  assert.deepEqual(server.contextRequests.map(r => r.afterSeq), [0, 10, 0, 0]);
+  assert.equal(existsSync(join(home, 'workspaces')), false);
+  assert.equal(readFileSync(join(first, 'file'), 'utf8'), 'keep');
+  await run('6', null, '1:w3');
+  const defaultCwd = join(home, 'workspaces', 'bot', 'group', 'parent', 'topic', 'topic');
+  assert.equal(runtime.opens.at(-1)?.cwd, defaultCwd);
+  assert.equal(existsSync(defaultCwd), true);
+});
+
+test('#645 MCP: delivery context passes TOPIC and parent fields to the runtime', async t => {
+  const { runtime, run } = await topicHost(t);
+  await run('1', null);
+  const { roomId, roomType, parentRoomId, parentRoomType } = runtime.calls[0].cmd;
+  assert.deepEqual({ roomId, roomType, parentRoomId, parentRoomType }, {
+    roomId: 'topic', roomType: 'TOPIC', parentRoomId: 'parent', parentRoomType: 'GROUP',
+  });
+  const raw = makeGroupContext({ deliveryId: 'd', roomType: 'TOPIC', parentRoomType: 'DIRECT' });
+  assert.equal(parseDeliveryContextResponse(raw).parentRoomType, 'DIRECT');
+  assert.throws(() => parseDeliveryContextResponse({ ...raw, parentRoomType: 'TOPIC' }), /parentRoomType/);
+  assert.throws(() => parseDeliveryContextResponse({ ...raw, parentRoomId: 1 }), /parentRoomId/);
 });

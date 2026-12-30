@@ -44,7 +44,7 @@ import {
   type Unsubscribe,
   type UploadRoomAttachmentCommand,
 } from '../ports/host-server-port.js';
-import { assertSafeDownloadPath } from '../core/workspace-resolver.js';
+import { assertSafeDownloadPath, isCustomWorkspacePath, WORKSPACE_SEGMENT_RE } from '../core/workspace-resolver.js';
 import { asNonEmptyString, parseContextAttachment, parseDeliveryContextResponse, parseMixedBody, parseSenderType } from './wire.js';
 
 export const DEFAULT_ATTACHMENT_DOWNLOAD_TIMEOUT_MS = 60_000;
@@ -99,19 +99,15 @@ function asStringIdOrVersion(value: unknown): string | null {
 function parseScope(raw: unknown): TriggerScope | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
+  const { topicId } = obj;
+  if (topicId != null && (typeof topicId !== 'string' || !WORKSPACE_SEGMENT_RE.test(topicId))) return null;
   if (obj.kind === 'direct') {
     const peerAccountId = asNonEmptyString(obj.peerAccountId);
-    return peerAccountId ? { kind: 'direct', peerAccountId } : null;
+    return peerAccountId ? { kind: 'direct', peerAccountId, ...(topicId !== undefined && { topicId }) } : null;
   }
   if (obj.kind === 'group') {
     const groupId = asNonEmptyString(obj.groupId);
-    if (!groupId) return null;
-    const topicId =
-      obj.topicId === null || obj.topicId === undefined
-        ? null
-        : asNonEmptyString(obj.topicId);
-    if (obj.topicId !== null && obj.topicId !== undefined && topicId === null) return null;
-    return { kind: 'group', groupId, topicId };
+    return groupId ? { kind: 'group', groupId, topicId: topicId ?? null } : null;
   }
   return null;
 }
@@ -132,6 +128,8 @@ export function parseTrigger(payload: Record<string, unknown>): BotTrigger | nul
   const ownerAccountId = asNonEmptyString(payload.ownerAccountId);
   const roomId = asNonEmptyString(payload.roomId);
   const scope = parseScope(payload.scope);
+  const { customCwd } = payload;
+  if (customCwd != null && !isCustomWorkspacePath(customCwd)) return null;
   const contextGeneration = asStringIdOrVersion(payload.contextGeneration);
   const targetMemberEpoch = parseNonNegativeInt(payload.targetMemberEpoch, 0);
   const connectionEpoch = asNonEmptyString(payload.connectionEpoch);
@@ -216,6 +214,7 @@ export function parseTrigger(payload: Record<string, unknown>): BotTrigger | nul
     ownerAccountId,
     roomId,
     scope,
+    ...(customCwd !== undefined && { customCwd }),
     frameworkId:
       typeof payload.frameworkId === 'string' && payload.frameworkId.length > 0
         ? payload.frameworkId

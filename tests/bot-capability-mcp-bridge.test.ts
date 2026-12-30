@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -553,4 +553,75 @@ test('#633 all eight advertised schemas and handlers reject unknown keys before 
     await assert.rejects(call(entry, name.slice(7), { ...args, forged: true }), new RegExp('INVALID_ARGUMENT: ' + name));
   }
   assert.deepEqual([server.attachmentDownloads, server.botMessages], [[], []]);
+});
+
+test('#645 MCP: direct topics expose their parent and reject mentions before uploads only for direct targets', async t => {
+  const { cmd, server, entry } = await activeBridge(t);
+  cmd.roomType = 'TOPIC';
+  cmd.parentRoomId = 'direct';
+  cmd.parentRoomType = 'DIRECT';
+  const info = await call(entry, 'get_context');
+  assert.equal(info.roomType, 'TOPIC');
+  assert.equal(info.parentRoomId, 'direct');
+  assert.equal(info.parentRoomType, 'DIRECT');
+  writeFileSync(join(cmd.cwd, 'file'), 'ok');
+  const message = { mentions: ['other'], files: ['file'] };
+  for (const target of [{}, { roomId: cmd.roomId }, { peerUserId: 'peer' }]) {
+    await assert.rejects(call(entry, 'send_message', { ...message, ...target }), /仅适用于群聊/);
+  }
+  assert.deepEqual([server.directRooms, server.attachmentUploads, server.botMessages], [[], [], []]);
+  const sent = await call(entry, 'send_message', { ...message, roomId: 'group' });
+  assert.equal(sent.roomId, 'group');
+  assert.equal(server.attachmentUploads[0].roomId, 'group');
+  assert.deepEqual(server.botMessages[0].body.mentions, message.mentions);
+});
+
+test('#645 MCP: group topics route mentions and uploads to the topic or explicit cross-room target', async t => {
+  const { cmd, server, entry } = await activeBridge(t);
+  cmd.roomType = 'TOPIC';
+  cmd.parentRoomId = 'group';
+  cmd.parentRoomType = 'GROUP';
+  const info = await call(entry, 'get_context');
+  assert.equal(info.parentRoomId, 'group');
+  assert.equal(info.parentRoomType, 'GROUP');
+  writeFileSync(join(cmd.cwd, 'file'), 'ok');
+  const message = { text: 'go', mentions: ['other'], files: ['file'] };
+  for (const [index, roomId] of [cmd.roomId, 'other_topic'].entries()) {
+    const args = index === 0 ? message : { ...message, roomId };
+    const sent = await call(entry, 'send_message', args);
+    assert.equal(sent.roomId, roomId);
+    assert.equal(sent.messageId, `msg_${index + 1}`);
+    assert.equal(server.attachmentUploads[index].roomId, roomId);
+    assert.equal(server.botMessages[index].roomId, roomId);
+    assert.deepEqual(server.botMessages[index].body, {
+      text: 'go', mentions: ['other'], sourceRunId: cmd.runId, attachments: [{ attachmentId: `att_${index + 1}` }],
+    });
+  }
+});
+
+test('#645 workspace: MCP downloads cannot recreate a removed working directory', async t => {
+  const { cmd, server, entry } = await activeBridge(t);
+  rmSync(cmd.cwd, { recursive: true });
+  await assert.rejects(call(entry, 'download_attachment', { attachmentId: 'file' }), /ENOENT/);
+  assert.equal(existsSync(cmd.cwd), false);
+  assert.deepEqual(server.attachmentDownloads, []);
+});
+
+test('#645 workspace: MCP resolves attachments in the actual cwd across symlink/..', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const { cmd, server, entry } = await activeBridge(t);
+  const base = cmd.cwd;
+  const project = join(base, 'project');
+  mkdirSync(join(project, 'sub'), { recursive: true });
+  symlinkSync(join(project, 'sub'), join(base, 'link'), 'dir');
+  cmd.cwd = join(base, 'link') + '/..';
+  assert.equal((await call(entry, 'get_context')).cwd, cmd.cwd);
+  server.setAttachment('bot_1:rm_1', 'file', Buffer.from('ok'));
+  const { path } = await call(entry, 'download_attachment', { attachmentId: 'file' });
+  const file = join('.aichat-downloads', 'file-attachment');
+  assert.equal(readFileSync(join(project, file), 'utf8'), 'ok');
+  assert.equal(existsSync(join(base, '.aichat-downloads')), false);
+  await call(entry, 'send_message', { files: [file] });
+  assert.equal(server.attachmentUploads[0].filePath, path);
 });

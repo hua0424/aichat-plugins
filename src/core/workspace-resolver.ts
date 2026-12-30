@@ -1,5 +1,5 @@
-import { lstatSync, mkdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { accessSync, constants, lstatSync, mkdirSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
 import type { TriggerScope } from '../ports/host-server-port.js';
 
 export const WORKSPACE_SEGMENT_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -29,33 +29,42 @@ export function resolveWorkspace(
   const safeBotId = assertWorkspaceSegment(botId, 'botId');
   const botRoot = join(aichatHome, 'workspaces', safeBotId);
 
+  let roomKey: string;
+  let cwd: string;
   if (scope.kind === 'direct') {
-    const safePeerId = assertWorkspaceSegment(scope.peerAccountId, 'peerAccountId');
-    if (safePeerId === ownerAccountId) {
-      return {
-        roomKey: 'direct:master',
-        cwd: join(botRoot, 'master'),
-      };
+    const peer = assertWorkspaceSegment(scope.peerAccountId, 'peerAccountId');
+    const master = peer === ownerAccountId;
+    roomKey = master ? 'direct:master' : `direct:friend:${peer}`;
+    cwd = master ? join(botRoot, 'master') : join(botRoot, 'friend', peer);
+  } else {
+    const group = assertWorkspaceSegment(scope.groupId, 'groupId');
+    roomKey = `group:${group}`;
+    cwd = join(botRoot, 'group', group);
+    if (scope.topicId == null) {
+      return { roomKey: `${roomKey}:main`, cwd: join(cwd, 'main') };
     }
-    return {
-      roomKey: `direct:friend:${safePeerId}`,
-      cwd: join(botRoot, 'friend', safePeerId),
-    };
   }
 
-  const safeGroupId = assertWorkspaceSegment(scope.groupId, 'groupId');
-  if (scope.topicId != null && scope.topicId !== '') {
-    const safeTopicId = assertWorkspaceSegment(scope.topicId, 'topicId');
-    return {
-      roomKey: `group:${safeGroupId}:topic:${safeTopicId}`,
-      cwd: join(botRoot, 'group', safeGroupId, 'topic', safeTopicId),
-    };
-  }
+  if (scope.topicId == null) return { roomKey, cwd };
+  const topic = assertWorkspaceSegment(scope.topicId, 'topicId');
+  return { roomKey: `${roomKey}:topic:${topic}`, cwd: join(cwd, 'topic', topic) };
+}
 
-  return {
-    roomKey: `group:${safeGroupId}:main`,
-    cwd: join(botRoot, 'group', safeGroupId, 'main'),
-  };
+/** Wire syntax only. Host-specific path and access checks belong to the queued run. */
+export function isCustomWorkspacePath(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 &&
+    !/\p{Cc}/u.test(value) && [...value].length <= 1024;
+}
+
+export function validateCustomWorkspaceDirectory(customCwd: string): boolean {
+  if (!isCustomWorkspacePath(customCwd) || !isAbsolute(customCwd)) return false;
+  try {
+    if (!statSync(customCwd).isDirectory()) return false;
+    accessSync(customCwd, constants.R_OK | constants.W_OK | constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function ensureWorkspaceDirectory(cwd: string): void {

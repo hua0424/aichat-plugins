@@ -310,6 +310,8 @@ function prepareStatements(db: DatabaseSync) {
          cwd = excluded.cwd,
          last_model_id = excluded.last_model_id,
          last_reasoning_effort = excluded.last_reasoning_effort,
+         last_absorbed_seq = CASE WHEN bot_sessions.cwd = excluded.cwd
+           THEN bot_sessions.last_absorbed_seq ELSE 0 END,
          updated_at = excluded.updated_at`,
     ),
     saveWatermark: db.prepare(
@@ -323,7 +325,9 @@ function prepareStatements(db: DatabaseSync) {
          cwd = excluded.cwd,
          last_model_id = excluded.last_model_id,
          last_reasoning_effort = excluded.last_reasoning_effort,
-         last_absorbed_seq = MAX(bot_sessions.last_absorbed_seq, excluded.last_absorbed_seq),
+         last_absorbed_seq = CASE WHEN bot_sessions.cwd = excluded.cwd
+           THEN MAX(bot_sessions.last_absorbed_seq, excluded.last_absorbed_seq)
+           ELSE excluded.last_absorbed_seq END,
          updated_at = excluded.updated_at`,
     ),
     getDelivery: db.prepare('SELECT * FROM deliveries_and_runs WHERE delivery_id = ?'),

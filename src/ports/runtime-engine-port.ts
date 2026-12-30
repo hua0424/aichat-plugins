@@ -1,7 +1,7 @@
 import type {
   HostCatalogFramework,
   HostModelsResult,
-  RoomType,
+  RoomContext,
   RunPhase,
 } from './host-server-port.js';
 
@@ -17,12 +17,10 @@ export interface TurnAttachmentInput {
   fileName?: string;
 }
 
-export interface ExecuteTurnCommand {
+export interface ExecuteTurnCommand extends RoomContext {
   runId: string;
   botId: string;
   roomKey: string;
-  roomId: string;
-  roomType: RoomType;
   triggerUserId: string;
   triggerMessageId: string;
   inlineMaxBytes: number;
