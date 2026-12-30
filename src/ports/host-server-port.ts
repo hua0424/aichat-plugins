@@ -41,6 +41,7 @@ export type TriggerScope =
   | {
       kind: 'direct';
       peerAccountId: string;
+      topicId?: string | null;
     }
   | {
       kind: 'group';
@@ -92,7 +93,14 @@ export type TriggerMessage = {
   | { kind: 'MIXED'; body: MixedMessageBody }
 );
 
-export type RoomType = 'GROUP' | 'DIRECT';
+export type RoomType = 'GROUP' | 'DIRECT' | 'TOPIC';
+
+export interface RoomContext {
+  roomId: string;
+  roomType: RoomType;
+  parentRoomId?: string | null;
+  parentRoomType?: 'GROUP' | 'DIRECT' | null;
+}
 
 export interface ContextAttachment {
   attachmentId: string;
@@ -155,11 +163,9 @@ export function parseReplyInlineMaxBytes(value: unknown): number | undefined {
     : undefined;
 }
 
-export interface DeliveryContextResponse {
+export interface DeliveryContextResponse extends RoomContext {
   replyInlineMaxBytes?: number;
   deliveryId: string;
-  roomId: string;
-  roomType: RoomType;
   roomName: string | null;
   botId: string;
   botDisplayName: string;
@@ -271,6 +277,7 @@ export interface BotTrigger {
   ownerAccountId: string;
   roomId: string;
   scope: TriggerScope;
+  customCwd?: string | null;
   frameworkId: string | null;
   modelId: string | null;
   reasoningEffort: string | null;

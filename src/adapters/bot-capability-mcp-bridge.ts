@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { serveMcpTools, type HostTool, type ServedMcpTools } from '@botiverse/oar';
 import { sendMessage } from '../core/send-message.js';
@@ -17,7 +17,8 @@ export const TOOL_INSTRUCTIONS =
   collaborationInstructions;
 
 type ActiveTurn = Pick<ExecuteTurnCommand,
-  'runId' | 'botId' | 'roomId' | 'roomType' | 'roomKey' | 'triggerUserId' | 'triggerMessageId' | 'cwd' | 'inlineMaxBytes'
+  'runId' | 'botId' | 'roomId' | 'roomType' | 'parentRoomId' | 'parentRoomType' |
+  'roomKey' | 'triggerUserId' | 'triggerMessageId' | 'cwd' | 'inlineMaxBytes'
 >;
 
 interface ActiveTurnSlot {
@@ -110,10 +111,16 @@ function downloadPath(cwd: string, attachmentId: string, fileName?: string): str
   // Leave room for the 64-byte ID and separator even with four-byte characters.
   const clean = name.replace(/[^\p{L}\p{N}._-]+/gu, '_').replace(/\.{2,}/g, '_').replace(/_+/g, '_');
   const safeName = [...clean].slice(-45).join('').replace(/^\.+|\.+$/g, '') || 'attachment';
-  const root = resolve(cwd, '.aichat-downloads');
+  // Resolve symlinks before normalizing '..' in a custom cwd.
+  const root = resolve(realpathSync.native(cwd), '.aichat-downloads');
   const path = resolve(root, `${attachmentId}-${safeName}`);
   if (dirname(path) !== root) throw new Error('Invalid attachment path');
-  mkdirSync(root, { recursive: true });
+  // A workspace removed during a turn must never be recreated by a download.
+  try {
+    mkdirSync(root);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
   assertSafeDownloadPath(path);
   return path;
 }
@@ -133,9 +140,9 @@ const tools: ToolDefinition[] = [
     description: '获取 Bot 自身资料、当前房间、触发用户、触发消息和工作目录。',
     fields: {},
     async run(server, turn, _, signal) {
-      const { botId, roomId, roomType, triggerUserId, triggerMessageId, cwd } = turn;
+      const { botId, roomId, roomType, parentRoomId, parentRoomType, triggerUserId, triggerMessageId, cwd } = turn;
       const profile = await server.readBotCapability(botId, { kind: 'profile' }, signal);
-      return { profile, roomId, roomType, triggerUserId, triggerMessageId, cwd };
+      return { profile, roomId, roomType, parentRoomId, parentRoomType, triggerUserId, triggerMessageId, cwd };
     },
   },
   {
@@ -155,7 +162,7 @@ const tools: ToolDefinition[] = [
   },
   {
     name: 'aichat_list_rooms',
-    description: '分页列出群聊和私聊，含角色、禁言状态、roomLastSeq 和最近消息。',
+    description: '分页列出群聊、私聊和已加入的话题，含角色、禁言状态、roomLastSeq 和最近消息。',
     fields: page,
     run: (server, turn, input, signal) =>
       server.readBotCapability(turn.botId, { kind: 'rooms', ...listPage(input) }, signal),

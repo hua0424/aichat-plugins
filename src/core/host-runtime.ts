@@ -28,7 +28,7 @@ export * from './text-limits.js';
 export { truncatePrefixUtf8 } from './full-text.js';
 import { HostStateStore } from './host-state-store.js';
 import { RunScheduler, type RunSchedulerOptions } from './run-scheduler.js';
-import { ensureWorkspaceDirectory, resolveWorkspace } from './workspace-resolver.js';
+import { ensureWorkspaceDirectory, resolveWorkspace, validateCustomWorkspaceDirectory } from './workspace-resolver.js';
 
 export const DEFAULT_TURN_TIMEOUT_MS = 900_000;
 const TURN_TIMEOUT_RESULT: StoredRunResult = {
@@ -445,11 +445,20 @@ export class HostRuntime {
     return null;
   }
 
+  #failWorkspace(runId: string): Promise<void> {
+    this.#store.recordTerminalResult(runId, {
+      state: 'FAILED',
+      failureCode: 'WORKSPACE_UNAVAILABLE',
+      failureSummary: '自定义工作目录不存在或无权访问，请修正话题工作目录设置',
+    });
+    return this.flushOutbox();
+  }
+
   async #executeRun(
     trigger: BotTrigger,
     runId: string,
     roomKey: string,
-    cwd: string,
+    defaultCwd: string,
     entry: ActiveEntry,
   ): Promise<void> {
     let cleanup: (() => void) | undefined;
@@ -459,6 +468,11 @@ export class HostRuntime {
       if (this.#finishIfCancelled(entry)) return;
       if (this.#stopped) {
         return;
+      }
+
+      const { customCwd } = trigger;
+      if (customCwd != null && !validateCustomWorkspaceDirectory(customCwd)) {
+        return this.#failWorkspace(runId);
       }
 
       // Fast-fail if Bot has no configured frameworkId.
@@ -472,16 +486,19 @@ export class HostRuntime {
         return;
       }
 
-      ensureWorkspaceDirectory(cwd);
+      const cwd = customCwd ?? defaultCwd;
+      if (customCwd == null) ensureWorkspaceDirectory(defaultCwd);
       const contextGeneration = String(trigger.contextGeneration);
       const memberEpoch = resolveSessionMemberEpoch(trigger);
-      const existingSession = this.#store.getSession(
+      const storedSession = this.#store.getSession(
         trigger.botId,
         roomKey,
         contextGeneration,
         memberEpoch,
       );
 
+      // Never resume a native session or its watermark in another directory.
+      const existingSession = storedSession?.cwd === cwd ? storedSession : null;
       const input = await prepareTurnInput({
         server: this.#server,
         trigger,
@@ -498,6 +515,10 @@ export class HostRuntime {
         return;
       }
 
+      // The directory may disappear during the context fetch or attachment downloads.
+      if (customCwd != null && !validateCustomWorkspaceDirectory(customCwd)) {
+        return this.#failWorkspace(runId);
+      }
       this.#markRunning(entry);
       const limit = parseReplyInlineMaxBytes(deliveryContext.replyInlineMaxBytes);
       const command: ExecuteTurnCommand = {
@@ -506,6 +527,8 @@ export class HostRuntime {
         roomKey,
         roomId: trigger.roomId,
         roomType: deliveryContext.roomType,
+        parentRoomId: deliveryContext.parentRoomId,
+        parentRoomType: deliveryContext.parentRoomType,
         triggerUserId: trigger.triggerUserId,
         triggerMessageId: trigger.message.messageId,
         inlineMaxBytes: limit ?? this.#sessionInlineMaxBytes,

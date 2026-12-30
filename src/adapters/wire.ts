@@ -24,7 +24,7 @@ function asUnsignedDecimalString(value: unknown): string | null {
 }
 
 function parseRoomType(value: unknown): RoomType | null {
-  return value === 'GROUP' || value === 'DIRECT' ? value : null;
+  return value === 'GROUP' || value === 'DIRECT' || value === 'TOPIC' ? value : null;
 }
 
 export function parseSenderType(value: unknown): SenderType | null {
@@ -196,6 +196,13 @@ export function parseDeliveryContextResponse(raw: unknown): DeliveryContextRespo
   const deliveryId = asNonEmptyString(obj.deliveryId);
   const roomId = asNonEmptyString(obj.roomId);
   const roomType = parseRoomType(obj.roomType);
+  const { parentRoomId, parentRoomType } = obj;
+  if (parentRoomId != null && (typeof parentRoomId !== 'string' || !parentRoomId.trim())) {
+    throw new Error('Invalid parentRoomId in delivery context response');
+  }
+  if (parentRoomType != null && parentRoomType !== 'GROUP' && parentRoomType !== 'DIRECT') {
+    throw new Error('Invalid parentRoomType in delivery context response');
+  }
   const botId = asNonEmptyString(obj.botId);
   const triggerSenderId = asNonEmptyString(obj.triggerSenderId);
   const triggerMessageSeq = asUnsignedDecimalString(obj.triggerMessageSeq);
@@ -249,6 +256,8 @@ export function parseDeliveryContextResponse(raw: unknown): DeliveryContextRespo
     deliveryId,
     roomId,
     roomType,
+    ...(parentRoomId !== undefined && { parentRoomId }),
+    ...(parentRoomType !== undefined && { parentRoomType }),
     roomName,
     botId,
     botDisplayName: obj.botDisplayName,

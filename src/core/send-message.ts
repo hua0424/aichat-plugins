@@ -28,7 +28,7 @@ async function validateFiles(cwd: string, files: string[]) {
   const root = await realpath(cwd);
   const checked = [];
   for (const path of files) {
-    const file = await realpath(resolve(cwd, path));
+    const file = await realpath(resolve(root, path));
     const rel = relative(root, file);
     if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
       throw new Error('INVALID_ARGUMENT: 文件必须位于当前工作区内');
@@ -60,7 +60,7 @@ const sendErrors = new Map([
 
 export async function sendMessage(
   server: BotCapabilityPort,
-  turn: Pick<ExecuteTurnCommand, 'runId' | 'botId' | 'cwd' | 'roomId' | 'roomType' | 'inlineMaxBytes'>,
+  turn: Pick<ExecuteTurnCommand, 'runId' | 'botId' | 'cwd' | 'roomId' | 'roomType' | 'parentRoomType' | 'inlineMaxBytes'>,
   input: SendInput,
   signal: AbortSignal,
 ) {
@@ -70,7 +70,8 @@ export async function sendMessage(
   if (peerUserId === botId) throw new Error('INVALID_ARGUMENT: 不能与自己私聊');
   if (mentions?.includes(botId)) throw new Error('INVALID_ARGUMENT: 不可 @ 自己');
   const target = input.roomId ?? turn.roomId;
-  if (mentions?.length && (peerUserId || (target === turn.roomId && turn.roomType === 'DIRECT'))) {
+  const currentIsDirect = turn.roomType === 'DIRECT' || turn.parentRoomType === 'DIRECT';
+  if (mentions?.length && (peerUserId || (target === turn.roomId && currentIsDirect))) {
     throw new Error('INVALID_ARGUMENT: mentions 仅适用于群聊');
   }
   if (!text && !files.length) throw new Error('INVALID_ARGUMENT: 请提供 text 或 files');
