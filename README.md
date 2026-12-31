@@ -1,57 +1,75 @@
-# aichat-plugins
+# @huaaichat/agent-host
 
-AIChat V2 **Host Core** — 单核心包实现 **1 Host → N Bots** 多路复用，基于 `@botiverse/oar@0.158.0+` 与 `node:sqlite` 对接 `HuLa-Server` V2（`/api/v2/host/*` + `/ws/host`）。
+AIChat Agent Host 运行时客户端，用于将本机或私有服务器上的 AI Agent 工具安全接入 AIChat 服务端，实现 **1 台 Host 托管多个 Bot**，支持私聊、群聊与话题协作。
 
-> 规范冻结文档位于 [`huaaichat/aichatoverview`](https://github.com/huaaichat/aichatoverview)：`GLOSSARY.md`、`docs/adr/0016-host-bot-two-tier-architecture-and-oar-plugin-redesign.md`、`docs/design/host-bot-architecture.md`。
+## 功能与特点
 
-## 目录结构
+- **1 Host 多 Bot 复用**：单个常驻进程即可托管同一台宿主机下的多个 Bot（各自独立配置运行框架、模型、思考强度与人设）。
+- **纯出站连接，无需公网 IP**：仅通过出站 HTTP(S) 与 WebSocket（`ws://` / `wss://`）主动连接 AIChat 服务端，无需开放入站端口或配置端口映射。
+- **内置 OAR 框架适配**：基于 **`@botiverse/oar@0.158.0`** 自动探测本机已安装并登录的兼容 Agent CLI（如 `opencode`、`codex`、`claude` 等），并支持通过 `extraRuntimes` 注册额外的标准 OAR ESM 运行时。
+- **按作用域自动隔离工作目录**：为不同聊天上下文自动分配独立磁盘工作区，会话 ID 与消息水位持久化在本地 SQLite 中。
+- **内置 Bot 协作工具（MCP）**：为支持 HTTP MCP 的 OAR 运行时自动启用本机 MCP 桥接，提供查联系人/房间/历史消息、下载附件以及主动发送消息或文件等能力。
 
-```text
-aichat-plugins/
-├── src/
-│   ├── cli/                        # 极简 2 命令 CLI（start / doctor）与配置解析
-│   │   ├── config.ts
-│   │   └── main.ts
-│   ├── ports/                      # 2 条外部接缝接口
-│   │   ├── host-server-port.ts
-│   │   └── runtime-engine-port.ts
-│   ├── adapters/                   # 生产适配器（每接缝 1 个）
-│   │   ├── bot-capability-mcp-bridge.ts  # 每个会话的 MCP 工具与活跃轮次上下文
-│   │   ├── http-ws-server-adapter.ts
-│   │   ├── wire.ts                 # 触发与上下文共享附件和 MIXED 解析
-│   │   └── oar-runtime-adapter.ts
-│   ├── core/                       # 内部核心模块
-│   │   ├── host-runtime.ts         # 1 Host -> N Bots 调度、交接防重、心跳与 HTTP Outbox
-│   │   ├── run-scheduler.ts        # 按 Bot 和房间串行执行，限制全局并发与队列深度
-│   │   ├── text-limits.ts          # 文本截断和错误信息清理
-│   │   ├── progress-window.ts      # 流式进度的 UTF-8 尾部滑窗
-│   │   ├── send-message.ts         # 主动发送消息与本地文件
-│   │   ├── full-text.ts            # 超长正文的 Markdown 附件与预览
-│   │   ├── host-state-store.ts     # node:sqlite 3 表事务存储
-│   │   └── workspace-resolver.ts   # 纯函数作用域目录映射与单行白名单校验
-│   └── index.ts
-├── tests/
-│   ├── fakes/
-│   │   ├── in-memory-server-adapter.ts
-│   │   └── scripted-oar.ts         # 真实 OAR 适配器与 scriptedRuntime
-│   └── host-runtime.e2e.test.ts    # 4 条核心主路径端到端测试
-├── .github/workflows/test.yml
-├── package.json
-├── pnpm-workspace.yaml
-└── tsconfig.json
+## 环境要求
+
+- **操作系统**：Linux、macOS 或 Windows
+- **Node.js**：**`>= 24.0.0`**（硬性要求，使用 Node.js 24 内置的 `node:sqlite`）
+- **OAR 运行时依赖**：内置绑定 **`@botiverse/oar@0.158.0`**（随 npm 包自动安装）
+- **本地 Agent CLI**：宿主机至少安装并登录一个受 OAR 支持的 Agent CLI，且可执行文件位于运行用户的 `PATH` 中
+
+## 安装
+
+### 全局安装（推荐）
+
+```bash
+npm install -g @huaaichat/agent-host
 ```
 
-## 配置与环境变量
+或使用 `pnpm`：
 
-严格遵循 **1 个 `$AICHAT_HOME` = 1 台 Host**（默认 `~/.aichat`）。
+```bash
+pnpm add -g @huaaichat/agent-host
+```
 
-配置文件位于 `$AICHAT_HOME/host.json`：
+验证安装：
+
+```bash
+aichat-host --help
+```
+
+### 免安装临时运行
+
+```bash
+npx @huaaichat/agent-host doctor
+npx @huaaichat/agent-host start
+```
+
+### 升级与卸载
+
+```bash
+npm update -g @huaaichat/agent-host
+npm uninstall -g @huaaichat/agent-host
+```
+
+## 配置说明
+
+Agent Host 遵循 **1 个 `$AICHAT_HOME` = 1 台 Host**（默认数据目录为 `~/.aichat`）。
+
+### 1. 获取 Host 凭据
+
+在 AIChat 网页端的 Host 管理界面新建 Host，获取：
+- `hostId`（形如 `h_...`）
+- `hostSecret`（形如 `hs_...`，创建时仅展示一次，请妥善保存）
+
+### 2. 创建配置文件 `$AICHAT_HOME/host.json`
+
+默认路径为 `~/.aichat/host.json`（Windows 为 `%USERPROFILE%\.aichat\host.json`）：
 
 ```json
 {
-  "serverUrl": "https://aichat.example.com",
-  "hostId": "h_01J...",
-  "hostSecret": "hs_...",
+  "serverUrl": "https://your-aichat-server.example.com",
+  "hostId": "h_replace_me",
+  "hostSecret": "hs_replace_me",
   "extraRuntimes": [],
   "maxConcurrentRuns": 4,
   "maxRoomQueueDepth": 10,
@@ -61,70 +79,58 @@ aichat-plugins/
 }
 ```
 
-支持同名环境变量覆盖（优先级高于 `host.json`，便于 Docker / 沙箱非交互式启动；示例见 [.env.example](.env.example)）：
+> **重要**：Agent Host **没有内置默认服务端地址**，`serverUrl`、`hostId`、`hostSecret` 均为必填项。`serverUrl` 只需填写 AIChat 服务端基础地址（以 `http://` 或 `https://` 开头，不要附加 `/api/...` 或 `/ws/...` 路径）。
 
-- `AICHAT_HOME`
-- `AICHAT_SERVER_URL`
-- `AICHAT_HOST_ID`
-- `AICHAT_HOST_SECRET`
+### 3. 环境变量覆盖
 
-以下可选配置取整数，环境变量优先于 `host.json`。
+同名环境变量优先级高于 `host.json`，适合容器或后台服务非交互启动：
 
-| 配置 | 环境变量 | 默认值 | 范围与作用 |
-| --- | --- | --- | --- |
-| `maxConcurrentRuns` | `AICHAT_MAX_CONCURRENT_RUNS` | 4 | 至少 1，限制本机 Host 同时运行的任务数 |
-| `maxRoomQueueDepth` | `AICHAT_MAX_ROOM_QUEUE_DEPTH` | 10 | 至少 1，按 Bot 和房间独立计数，包含正在执行的任务 |
-| `turnTimeoutMs` | `AICHAT_TURN_TIMEOUT_MS` | 900000 | 5000 至 2147483647 毫秒，仅计入 `executeTurn()`，不含排队和上下文准备 |
-| `sessionIdleTtlMs` | `AICHAT_SESSION_IDLE_TTL_MS` | 900000 | 0 至 2147483647 毫秒，0 关闭空闲超时回收 |
-| `maxCachedSessions` | `AICHAT_MAX_CACHED_SESSIONS` | 16 | 正整数。超限时优先释放最久未用的空闲会话和 MCP 桥，在途会话可暂时超限 |
+| 配置项 (`host.json`) | 环境变量 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| — | `AICHAT_HOME` | 否 | `~/.aichat` | Host 数据根目录（存放 `host.json`、本地状态库与 `workspaces/`） |
+| `serverUrl` | `AICHAT_SERVER_URL` | **是** | 无 | AIChat 服务端基础地址（`http://` 或 `https://`） |
+| `hostId` | `AICHAT_HOST_ID` | **是** | 无 | Host 唯一标识（`h_...`） |
+| `hostSecret` | `AICHAT_HOST_SECRET` | **是** | 无 | Host 鉴权密钥（`hs_...`） |
+| `maxConcurrentRuns` | `AICHAT_MAX_CONCURRENT_RUNS` | 否 | `4` | 整台 Host 同时执行的最大任务数（`>= 1`） |
+| `maxRoomQueueDepth` | `AICHAT_MAX_ROOM_QUEUE_DEPTH` | 否 | `10` | 单个 Bot 在单个房间内的最大排队深度，含运行中任务（`>= 1`） |
+| `turnTimeoutMs` | `AICHAT_TURN_TIMEOUT_MS` | 否 | `900000` | 单轮推理执行超时时间（毫秒，`5000` 至 `2147483647`） |
+| `sessionIdleTtlMs` | `AICHAT_SESSION_IDLE_TTL_MS` | 否 | `900000` | 空闲 OAR 会话回收时间（毫秒，`0` 表示关闭按时间回收） |
+| `maxCachedSessions` | `AICHAT_MAX_CACHED_SESSIONS` | 否 | `16` | 内存中缓存的最大活跃会话数（`>= 1`） |
+| `extraRuntimes` | — | 否 | `[]` | 仅在 `host.json` 配置：第三方标准 `@botiverse/oar` ESM 运行时包名或路径列表 |
 
-回收只关闭内存中的 OAR 会话和 MCP 桥。SQLite 中的会话 ID、上下文水位和磁盘工作区保留，下轮自动恢复。
+### 4. 服务端接口要求
 
-队列已满时 Host 直接上报 `HOST_QUEUE_FULL`。单轮超时会中止执行并上报 `RUN_TIMEOUT`。两者均不推进会话水位。
+Agent Host 会基于配置的 `serverUrl` 自动访问以下路径（若服务端前置了反向代理，请确保这些路径可访问且开启 WebSocket 转发）：
 
-`extraRuntimes` 可配置第三方标准 `@botiverse/oar` `Runtime` ESM 包名或模块路径，启动时通过 `createRuntimeRegistry([...defaultRuntimes.list(), ...loadedExtraRuntimes])` 自动注册。
-
-## Bot 工具
-
-`start` 为支持 HTTP MCP 且接受服务器配置和凭证的 OAR 运行时自动启用八个工具。其他运行时保留被动回复。每个 Bot 和房间工作区复用独立的本机 MCP 服务，仅在执行对话时接受调用。
-
-- 用 `aichat_get_context` 查看自身资料与当前触发信息。
-- 用 `aichat_search_users`、`aichat_list_friends`、`aichat_list_rooms`、`aichat_get_room_members` 查询可见用户和房间。
-- 用 `aichat_get_messages` 翻页或按消息 ID 查询。ID、序号和游标均为字符串。
-- 将历史消息的 `attachmentId` 和可选的 `fileName` 传给 `aichat_download_attachment`。每次下载都由服务端重新鉴权，成功后直接写入当前工作区的 `.aichat-downloads/`，同名文件会被覆盖。文件保留在本地，请按需清理。
-- 用 `aichat_send_message` 发送正文或文件。默认发往当前房间，也可指定 `roomId` 或好友 `peerUserId`，两者互斥。用 `inReplyTo` 引用消息，群聊可用 `mentions` 指定账号 ID。仅当需要其他 Bot 协作时，在群内显式传入目标 Bot ID。每轮对同一 Bot 最多 @ 一次，不可 @ 自己。返回的 `triggeredBots` 是入队时的状态快照，无目标时为空数组。
-- `files` 接受当前工作区内的相对或绝对路径，每条最多 5 个普通文件，每个 1 B 至 50 MiB。超过内联阈值的正文会转为 Markdown 全文附件。已有 5 个附件时，正文按 UTF-8 计最多可内联 262144 字节。
-
-普通回复不会自动 @ 发起方，也不会触发任何 Bot。若已通过工具完成回复，最终文本留空或仅输出 `NO_REPLY`，Host 会静音完结本轮并推进会话水位。
+- `GET /health/live`：`aichat-host doctor` 连通性体检
+- `POST /api/v2/host/session`：Host 凭据鉴权与会话换取
+- `POST /api/v2/realtime/tickets`：申请实时通道一次性票据
+- `WS / WSS /ws/host`：Host 实时长连接（自动由 `http:` → `ws:`、`https:` → `wss:` 转换）
+- `/api/v2/host/*`：任务结果回传、触发上下文拉取与 Bot 主动能力 HTTP 接口
 
 ## CLI 命令
 
-仅保留 2 条命令（无交互式 `init` 向导）：
+提供 2 条命令：
 
 ```bash
-# 启动 Host 主进程，接入 /ws/host 并异步上报本机框架快照
-pnpm start
-# 或构建后直接运行：
-node dist/cli/main.js start
+# 1. 只读体检：检查 Node 版本、配置合法性、本机 OAR 运行时探测与服务端 /health/live 连通性
+aichat-host doctor
 
-# 只读体检：Node 版本、配置完整性、OAR 框架探测与服务端 /health/live 连通性
-pnpm doctor
-# 或：
-node dist/cli/main.js doctor
+# 2. 启动 Host 主进程，建立 /ws/host 连接并开始托管任务
+aichat-host start
 ```
 
-## 开发与验证
+## 工作目录隔离与 Bot 工具
 
-需要 Node.js 24（`>=24.0.0`，内置 `node:sqlite`）与 `pnpm@11.9.0`。
+- **默认工作目录隔离**：
+  - 主人私聊：`$AICHAT_HOME/workspaces/<botId>/master`
+  - 好友私聊：`$AICHAT_HOME/workspaces/<botId>/friend/<accountId>`
+  - 群聊主频道：`$AICHAT_HOME/workspaces/<botId>/group/<groupId>/main`
+  - 群聊话题：`$AICHAT_HOME/workspaces/<botId>/group/<groupId>/topic/<topicId>`（支持在服务端为话题指定已存在的宿主机自定义目录）
+- **内置 MCP 工具**：当所用 OAR 运行时支持 HTTP MCP 时，自动向对话轮次暴露 8 个工具：`aichat_get_context`、`aichat_search_users`、`aichat_list_friends`、`aichat_list_rooms`、`aichat_get_room_members`、`aichat_get_messages`、`aichat_download_attachment`（下载到工作区 `.aichat-downloads/`）与 `aichat_send_message`（支持文本与最多 5 个单文件 `<= 50 MiB` 附件）。
 
-```bash
-# 1. 冻结安装
-pnpm install --frozen-lockfile
+## 注意事项
 
-# 2. 构建与类型检查
-pnpm build
-pnpm lint
-
-# 3. 运行全量测试（含本机 MCP 和 HTTP 回环测试）
-pnpm test:run
-```
+- **单实例约束**：同一组 `hostId` / `hostSecret` 同时只允许一个在线进程，重复启动会踢掉旧连接。
+- **自签名 HTTPS 证书**：若服务端使用私有 CA 证书，启动前可通过 `NODE_EXTRA_CA_CERTS=/path/to/ca.pem` 注入受信任根证书。
+- **凭据安全**：切勿将 `host.json` 或 `hostSecret` 提交到代码仓库，不建议以 `root` 身份运行 Host。
