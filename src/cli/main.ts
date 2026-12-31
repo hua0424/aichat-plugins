@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { HttpWsServerAdapter } from '../adapters/http-ws-server-adapter.js';
 import { OarRuntimeAdapter } from '../adapters/oar-runtime-adapter.js';
 import { HostRuntime } from '../core/host-runtime.js';
@@ -188,10 +188,17 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   return 1;
 }
 
-const isEntrypoint =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+function isEntrypoint(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
 
-if (isEntrypoint) {
+if (isEntrypoint()) {
   main().then((code) => {
     process.exitCode = code;
   });
