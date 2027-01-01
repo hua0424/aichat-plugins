@@ -67,7 +67,6 @@ Agent Host 遵循 **1 个 `$AICHAT_HOME` = 1 台 Host**（默认数据目录为 
 
 ```json
 {
-  "serverUrl": "https://your-aichat-server.example.com",
   "hostId": "h_replace_me",
   "hostSecret": "hs_replace_me",
   "extraRuntimes": [],
@@ -79,7 +78,11 @@ Agent Host 遵循 **1 个 `$AICHAT_HOME` = 1 台 Host**（默认数据目录为 
 }
 ```
 
-> **重要**：Agent Host **没有内置默认服务端地址**，`serverUrl`、`hostId`、`hostSecret` 均为必填项。`serverUrl` 只需填写 AIChat 服务端基础地址（以 `http://` 或 `https://` 开头，不要附加 `/api/...` 或 `/ws/...` 路径）。
+`hostId` 和 `hostSecret` 必填。环境变量 `AICHAT_SERVER_URL` 和 `host.json` 中的 `serverUrl` 均可选。Agent Host 优先使用环境变量，其次使用文件中的地址，两者都未设置时使用 `http://huahome.top:18761`。空字符串和纯空白按未设置处理。
+
+自定义地址仅支持以 `http://` 或 `https://` 开头的服务端基础地址，请勿附加 `/api/...` 或 `/ws/...` 路径。选中的地址无效时会报错，不会回退。
+
+> **凭据安全**：默认地址使用明文 HTTP。`aichat-host start` 会向所选服务端发送 Host 凭据。启动前请确认目标地址，建议在公网使用受信任的 HTTPS 服务端。
 
 ### 3. 环境变量覆盖
 
@@ -88,7 +91,7 @@ Agent Host 遵循 **1 个 `$AICHAT_HOME` = 1 台 Host**（默认数据目录为 
 | 配置项 (`host.json`) | 环境变量 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
 | — | `AICHAT_HOME` | 否 | `~/.aichat` | Host 数据根目录（存放 `host.json`、本地状态库与 `workspaces/`） |
-| `serverUrl` | `AICHAT_SERVER_URL` | **是** | 无 | AIChat 服务端基础地址（`http://` 或 `https://`） |
+| `serverUrl` | `AICHAT_SERVER_URL` | 否 | `http://huahome.top:18761` | AIChat 服务端基础地址（`http://` 或 `https://`） |
 | `hostId` | `AICHAT_HOST_ID` | **是** | 无 | Host 唯一标识（`h_...`） |
 | `hostSecret` | `AICHAT_HOST_SECRET` | **是** | 无 | Host 鉴权密钥（`hs_...`） |
 | `maxConcurrentRuns` | `AICHAT_MAX_CONCURRENT_RUNS` | 否 | `4` | 整台 Host 同时执行的最大任务数（`>= 1`） |

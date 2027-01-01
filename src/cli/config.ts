@@ -5,6 +5,8 @@ import { DEFAULT_MAX_CACHED_SESSIONS, DEFAULT_SESSION_IDLE_TTL_MS } from '../ada
 import { DEFAULT_TURN_TIMEOUT_MS } from '../core/host-runtime.js';
 import { DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_ROOM_QUEUE_DEPTH } from '../core/run-scheduler.js';
 
+export const DEFAULT_SERVER_URL = 'http://huahome.top:18761';
+
 interface RunLimits {
   maxConcurrentRuns: number;
   maxRoomQueueDepth: number;
@@ -66,15 +68,10 @@ export function loadHostConfig(env: NodeJS.ProcessEnv = process.env): HostConfig
     fileData = parsed as HostConfigFile;
   }
 
-  const serverUrlRaw = env.AICHAT_SERVER_URL?.trim() || fileData.serverUrl?.trim() || '';
+  const serverUrlRaw = env.AICHAT_SERVER_URL?.trim() || fileData.serverUrl?.trim() || DEFAULT_SERVER_URL;
   const hostId = env.AICHAT_HOST_ID?.trim() || fileData.hostId?.trim() || '';
   const hostSecret = env.AICHAT_HOST_SECRET?.trim() || fileData.hostSecret?.trim() || '';
 
-  if (!serverUrlRaw) {
-    throw new Error(
-      `Missing serverUrl: set AICHAT_SERVER_URL or "serverUrl" in ${configPath}`,
-    );
-  }
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(serverUrlRaw);

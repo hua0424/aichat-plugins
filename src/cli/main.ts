@@ -6,7 +6,7 @@ import { HttpWsServerAdapter } from '../adapters/http-ws-server-adapter.js';
 import { OarRuntimeAdapter } from '../adapters/oar-runtime-adapter.js';
 import { HostRuntime } from '../core/host-runtime.js';
 import { HostStateStore } from '../core/host-state-store.js';
-import { loadHostConfig, resolveAichatHome } from './config.js';
+import { DEFAULT_SERVER_URL, loadHostConfig, resolveAichatHome } from './config.js';
 
 function printUsage(): void {
   console.log(
@@ -19,7 +19,7 @@ function printUsage(): void {
       '',
       'Configuration ($AICHAT_HOME/host.json, overridden by env vars):',
       '  AICHAT_HOME           Host data root (default: ~/.aichat; 1 dir = 1 Host)',
-      '  AICHAT_SERVER_URL     HuLa-Server base URL',
+      `  AICHAT_SERVER_URL     HuLa-Server base URL (default: ${DEFAULT_SERVER_URL})`,
       '  AICHAT_HOST_ID        Host ID (h_...)',
       '  AICHAT_HOST_SECRET    Host secret',
       '  AICHAT_MAX_CONCURRENT_RUNS   Global run limit (default: 4)',
