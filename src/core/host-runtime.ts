@@ -449,7 +449,7 @@ export class HostRuntime {
     this.#store.recordTerminalResult(runId, {
       state: 'FAILED',
       failureCode: 'WORKSPACE_UNAVAILABLE',
-      failureSummary: '自定义工作目录不存在或无权访问，请修正话题工作目录设置',
+      failureSummary: '自定义工作目录不存在或无权访问，请修正工作目录设置',
     });
     return this.flushOutbox();
   }

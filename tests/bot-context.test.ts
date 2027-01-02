@@ -1424,7 +1424,7 @@ test('#645 workspace: unavailable paths fail durably without fallback, creation,
     const record = await run(String(11 + index), path);
     assert.equal(record.state, 'FAILED');
     assert.equal(record.failureCode, 'WORKSPACE_UNAVAILABLE');
-    assert.equal(record.failureSummary, '自定义工作目录不存在或无权访问，请修正话题工作目录设置');
+    assert.equal(record.failureSummary, '自定义工作目录不存在或无权访问，请修正工作目录设置');
     assert.equal(record.outboxPending, false);
     const sent = server.httpResultSubmissions.at(-1)!;
     assert.equal(sent.runId, record.runId);
@@ -1499,4 +1499,68 @@ test('#645 MCP: delivery context passes TOPIC and parent fields to the runtime',
   assert.equal(parseDeliveryContextResponse(raw).parentRoomType, 'DIRECT');
   assert.throws(() => parseDeliveryContextResponse({ ...raw, parentRoomType: 'TOPIC' }), /parentRoomType/);
   assert.throws(() => parseDeliveryContextResponse({ ...raw, parentRoomId: 1 }), /parentRoomId/);
+});
+
+test('#650 three-level contextGeneration isolates OAR sessions and watermarks across rooms and fallback', async t => {
+  const home = makeTempHome('generation');
+  const store = new HostStateStore(join(home, 'host.sqlite'));
+  const server = new InMemoryServerAdapter('host');
+  const runtime = scriptedOar({ server });
+  const host = new HostRuntime({ hostId: 'host', aichatHome: home, server, runtime, store });
+  t.after(async () => {
+    await host.stop();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  await host.start();
+
+  // Keep cwd, framework and member epoch fixed so only the room or generation can force a new session.
+  const customCwd = mkdtempSync(join(home, 'shared-'));
+  async function run(
+    roomId: string, contextGeneration: string, seq: string,
+    previous?: { nativeSessionId: string; lastAbsorbedSeq: number },
+  ) {
+    const topicId = roomId === 'parent' ? undefined : roomId;
+    const scope = { kind: 'group', groupId: 'parent', topicId } as const;
+    server.setDeliveryContext(seq, makeGroupContext({
+      deliveryId: seq, botId: 'bot', roomId, triggerMessageSeq: seq,
+      ...(topicId && { roomType: 'TOPIC', parentRoomId: 'parent', parentRoomType: 'GROUP' }),
+    }));
+    server.emitTrigger(makeTrigger({
+      deliveryId: seq, botId: 'bot', scope, roomId, seq, customCwd, contextGeneration,
+    }));
+    await host.waitForIdle();
+    assert.equal(store.getDelivery(seq)?.state, 'COMPLETED');
+    assert.deepEqual(server.contextRequests.at(-1), { deliveryId: seq, afterSeq: previous?.lastAbsorbedSeq ?? 0 });
+    const { cmd } = runtime.calls.at(-1)!;
+    assert.equal(cmd.contextGeneration, contextGeneration);
+    assert.equal(cmd.nativeSessionId, previous?.nativeSessionId ?? null);
+    const roomKey = topicId ? `group:parent:topic:${topicId}` : 'group:parent:main';
+    const session = store.getSession('bot', roomKey, contextGeneration, 1);
+    assert.ok(session);
+    assert.equal(session.contextGeneration, contextGeneration);
+    assert.equal(session.lastAbsorbedSeq, Number(seq));
+    if (previous) assert.equal(session.nativeSessionId, previous.nativeSessionId);
+    return session;
+  }
+
+  const original = await run('parent', '1:g1.2', '10');
+  const group = await run('parent', '1:g2.2', '20');
+  const inherited = await run('topic', '1:g2.2:t1.1', '30');
+  const topic = await run('topic', '1:g2.2:t2.1', '40');
+  const sibling = await run('sibling', '1:g2.2:t2.1', '50');
+  const continuedTopic = await run('topic', '1:g2.2:t2.1', '60', topic);
+  const continuedGroup = await run('parent', '1:g2.2', '70', group);
+  const fallback = await run('parent', '1:g3.2', '80');
+  const continuedFallback = await run('parent', '1:g3.2', '90', fallback);
+
+  assert.deepEqual(runtime.disposed, [original.nativeSessionId, inherited.nativeSessionId, group.nativeSessionId]);
+  assert.equal(runtime.opens.length, 6);
+  assert.ok(runtime.opens.every(o => o.resume === undefined && o.cwd === customCwd));
+
+  const slots = [original, continuedGroup, inherited, continuedTopic, sibling, continuedFallback];
+  assert.equal(new Set(slots.map(s => s.nativeSessionId)).size, slots.length);
+  for (const slot of slots) {
+    assert.deepEqual(store.getSession('bot', slot.roomKey, slot.contextGeneration, 1), slot);
+  }
 });
